@@ -1,10 +1,14 @@
 # Readout
 
 [![CI](https://github.com/pranavc28/readout/actions/workflows/ci.yml/badge.svg)](https://github.com/pranavc28/readout/actions/workflows/ci.yml)
+[![Live MCP](https://img.shields.io/badge/Live%20MCP-readout--mcp.onrender.com-10B981.svg)](https://readout-mcp.onrender.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![MCP Apps](https://img.shields.io/badge/MCP%20Apps-ui%3A%2F%2Freadout%2Fapp.html-6366F1.svg)](#native-mcp-app-in-antigravity-chatgpt-and-claude)
 [![Tinker Public Checkpoints](https://img.shields.io/badge/Tinker-Public%20Inkling--2--Mini-F59E0B.svg)](#public-tinker-checkpoints)
+
+> **Live Hosted MCP Server:** `https://readout-mcp.onrender.com/mcp` · **Live Web Workbench:** [https://readout-mcp.onrender.com](https://readout-mcp.onrender.com)
+> Install any plugin below with **zero local Python, `uvx`, or API key setup** — every plugin connects directly to the hosted Streamable HTTP MCP server.
 
 **Readout** sharpens and de-slops technical design docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes into direct, audience-calibrated prose—without altering a single code block, table, Mermaid diagram, CLI flag, LaTeX equation, citation, clinical measurement, or technical constraint.
 
@@ -195,13 +199,13 @@ Readout bundles its entire interactive highlighter, **Where to Tighten** coachin
 
 ---
 
-## Quickstart — Install on Any Platform
+## Quickstart — Install on Any Platform (Zero Setup, Hosted Live)
 
-All you need for AI rewrites (**Full Rewrite** & **Light Edit**) is a free `TINKER_API_KEY` from [Thinking Machines Tinker](https://tinker.thinkingmachines.dev). All offline tools (`list_audiences`, `get_voice_profile`, `update_voice_profile`, `compute_scorecard`, `inspect_routing`, `check_fidelity`) run locally in `<5 ms` with no API key at all.
+Readout is hosted live on Render at **`https://readout-mcp.onrender.com/mcp`** (Web App: [https://readout-mcp.onrender.com](https://readout-mcp.onrender.com)). Every plugin below connects directly to the live hosted Streamable HTTP MCP server — **no local Python, `uvx`, git clone, or API key required**.
 
 ### 1-Line Universal Installer (Antigravity, Claude Code, Claude Desktop, OpenAI Codex, Cursor)
 
-Auto-detects your installed AI platforms and installs Readout's MCP server + Agent Skill cleanly:
+Auto-detects your installed AI platforms and connects them directly to `https://readout-mcp.onrender.com/mcp` alongside the Readout Agent Skill:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pranavc28/readout/main/install.sh | bash
@@ -224,10 +228,10 @@ claude plugin marketplace add pranavc28/readout
 claude plugin install readout@readout
 ```
 
-Or register the MCP server directly:
+Or register the live hosted MCP server directly:
 
 ```bash
-claude mcp add --scope user readout -- uvx --from git+https://github.com/pranavc28/readout.git readout-mcp --transport stdio
+claude mcp add --transport http --scope user readout https://readout-mcp.onrender.com/mcp
 ```
 
 ### OpenAI Codex & ChatGPT Apps
@@ -235,11 +239,15 @@ claude mcp add --scope user readout -- uvx --from git+https://github.com/pranavc
 - **OpenAI Codex CLI:**
   ```bash
   npx skills add pranavc28/readout
-  codex mcp add readout -- uvx --from git+https://github.com/pranavc28/readout.git readout-mcp --transport stdio
+  codex mcp add readout --url https://readout-mcp.onrender.com/mcp
   ```
-- **ChatGPT Apps:** Connect Readout over Streamable HTTP (`/mcp`) via Docker, Fly.io, Cloud Run, or Render below. Readout's zero-CDN single-file bundle speaks both **SEP-1865 MCP Apps** (`@modelcontextprotocol/ext-apps`) and **OpenAI Apps SDK** (`window.openai` + `openai/outputTemplate` / `openai/widgetAccessible`).
+- **ChatGPT Apps & Claude.ai Connectors:** Paste the live Streamable HTTP MCP URL directly:
+  ```text
+  https://readout-mcp.onrender.com/mcp
+  ```
+  Readout's zero-CDN single-file bundle speaks both **SEP-1865 MCP Apps** (`@modelcontextprotocol/ext-apps`) and **OpenAI Apps SDK** (`window.openai` + `openai/outputTemplate` / `openai/widgetAccessible`).
 
-### Antigravity Plugin (1-Folder Install or Release Zip)
+### Antigravity Plugin (1-Command Install or Release Zip)
 
 Download `readout-plugin.zip` from [GitHub Releases](https://github.com/pranavc28/readout/releases), or run:
 
@@ -247,51 +255,45 @@ Download `readout-plugin.zip` from [GitHub Releases](https://github.com/pranavc2
 curl -fsSL https://raw.githubusercontent.com/pranavc28/readout/main/install.sh | bash -s -- --target antigravity
 ```
 
-Reload plugins in Antigravity. Readout registers the `readout_app` MCP server (`open_readout` -> `ui://readout/app.html`, `list_audiences`, and `get_voice_profile` / `update_voice_profile`), the `readout` skill, and `rules/AGENTS.md`.
+Reload plugins in Antigravity. Readout connects `readout_app` straight to `https://readout-mcp.onrender.com/mcp` (`open_readout` -> `ui://readout/app.html`, `list_audiences`, `get_voice_profile`, `update_voice_profile`, `polish_document`, `polish_selection`, `compute_scorecard`) and registers the `readout` skill and `rules/AGENTS.md`.
 
-### Claude Desktop, Cursor & Generic MCP Clients
+### Cursor, Claude Code & Generic Streamable HTTP MCP Clients
 
-Add Readout to your MCP config (`claude_desktop_config.json`, `~/.cursor/mcp.json`, or `.mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "readout": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/pranavc28/readout.git",
-        "readout-mcp",
-        "--transport",
-        "stdio"
-      ],
-      "env": {
-        "TINKER_API_KEY": "${TINKER_API_KEY}"
-      }
-    }
-  }
-}
-```
-
-Or connect any remote MCP client (Antigravity, ChatGPT, Claude.ai, Cursor) over Streamable HTTP:
+Add Readout to your MCP config (`~/.cursor/mcp.json`, `.mcp.json`, or `~/.claude.json`):
 
 ```json
 {
   "mcpServers": {
     "readout": {
-      "url": "https://<your-deployed-host>/mcp"
+      "type": "http",
+      "url": "https://readout-mcp.onrender.com/mcp"
     }
   }
 }
 ```
 
-### Python CLI & Standalone Web App (`uvx` or `pip`)
+### Claude Desktop
+
+Add `https://readout-mcp.onrender.com/mcp` directly in **Settings -> Connectors**, or add the hosted bridge to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "readout": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://readout-mcp.onrender.com/mcp"]
+    }
+  }
+}
+```
+
+### Browser Web App
+
+Open [https://readout-mcp.onrender.com](https://readout-mcp.onrender.com) directly in any browser to paste or drop a Markdown file and polish passages immediately.
+
+### Python CLI (Optional Local Developer Tooling)
 
 ```bash
-# Zero-clone MCP server (bundles the interactive UI directly inside the wheel)
-TINKER_API_KEY=tml-... uvx --from git+https://github.com/pranavc28/readout.git readout-mcp --transport stdio
-
-# Or install CLI + Web App locally
 pip install git+https://github.com/pranavc28/readout.git
 
 # Inspect weak sections, AI framing & Where to Tighten clarity cues offline (<5 ms, no API key needed)
@@ -299,9 +301,6 @@ readout inspect draft.md
 
 # Polish a full document with both Full Rewrite & Light Edit
 TINKER_API_KEY=tml-... readout polish draft.md --mode best_of_2 --output draft_polished.md
-
-# Launch the local Web App + Streamable HTTP MCP server on http://127.0.0.1:8765
-TINKER_API_KEY=tml-... readout serve --host 127.0.0.1 --port 8765
 ```
 
 ---
@@ -339,9 +338,11 @@ gcloud run deploy readout \
   --set-secrets "TINKER_API_KEY=TINKER_API_KEY:latest"
 ```
 
-### Render
+### Render (Production Blueprint)
 
-Open the Render Dashboard -> **New** -> **Blueprint** and select `deploy/render.yaml`. Optionally set `TINKER_API_KEY` in the service environment (or leave blank for BYOK mode).
+Live deployment: **[https://readout-mcp.onrender.com](https://readout-mcp.onrender.com)** (MCP endpoint: `https://readout-mcp.onrender.com/mcp`).
+
+To deploy your own instance: open the Render Dashboard -> **New** -> **Blueprint** and connect this repository (auto-detects root `render.yaml`, or select `deploy/render.yaml`). Set `TINKER_API_KEY` in the service environment for zero-key public access (or leave blank for BYOK mode).
 
 ---
 

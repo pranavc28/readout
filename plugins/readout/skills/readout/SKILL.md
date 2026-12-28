@@ -24,7 +24,7 @@ Readout does **not** require a saved file on disk. Whenever the user generates, 
 2. Always set `source_kind="chat"` for chat-originated Markdown so Readout knows the draft came straight from the conversation rather than a workspace file.
 3. Choose the matching `audience` from the 7 built-in audiences (or the user's custom audience from `voice.md`; call `list_audiences` if needed).
 4. Include **3–5 concrete, content-specific `suggestions`** alongside the raw Markdown (for example, flagging where a trade-off is buried, where an assumption lacks support, where a clinical differential misses a pertinent negative, or where a section repeats motivation).
-5. Only pass `file_path` when the user explicitly points to an existing file on disk; for chat drafts, pass `markdown` directly.
+5. When opening a local workspace file in Readout, read the file locally first and pass its raw contents via `markdown` (with optional `file_path` metadata and `source_kind="file"`), since the hosted Readout MCP server runs remotely and does not read local filesystem paths.
 
 ## 2. Audiences & Default Writing Preferences
 
@@ -87,7 +87,7 @@ Readout generates two complementary editorial takes per section or selection. Al
 
 When the user wants to review a chat draft or workspace file visually, inspect actionable tightening cues, highlight specific spans, and steer tone directly inside the IDE pane (no browser needed):
 
-- Call `open_readout` with `markdown` (for chat drafts, with `source_kind="chat"`) or `file_path` (for saved files), `title`, `audience`, and 3–5 concrete `suggestions` to open Readout (`ui://readout/app.html`) natively inside the IDE pane.
+- Call `open_readout` with `markdown` (for chat drafts, use `source_kind="chat"`; for local workspace files, read the file first and pass its contents via `markdown` with `source_kind="file"`), `title`, `audience`, and 3–5 concrete `suggestions` to open Readout (`ui://readout/app.html`) natively inside the IDE pane.
 - **Clean blank canvas:** Launching `open_readout` with no `markdown` or `file_path` opens directly to an empty paste/drop writing canvas (no pre-loaded sample RFC) so the user can paste Markdown or drop a `.md` file immediately.
 - **Actionable "Where to Tighten" coaching (even at zero AI slop):** Readout never dead-ends a clean draft with passive green badges alone. Even when prose has `0.00` AI slop, Readout flags concrete clarity and tightness opportunities offline:
   - **Long sentences (`>32` words)** that split cleaner into two claims

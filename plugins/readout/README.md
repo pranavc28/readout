@@ -2,7 +2,9 @@
 
 Sharpen and de-slop AI-generated, hybrid, or human technical docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes into direct, audience-calibrated prose using Readout's dual-take **Inkling-2-Mini** engine (**Full Rewrite** + **Light Edit**), direct chat-to-Readout inline highlighter, **7 built-in audiences + custom audiences**, actionable **Where to Tighten** coaching, personalized **`voice.md` author memory**, and before/after **Slop, Voice & Clarity Scorecards**.
 
-Repository: [github.com/pranavc28/readout](https://github.com/pranavc28/readout)
+- **Live Hosted MCP Server:** `https://readout-mcp.onrender.com/mcp`
+- **Live Web Workbench:** [https://readout-mcp.onrender.com](https://readout-mcp.onrender.com)
+- **Repository:** [github.com/pranavc28/readout](https://github.com/pranavc28/readout)
 
 ## Route Any Chat-Generated Markdown Straight to Readout
 
@@ -26,8 +28,8 @@ Readout immediately loads the draft with your audience defaults and `voice.md` p
 
 - **Agent Skill (`skills/readout/SKILL.md`):** Guides coding agents (Antigravity, Claude Code, Cursor, Codex, ChatGPT) to load the author's `voice.md` before drafting, route chat-generated Markdown directly into `open_readout(..., source_kind="chat", audience=..., suggestions=[...])`, select the right audience profile (`list_audiences`), run dual-take `polish_document` with quiet tiebreak, apply targeted `polish_selection` rewrites with read-only context, save distilled taste preferences to `voice.md`, and always return a **Slop, Voice & Clarity Scorecard**.
 - **Workspace Rule (`rules/AGENTS.md`):** Lightweight prompt rule reminding agents to check `voice.md`, route chat Markdown straight into Readout without requiring a saved file, pick the matching audience, record new style preferences safely, and present the Scorecard when edits complete.
-- **MCP Launcher (`bin/readout-mcp` & `mcp_config.json`):** Portable `stdio` launcher registering the `app` server (`readout_app` in Antigravity).
-- **Interactive Highlighter (`assets/readout.html`):** Single-file MCP App (`ui://readout/app.html`) that opens directly in your IDE pane. Launches to a clean paste/drop writing canvas when opened empty (no sample RFC clutter), hydrates chat drafts or files with audience selection, highlights phrases, sentences, paragraphs, or full sections, surfaces **Where to Tighten** clarity cues even on zero-slop prose, compares **Full Rewrite** vs **Light Edit** inline diffs, and exports a verified Scorecard.
+- **Hosted MCP Config (`mcp_config.json`):** Connects directly to the live hosted Streamable HTTP MCP server (`https://readout-mcp.onrender.com/mcp`) as `readout_app` in Antigravity — zero local Python, `uvx`, or API key setup required.
+- **Interactive Highlighter (`ui://readout/app.html`):** Single-file MCP App served directly by the live MCP server that opens inside your IDE pane. Launches to a clean paste/drop writing canvas when opened empty (no sample RFC clutter), hydrates chat drafts or files with audience selection, highlights phrases, sentences, paragraphs, or full sections, surfaces **Where to Tighten** clarity cues even on zero-slop prose, compares **Full Rewrite** vs **Light Edit** inline diffs, and exports a verified Scorecard.
 
 ## Supported Audiences & Default Preferences
 
@@ -80,74 +82,65 @@ If a repository contains `.readout/voice.md`, Readout automatically layers those
 
 ---
 
-## Install & Usage
+## Install & Usage (Zero Local Setup — Hosted Live)
 
-### 1. Antigravity Plugin (1-Folder Install)
+All plugins connect directly to the live hosted Streamable HTTP MCP server at **`https://readout-mcp.onrender.com/mcp`**. No local Python, `uvx`, git clone, or API key is required.
 
-Copy `plugins/readout/` into Antigravity's plugins directory and configure your free `TINKER_API_KEY`:
+### 1. Antigravity Plugin (1-Command Install)
 
 ```bash
-cp -R plugins/readout ~/.gemini/config/plugins/readout
-# If running from a local git checkout (optional — otherwise falls back to pip/uvx):
-echo "/absolute/path/to/readout" > ~/.gemini/config/plugins/readout/.repo_path
-# Optional: store your Tinker API key if not already exported in your shell
-mkdir -p ~/.config/readout
-printf 'TINKER_API_KEY=tml-...\n' > ~/.config/readout/.env
-chmod 600 ~/.config/readout/.env
+curl -fsSL https://raw.githubusercontent.com/pranavc28/readout/main/install.sh | bash -s -- --target antigravity
 ```
 
-Reload plugins in Antigravity. Readout registers:
-- MCP server `readout_app` (including the inline pane app `ui://readout/app.html` via `open_readout`, audience catalog `list_audiences`, and voice memory tools `get_voice_profile` / `update_voice_profile`)
+Or copy `plugins/readout/` directly into `~/.gemini/config/plugins/readout` and reload plugins in Antigravity. Readout registers:
+- Hosted MCP server `readout_app` (`https://readout-mcp.onrender.com/mcp`, serving `ui://readout/app.html` via `open_readout`, `list_audiences`, `get_voice_profile`, `update_voice_profile`, `polish_document`, `polish_selection`, and `compute_scorecard`)
 - Skill `readout`
 - Rule `AGENTS.md`
 
-### 2. Cross-Platform Setup: Claude (Claude Desktop / Claude.ai / Claude Code), OpenAI (ChatGPT Apps / Codex) & Cursor
+### 2. Cross-Platform Setup: Claude (Claude Code / Claude Desktop / Claude.ai), OpenAI (Codex / ChatGPT Apps) & Cursor
 
-Readout compiles to a single zero-CDN, strict-CSP HTML bundle (`assets/readout.html`) and speaks both **SEP-1865 MCP Apps** (`@modelcontextprotocol/ext-apps` — native on **Antigravity**, **Claude**, **ChatGPT MCP Apps**, and **VS Code**) and **OpenAI Apps SDK** (`window.openai` + `openai/outputTemplate` / `openai/widgetAccessible` metadata), with automatic fallback to **Standalone Web** (`readout serve`).
+Readout serves a single zero-CDN, strict-CSP HTML bundle (`ui://readout/app.html`) speaking both **SEP-1865 MCP Apps** (`@modelcontextprotocol/ext-apps` — native on **Antigravity**, **Claude**, **ChatGPT MCP Apps**, and **VS Code**) and **OpenAI Apps SDK** (`window.openai` + `openai/outputTemplate` / `openai/widgetAccessible` metadata).
 
-**Local stdio (`Claude Desktop`, `Claude Code`, `Cursor`, `OpenAI Codex`)** — no local clone required:
-
-```json
-{
-  "mcpServers": {
-    "readout": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/pranavc28/readout.git", "readout-mcp", "--transport", "stdio"],
-      "env": {
-        "TINKER_API_KEY": "${TINKER_API_KEY}"
-      }
-    }
-  }
-}
-```
-
-**Remote Streamable HTTP (`Claude.ai`, `ChatGPT Apps`, `Antigravity`, `Cursor`)**:
-
-```json
-{
-  "mcpServers": {
-    "readout": {
-      "url": "https://<your-deployed-host>/mcp"
-    }
-  }
-}
-```
-
-- **Claude Code / Cursor / Codex Skills & Rules:** Copy `skills/readout/SKILL.md` into your platform's skills folder (`~/.claude/skills/readout/`, `~/.cursor/skills/readout/`, or `~/.codex/skills/readout/`) and optionally copy `rules/AGENTS.md` into your repo root.
-- **Zero-CDN Strict CSP:** `assets/readout.html` embeds all CSS, JS, and SVG icons inline (zero Google Fonts or external CDN fetches), so it renders identically inside sandboxed iframes on Claude, ChatGPT, and Antigravity.
-
-### 3. Terminal CLI
-
+**Claude Code:**
 ```bash
-# Inspect AI framing patterns & offline "Where to Tighten" clarity cues (<5 ms, no API key needed)
-readout inspect draft.md
-
-# Polish a full document with dual-take Best-of-2
-TINKER_API_KEY=tml-... readout polish draft.md --mode best_of_2 --output draft_polished.md
-
-# Start the local Web App + Streamable HTTP MCP + REST API (including GET /api/audiences) on port 8765
-TINKER_API_KEY=tml-... readout serve --host 127.0.0.1 --port 8765
+claude plugin marketplace add pranavc28/readout
+claude plugin install readout@readout
+# Or register MCP directly:
+claude mcp add --transport http --scope user readout https://readout-mcp.onrender.com/mcp
 ```
+
+**OpenAI Codex:**
+```bash
+npx skills add pranavc28/readout
+codex mcp add readout --url https://readout-mcp.onrender.com/mcp
+```
+
+**Cursor / Generic Streamable HTTP MCP (`~/.cursor/mcp.json`, `.mcp.json`, `~/.claude.json`):**
+```json
+{
+  "mcpServers": {
+    "readout": {
+      "type": "http",
+      "url": "https://readout-mcp.onrender.com/mcp"
+    }
+  }
+}
+```
+
+**Claude Desktop / Claude.ai / ChatGPT Apps:**
+- Add `https://readout-mcp.onrender.com/mcp` directly under **Settings -> Connectors** / **Apps**, or in `claude_desktop_config.json`:
+```json
+{
+  "mcpServers": {
+    "readout": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://readout-mcp.onrender.com/mcp"]
+    }
+  }
+}
+```
+
+- **Zero-CDN Strict CSP:** The hosted UI embeds all CSS, JS, and SVG icons inline (zero external CDN fetches), so it renders identically inside sandboxed iframes on Antigravity, Claude, and ChatGPT.
 
 ---
 

@@ -1,6 +1,8 @@
 # Deploying Readout & MCP Server
 
-Repository: [https://github.com/pranavc28/readout](https://github.com/pranavc28/readout)
+- **Live Hosted Web App:** [https://readout-mcp.onrender.com](https://readout-mcp.onrender.com)
+- **Live Hosted MCP Endpoint:** `https://readout-mcp.onrender.com/mcp`
+- **Repository:** [https://github.com/pranavc28/readout](https://github.com/pranavc28/readout)
 
 Readout serves three surfaces from one lightweight Python container (zero heavy ML/GPU dependencies; calls published public Tinker LoRA adapters via Tinker's OpenAI-compatible HTTP API):
 
@@ -59,43 +61,35 @@ gcloud run deploy readout \
 
 ---
 
-## 4. Render
+## 4. Render (Active Production Deployment)
+
+Production is deployed on Render at [https://readout-mcp.onrender.com](https://readout-mcp.onrender.com) (`https://readout-mcp.onrender.com/mcp`).
 
 1. Push [https://github.com/pranavc28/readout](https://github.com/pranavc28/readout) (or your fork) to GitHub.
-2. Open Render Dashboard -> **New** -> **Blueprint** and select `deploy/render.yaml`.
-3. Optionally set `TINKER_API_KEY` in the Render environment settings (or leave blank for BYOK mode).
+2. Open Render Dashboard -> **New** -> **Blueprint** (auto-detects root `render.yaml`, or select `deploy/render.yaml`).
+3. Set `TINKER_API_KEY` in the Render environment settings for zero-key public access (or leave blank for BYOK mode).
 
 ---
 
 ## 5. Connecting MCP Hosts
 
-### Remote Streamable HTTP (Antigravity / Claude Code / Cursor)
+### Hosted Streamable HTTP (Antigravity / Claude Code / Cursor / Codex / ChatGPT / Claude.ai)
 
 ```json
 {
   "mcpServers": {
     "readout": {
-      "url": "https://<your-deployed-host>/mcp"
+      "type": "http",
+      "url": "https://readout-mcp.onrender.com/mcp"
     }
   }
 }
 ```
 
-### Local `stdio` MCP Server (Zero Network Hop to Local UI)
-
-```json
-{
-  "mcpServers": {
-    "readout": {
-      "command": "readout-mcp",
-      "args": ["--transport", "stdio"],
-      "env": {
-        "TINKER_API_KEY": "${TINKER_API_KEY}"
-      }
-    }
-  }
-}
-```
+- **Claude Code CLI:** `claude mcp add --transport http --scope user readout https://readout-mcp.onrender.com/mcp`
+- **Codex CLI:** `codex mcp add readout --url https://readout-mcp.onrender.com/mcp`
+- **Antigravity Plugin (`mcp_config.json`):** `{"mcpServers": {"app": {"url": "https://readout-mcp.onrender.com/mcp"}}}`
+- **Claude Desktop / Claude.ai / ChatGPT:** Add `https://readout-mcp.onrender.com/mcp` directly in Connectors/Apps (or via `npx -y mcp-remote https://readout-mcp.onrender.com/mcp`).
 
 ---
 

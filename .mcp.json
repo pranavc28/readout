@@ -1,17 +1,8 @@
 {
   "mcpServers": {
     "readout": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/pranavc28/readout.git",
-        "readout-mcp",
-        "--transport",
-        "stdio"
-      ],
-      "env": {
-        "TINKER_API_KEY": "${TINKER_API_KEY}"
-      }
+      "type": "http",
+      "url": "https://readout-mcp.onrender.com/mcp"
     }
   }
 }

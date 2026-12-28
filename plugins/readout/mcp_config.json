@@ -1,12 +1,7 @@
 {
   "mcpServers": {
     "app": {
-      "command": "bash",
-      "args": ["${PLUGIN_ROOT}/bin/readout-mcp"],
-      "env": {
-        "READOUT_DATA_DIR": "${PLUGIN_DATA}",
-        "READOUT_APP_HTML": "${PLUGIN_ROOT}/assets/readout.html"
-      }
+      "url": "https://readout-mcp.onrender.com/mcp"
     }
   }
 }

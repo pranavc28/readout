@@ -33,6 +33,8 @@ jobs:
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
+          LIVE_MCP_URL = "https://readout-mcp.onrender.com/mcp"
+
           plugin_dir = Path("plugins/readout")
           manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
           allowed = {
@@ -45,7 +47,21 @@ jobs:
           assert manifest["displayName"] == "Readout"
 
           mcp_cfg = json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
-          assert "app" in mcp_cfg.get("mcpServers", {}), "mcp_config.json must define mcpServers.app"
+          app_srv = mcp_cfg.get("mcpServers", {}).get("app", {})
+          assert app_srv.get("url") == LIVE_MCP_URL, f"Expected live URL in plugin mcp_config.json, got {app_srv}"
+          assert "command" not in app_srv, "Plugin mcp_config.json must not define a local stdio command fallback"
+
+          root_mcp = json.loads(Path(".mcp.json").read_text(encoding="utf-8"))
+          readout_srv = root_mcp.get("mcpServers", {}).get("readout", {})
+          assert readout_srv.get("type") == "http", f"Expected type=http in .mcp.json, got {readout_srv}"
+          assert readout_srv.get("url") == LIVE_MCP_URL, f"Expected live URL in .mcp.json, got {readout_srv}"
+          assert "command" not in readout_srv, ".mcp.json must not define a local stdio command fallback"
+
+          registry = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          remotes = registry.get("remotes", [])
+          assert remotes and remotes[0].get("type") == "streamable-http"
+          assert remotes[0].get("url") == LIVE_MCP_URL
+          assert "packages" not in registry, "server.json should expose the live remote MCP server only"
 
           ET.parse(plugin_dir / "assets/logo.svg")
 
@@ -57,8 +73,8 @@ jobs:
           assert not rules.startswith("---"), "AGENTS.md must be plain markdown without YAML frontmatter"
           print("Plugin validation passed.")
           PY
-          bash -n plugins/readout/bin/readout-mcp
-          test -x plugins/readout/bin/readout-mcp
+          bash -n install.sh
+          test -x install.sh
 
   frontend-build:
     name: Frontend Typecheck & Single-File Build
