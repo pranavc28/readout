@@ -1,12 +1,12 @@
-# Design Doc: Readout — Dual-Take Document Polishing System, Voice Memory, MCP Server & Interactive App
+# Design Doc: Readout — Dual-Take Document Polishing System, Audience Defaults, Voice Memory, MCP Server & Interactive App
 
-Status: Accepted (v6 — Personalized `voice.md` Author Memory, Actionable "Where to Tighten" Coaching, Clean Blank Canvas, Slop/Voice/Clarity Scorecard, Public Tinker Serving)
+Status: Accepted (v7 — Direct Chat-to-Readout Routing, 7 Built-In + Custom Audience Defaults, Personalized `voice.md` Memory, Actionable "Where to Tighten" Coaching, Clean Blank Canvas, Slop/Voice/Clarity Scorecard, Public Tinker Serving)
 Date: 2026-12-28
 Base Model: `thinkingmachines/Inkling-2-Mini:peft:65536:free` (`rank=16`, `effort=0.25`)
 Repository: `https://github.com/pranavc28/readout`
-Scope: Canonical Readout serving architecture, platform-aware `voice.md` memory, offline "Where to Tighten" clarity diagnostics, MCP server (`stdio` + Streamable HTTP), Slop, Voice & Clarity Scorecard API, Interactive App integration, and downloadable plugin packaging
+Scope: Canonical Readout serving architecture, built-in & custom audience defaults (`serving/audiences.py`), platform-aware `voice.md` memory, direct chat-to-Readout routing (`open_readout(..., source_kind="chat", audience=...)`), offline "Where to Tighten" clarity diagnostics, MCP server (`stdio` + Streamable HTTP), Slop, Voice & Clarity Scorecard API, Interactive App integration, and downloadable plugin packaging
 
-Readout adopts **Parallel Best-of-2 per `##` Section + Quiet Agent Tiebreak** as its default polishing pipeline over two permanent public Tinker LoRA checkpoints—presented to users in plain English as **Crisp Rewrite** and **Steady Edit**—served over Tinker's OpenAI-compatible HTTPS endpoint (`READOUT_BACKEND=oai`) with an optional native Tinker SDK backend (`READOUT_BACKEND=sdk`). The system exposes unified MCP tools over local `stdio` and remote Streamable HTTP (`/mcp`), maintains platform-native author voice memory in a human-editable `voice.md` file (`get_voice_profile`, `update_voice_profile`), surfaces offline **Where to Tighten** clarity cues plus agent-supplied content `suggestions` inside a clean-canvas Interactive Markdown Highlighter (`ui://readout/app.html` and browser web app `/`), computes before/after **Slop, Voice & Clarity Scorecards** (`compute_scorecard` / `app_scorecard` / `POST /api/scorecard`), and ships as a portable Antigravity and multi-IDE plugin bundle (`plugins/readout/`).
+Readout adopts **Parallel Best-of-2 per `##` Section + Quiet Agent Tiebreak** as its default polishing pipeline over two permanent public Tinker LoRA checkpoints—presented to users in plain English as **Crisp Rewrite** and **Steady Edit**—served over Tinker's OpenAI-compatible HTTPS endpoint (`READOUT_BACKEND=oai`) with an optional native Tinker SDK backend (`READOUT_BACKEND=sdk`). The system exposes unified MCP tools over local `stdio` and remote Streamable HTTP (`/mcp`), layers **7 researched built-in audiences + custom audiences** (`serving/audiences.py`, exposed via `list_audiences` / `app_list_audiences` / `GET /api/audiences`) beneath platform-native author voice memory in `voice.md` (`taste note > voice.md > audience defaults`), routes chat-generated Markdown straight into the Interactive Markdown Highlighter via `open_readout(markdown=..., title=..., audience=..., source_kind="chat", suggestions=[...])` without requiring a file on disk, surfaces offline **Where to Tighten** clarity cues alongside agent-supplied `suggestions`, computes before/after **Slop, Voice & Clarity Scorecards** (`compute_scorecard` / `app_scorecard` / `POST /api/scorecard`), and ships as a portable Antigravity and multi-IDE plugin bundle (`plugins/readout/`).
 
 ## 1. Context, Editorial Labels & Published Checkpoints
 
@@ -39,16 +39,18 @@ Production drafts arrive across four distinct regimes rather than clean benchmar
 
 ### Goals & Non-Goals
 
-Readout pursues eight concrete goals:
+Readout pursues ten concrete goals:
 
 - Expose both public checkpoints behind one MCP server supporting local `stdio` (Antigravity, Claude Code, Cursor, Codex) and public Streamable HTTP (`/mcp`) plus a browser Web App (`/`).
 - Default agentic full-document calls to Parallel Best-of-2 per `##` section (**Crisp Rewrite** + **Steady Edit**) with masked tables/Mermaid diagrams and Quiet Agent Tiebreak, while retaining deterministic `<5 ms` 3-tier hybrid routing (`mode="routed"`) for single-pass CLI and low-budget workflows.
 - Serve inference over Tinker's public OpenAI-compatible HTTPS API by default (`READOUT_BACKEND=oai`) so users install and run Readout with zero local PyTorch, CUDA, or tokenizer dependencies.
-- Launch `open_readout` and the Web App to a clean, empty paste/drop writing canvas when opened without content (no pre-loaded sample RFC).
+- Make direct chat-to-Readout routing first-class via `open_readout(markdown=..., title=..., audience=..., source_kind="chat", suggestions=[...])` so users can send chat-generated design docs, academic papers, student essays, clinical notes, or memos directly into Readout without writing a file to disk, while launching to a clean empty paste/drop writing canvas when opened without content (no pre-loaded sample RFC).
+- Provide **7 researched built-in audiences + custom audiences** in `serving/audiences.py` (`list_audiences` / `app_list_audiences` / `GET /api/audiences`) whose defaults automatically apply underneath `voice.md` overrides (`taste note > voice.md > audience defaults`).
 - Provide actionable **Where to Tighten** coaching even on zero-slop prose—flagging long sentences (`>32` words), wordy phrases, passive constructions, dense paragraphs, vague qualifiers, and bullet-heavy sections offline, while allowing calling agents to pass 3–5 content-specific `suggestions` directly into `open_readout`.
-- Maintain personalized, platform-aware author voice memory in a plain human-editable `voice.md` file (`get_voice_profile`, `update_voice_profile`) with optional repo-local `<repo>/.readout/voice.md` layering and strict privacy rules (distilled preferences only, never raw document excerpts or secrets).
+- Maintain personalized, platform-aware author voice memory in a plain human-editable `voice.md` file (`get_voice_profile`, `update_voice_profile`) with optional repo-local `<repo>/.readout/voice.md` layering and strict privacy rules (distilled preferences only, never raw document excerpts, patient/PHI details, or secrets).
 - Quantify every revision pass and interactive feedback session with a deterministic, zero-cost **Slop, Voice & Clarity Scorecard** (`compute_scorecard`, `app_scorecard`, `POST /api/scorecard`) showing plain-English metrics and `%` improvements across Voice Directness, Prose Slop, Clarity, Formatting, Structure, and Fidelity.
 - Package the complete stack—MCP launcher, Readout App bundle (`assets/readout.html`), Agent Skill, and Workspace Rule—inside one portable plugin directory (`plugins/readout/`).
+- Preserve domain-critical invariants across engineering, academic, student, and clinical documents without mutating code blocks, tables, Mermaid diagrams, LaTeX/citations/error bars, exact quotes/SI units, or vitals/labs/dosages/pertinent negatives/diagnostic uncertainty qualifiers.
 
 Non-goals remain fixed from v1:
 
@@ -57,9 +59,9 @@ Non-goals remain fixed from v1:
 - Persisting private user drafts or secrets into `voice.md` or hosted server logs.
 - Replacing the offline training and evaluation harness in `training/`.
 
-## 2. Empirical Dogfooding Evolution (v1 to v6)
+## 2. Empirical Dogfooding Evolution (v1 to v7)
 
-Dogfooding the v1 draft of this specification (`specs/routed_mcp_server.md`, 3,311 words, 9 `##` sections, 5 tables and Mermaid diagrams) exposed two concrete failure modes in grouped single-adapter passes and motivated the shift to isolated per-section Best-of-2, followed by the v6 additions for blank-canvas onboarding, actionable clarity coaching on clean prose, and cross-platform `voice.md` memory.
+Dogfooding the v1 draft of this specification (`specs/routed_mcp_server.md`, 3,311 words, 9 `##` sections, 5 tables and Mermaid diagrams) exposed two concrete failure modes in grouped single-adapter passes and motivated the shift to isolated per-section Best-of-2, followed by the v6 additions for blank-canvas onboarding, actionable clarity coaching on clean prose, and cross-platform `voice.md` memory, and v7's direct chat-to-Readout routing plus multi-audience defaults (`serving/audiences.py`).
 
 | Revision | Pipeline Configuration | Wall Time | Chunk / Section Det-Pass | Prose Slop | Bold-Leadin Bullets | Observed Outcome |
 |---|---|---:|---:|---:|---:|---|
@@ -68,6 +70,7 @@ Dogfooding the v1 draft of this specification (`specs/routed_mcp_server.md`, 3,3
 | v3 | **Steady Edit** (`v3_champion_rpo`), `kep_surgical`, grouped chunks, masked tables/diagrams | `21.7 s` | `3/5` (`60%`) | — | — | Cleanest RFC/API prose on §5–6, but kept a `### Why` heading in §2 and dropped §8–9 when three `##` sections were grouped into one `kep_surgical` call. |
 | v4 / v5 | Parallel Best-of-2 per `##` section (1 `##` per call) + Quiet Agent Tiebreak, masked tables/diagrams | `26.4 s` (18 jobs) | `9/9` (`100%`) | `2.10` (`4.35 → 2.10`) | `6` (`21 → 6`) | `5/5` tables & Mermaid diagrams intact, `9/9` consistent headings; winning split was `4` **Crisp Rewrite** (§2, §3, §8, §9) + `5` **Steady Edit** (§1, §4, §5, §6, §7). |
 | v6 | Adds blank paste/drop canvas, **Where to Tighten** clarity coaching + agent `suggestions`, `voice.md` author memory, and Clarity rows in Scorecard | `<5 ms` offline additions | `9/9` (`100%`) | `2.10` | `6` | Zero-slop docs still surface concrete clarity cues; author taste persists safely across Antigravity, Claude Code, Cursor, Codex, and CLI. |
+| v7 | Adds `serving/audiences.py` (7 built-in + custom audiences under `voice.md`), `list_audiences` / `app_list_audiences` / `GET /api/audiences`, and direct chat-to-Readout routing (`open_readout(..., source_kind="chat", audience=...)`) | `<5 ms` offline additions | `9/9` (`100%`) | `2.10` | `6` | Chat drafts open straight in Readout without saving to disk; engineering, academic, student, and clinical drafts inherit researched domain defaults and invariants automatically. |
 
 Three core serving constraints remain unchanged:
 
@@ -93,11 +96,11 @@ flowchart LR
     subgraph Server["MCP & HTTP Layer (mcp_server/ & serving/web_app.py)"]
         STDIO["stdio Transport (Local Plugin)"]
         HTTP["FastAPI + Streamable HTTP (/, /api/*, /mcp)"]
-        TOOLS["Tools: open_readout, get_voice_profile, update_voice_profile, polish_document, polish_selection, compute_scorecard, inspect_routing, check_fidelity"]
+        TOOLS["Tools: open_readout, list_audiences, get_voice_profile, update_voice_profile, polish_document, polish_selection, compute_scorecard, inspect_routing, check_fidelity"]
     end
 
     subgraph Core["Shared Core (serving/)"]
-        VOICE["Author Voice Memory (voice_memory.py -> voice.md)"]
+        VOICE["Audience Defaults & Voice Memory (audiences.py + voice_memory.py)"]
         MASK["Table & Mermaid Masker + Section Splitter"]
         SIG["Signals, Clarity Coaching & Scorecard (signals.py, scorecard.py)"]
         RTR["Best-of-2 Race & 3-Tier Router (router.py)"]
@@ -140,7 +143,34 @@ MCP fits agentic writing workflows for five operational reasons:
 - Storing voice memory in a plain Markdown `voice.md` file in each platform's native config directory makes author preferences transparent, versionable, editable outside MCP, and portable across agents.
 - Hosting the same MCP server over Streamable HTTP alongside the static single-file Readout HTML app makes the exact same interactive experience available in Antigravity, ChatGPT, Claude, and any web browser.
 
-## 4. Personalized Author Voice Memory (`voice.md`)
+## 4. Audience Defaults (`serving/audiences.py`) & Personalized Author Voice Memory (`voice.md`)
+
+Readout combines researched domain defaults in `serving/audiences.py` with a plain, human-editable author preference file (`voice.md`) managed by `serving/voice_memory.py`.
+
+### Layering Precedence
+
+Editorial directives resolve deterministically in strict priority order:
+
+> **`taste note` (explicit per-request `user_guidance` / `taste_presets`) `>` `voice.md` (`<repo>/.readout/voice.md` `>` personal `voice.md`) `>` built-in audience defaults (`serving/audiences.py`)**
+
+When a user or agent selects an audience—or inherits `Default audience:` from `voice.md`—Readout automatically injects that audience's baseline voice guidance and domain-preservation invariants underneath `voice.md`. Any explicit rule in `voice.md` or per-request taste note cleanly overrides conflicting audience defaults without editing code.
+
+### Built-In & Custom Audience Registry (`serving/audiences.py`)
+
+`serving/audiences.py` defines **7 built-in audience profiles** plus seamless **custom audience** fallback, exposed offline (`<5 ms`, zero API key) through `list_audiences` (model-facing MCP tool), `app_list_audiences` (app-scoped MCP tool), and `GET /api/audiences` (FastAPI REST):
+
+| Audience Label | Typical Document Types | Default Editorial Directives | Domain-Specific Preservation Invariants |
+|---|---|---|---|
+| `peer software engineers` *(default)* | Design docs, RFCs, KEPs, architecture specs, implementation plans | Direct peer active voice; concrete mechanisms, failure modes, and operational trade-offs; declarative headings; zero AI filler or bold-leadin bullet soup. | Code blocks, CLI flags, identifiers, APIs, URLs, Mermaid diagrams, data tables, RFC 2119 keywords (`MUST`/`SHOULD`/`MAY`), exact numbers & denominators. |
+| `staff & principal engineers` | Cross-org architecture RFCs, trade-off analyses, technical strategy | Decision- and invariant-first framing; explicit blast radius, scalability bounds, operational cost, and rejected alternatives; high density with zero basics recap. | Quantitative SLOs/latencies/bounds, failure domains, dependency contracts, migration/rollback constraints, exact APIs/diagrams, open architectural risks. |
+| `engineering leadership` | Executive memos, quarterly proposals, roadmap/investment briefs, incident summaries | **BLUF** (Bottom Line Up Front)—decision, business/reliability impact, timeline, risks, and explicit **DRIs** in the opening section; scannable prose free of implementation trivia. | Named **DRIs**/owners, target dates/milestones, headcount/cost/SLO figures, explicit asks/decisions needed, risk mitigations. |
+| `external OSS contributors` | Public RFCs, Swift/Rust/K8s/Python proposals, contributor guides, migration notes | Welcoming, self-contained, jargon-decoded prose free of internal acronyms; clear motivation, concrete usage examples, and explicit compatibility/deprecation/migration steps. | Public API signatures, CLI flags, version/compatibility constraints, deprecation timelines, proposal/issue IDs (`KEP`/`SE`/`PEP`), external links. |
+| `students` | Course essays, lab reports, study guides, project write-ups, seminar memos | Clear **claim-first topic sentences**; logical progression from premise to evidence; define terms on first use; remove filler and passive voice without flattening the author's voice. | **Exact quotes**, **citations** (APA/MLA/Chicago/inline), **SI units** and measurements, equations/formulas, experimental conditions, scope limits. |
+| `PhD students in engineering` | Conference/journal papers (IEEE, ACM, NeurIPS, USENIX, SOSP), thesis chapters, grants, rebuttals | Claim-calibrated academic precision; explicit formulation, assumptions, baselines, and limitations honesty; strip hype (*"novel paradigm"*, *"revolutionary"*) and transition filler. | **LaTeX math** (`$...$`, `$$...$$`, equation blocks), **theorems/lemmas/proofs/assumptions**, **`\cite{}` / `\ref{}` / `\label{}`**, **error bars / confidence intervals / p-values / sample sizes**, hyperparameters, benchmark tables. |
+| `medical students` | Clinical notes (H&P, SOAP, progress notes), case presentations, clerkship/shelf write-ups, biomedical memos | Structured, concise, objective clinical clarity and **AMA person-first style** (e.g., *"patient with diabetes"*); clear clinical reasoning linking findings to differential diagnoses. | **Vitals, labs, exact units, and medication dosages/routes/frequencies**, **pertinent negatives**, **diagnostic uncertainty qualifiers** (e.g., *"concerning for"*, *"cannot exclude"*, *"likely"*—never overstate certainty), timelines, clinical citations. |
+| *Custom audience* | Any custom label passed per call or set in `voice.md` under `## Defaults` | Neutral, direct, fidelity-preserving clarity tightening guided by `voice.md` rules and explicit taste notes. | All source facts, structured blocks, numbers, citations, and domain terminology preserved verbatim. |
+
+### Author Voice Memory (`voice.md`)
 
 Rather than locking preferences inside an opaque database or repeating instructions in every prompt, `serving/voice_memory.py` persists author style rules in a plain, human-editable Markdown file (`voice.md`) structured with five clear sections (`## Core Voice Preferences`, `## Always Preserve`, `## Avoid`, `## Defaults`, and `## Saved Taste Notes`).
 
@@ -161,7 +191,7 @@ Readout resolves the personal `voice.md` path automatically based on the active 
 
 1. **Before drafting or polishing (`get_voice_profile`):** The calling agent reads the merged profile (personal `voice.md` + optional `<repo>/.readout/voice.md`)—or reads the platform's `voice.md` directly when operating without MCP—to pick up the user's accumulated voice rules, preserve-list, avoid-list, preferred editorial balance, and default audience before writing the first sentence.
 2. **Learning over time (`update_voice_profile`):** Whenever the user expresses stylistic feedback, taste notes, or recurring corrections in chat or inside Readout's UI, the agent distills a concise, reusable rule and persists it via `update_voice_profile`. If the platform's `voice.md` does not exist yet, `update_voice_profile` creates its parent directory and initializes a clean Markdown template automatically.
-3. **Strict privacy boundary:** `voice.md` stores only abstract, reusable writing preferences (e.g., *"Lead design docs with latency and failure-mode trade-offs"*, *"Keep British spelling in RFCs"*, *"Avoid passive voice in migration steps"*). Raw private document excerpts, confidential architecture details, internal URLs, and API keys/secrets must never be persisted to `voice.md`.
+3. **Strict privacy boundary:** `voice.md` stores only abstract, reusable writing preferences (e.g., *"Lead design docs with latency and failure-mode trade-offs"*, *"Keep British spelling in RFCs"*, *"Avoid passive voice in migration steps"*, *"Default audience: PhD students in engineering"*). Raw private document excerpts, confidential architecture details, patient/PHI details, internal URLs, and API keys/secrets must never be persisted to `voice.md`.
 4. **User visibility:** Whenever an agent appends or updates a preference in `voice.md`, it briefly informs the user so the rule stays inspectable and editable at any time.
 
 ## 5. Signal Analysis, Actionable Coaching, Routing Modes & Slop, Voice & Clarity Scorecard
@@ -308,29 +338,32 @@ The `mcp_server` package supports two runtime transports from the same MCP tool 
   - `GET /`: serves the compiled single-file Readout Web App (`readout.html`), opening to a clean empty paste/drop canvas.
   - `/mcp`: Streamable HTTP MCP endpoint for remote IDE, ChatGPT, and Claude clients.
   - `GET /healthz`, `GET /api/status`: health and active backend/checkpoint status.
+  - `GET /api/audiences`: zero-cost offline catalog of all 7 built-in audiences (default preferences + domain invariants) plus any custom audience configured in `voice.md`.
   - `POST /api/inspect`, `POST /api/check-fidelity`, `POST /api/scorecard`, `POST /api/polish-document`, `POST /api/polish-selection`, `POST /api/draft`, `GET /api/draft/{draft_id}`: JSON REST API consumed by the browser Readout Web App, honoring per-request `X-Tinker-API-Key` BYOK headers without persisting keys on disk.
 
 ### Exposed Model-Facing MCP Tools
 
-1. `open_readout`: Opens Readout (`ui://readout/app.html`) inside MCP App-capable hosts (Antigravity side pane, ChatGPT, Claude). Accepts optional `markdown`, `file_path`, `title`, and `suggestions` (3–5 content-specific tightening suggestions from the calling agent). When called with neither `markdown` nor `file_path`, launches directly into a clean empty paste/drop writing canvas with no pre-loaded sample RFC.
-2. `get_voice_profile`: Zero-cost offline (`<5 ms`, no API key required) reader that resolves the active platform's `voice.md` (plus optional `<repo>/.readout/voice.md` override) and returns structured preferences, raw Markdown, and resolved file paths so agents respect the user's style before drafting or polishing.
-3. `update_voice_profile`: Zero-cost offline (`<5 ms`, no API key required) writer that persists distilled, reusable writing preferences into the platform's `voice.md`, auto-creating the file on first use while rejecting raw private document dumps or secrets.
-4. `polish_document`: Rewrites a full Markdown document. Accepts `markdown`, `origin` (`"unknown" | "ai_raw" | "ai_human_edited" | "human_raw"`), `mode` (`"best_of_2" | "routed" | "ai_deslop" | "v3_champion"`, default `"best_of_2"`), `user_guidance`, `taste_presets`, `audience` (default `"peer software engineers"`), `det_retry` (default `True`), and `tiebreak_threshold` (default `0.96`). Returns `rewritten_markdown`, `wall_latency_s`, `mode`, per-section `sections: SectionRace[]`, `verification`, and inline `scorecard`.
-5. `polish_selection`: Context-aware rewrite of an arbitrary highlighted span (`selection`, `surrounding_before`, `surrounding_after`, `doc_title`, `user_guidance`, `taste_presets`, `audience`, `mode`, `det_retry`). Returns `PolishSelectionResult` with `auto_winner`, `needs_tiebreak`, `pair_similarity`, and both **Crisp Rewrite** / **Steady Edit** candidates.
-6. `compute_scorecard`: Zero-cost offline (`<5 ms`, no API key required) before/after **Slop, Voice & Clarity Scorecard** comparing `before_markdown` and `after_markdown`, returning structured metric rows, `%` improvements (including Long Sentences, Wordy Phrases, and Passive Constructions), a formatted Markdown table, and full deterministic fidelity status.
-7. `inspect_routing`: Zero-cost offline dry-run (`<5 ms`, no API key required) identifying weak sections, AI framing patterns, planned section routing, and **Where to Tighten** clarity cues.
-8. `check_fidelity`: Zero-cost offline wrapper around `serving/fidelity.py:check_pair` verifying code blocks, flags, URLs, proposal IDs, heading hierarchy, and buzzwords.
+1. `open_readout`: Opens Readout (`ui://readout/app.html`) inside MCP App-capable hosts (Antigravity side pane, ChatGPT, Claude). Supports direct chat-to-Readout routing without requiring a file on disk: accepts `markdown`, optional `file_path`, `title`, `audience` (matching one of the 7 built-in audiences or a custom audience from `voice.md`), `source_kind` (`"chat"` for chat-generated Markdown drafts, `"file"` when loaded from `file_path`, or blank/paste), and `suggestions` (3–5 content-specific tightening suggestions from the calling agent). When called with neither `markdown` nor `file_path`, launches directly into a clean empty paste/drop writing canvas with no pre-loaded sample RFC.
+2. `list_audiences`: Zero-cost offline (`<5 ms`, no API key required) catalog returning all 7 built-in audiences from `serving/audiences.py` (with their researched default writing directives and domain-preservation invariants) plus any custom audience defined in `voice.md`, alongside the precedence order (`taste note > voice.md > audience defaults`).
+3. `get_voice_profile`: Zero-cost offline (`<5 ms`, no API key required) reader that resolves the active platform's `voice.md` (plus optional `<repo>/.readout/voice.md` override) and returns structured preferences, raw Markdown, and resolved file paths so agents respect the user's style before drafting or polishing.
+4. `update_voice_profile`: Zero-cost offline (`<5 ms`, no API key required) writer that persists distilled, reusable writing preferences and default/custom audiences into the platform's `voice.md`, auto-creating the file on first use while rejecting raw private document dumps, patient/PHI details, or secrets.
+5. `polish_document`: Rewrites a full Markdown document. Accepts `markdown`, `origin` (`"unknown" | "ai_raw" | "ai_human_edited" | "human_raw"`), `mode` (`"best_of_2" | "routed" | "ai_deslop" | "v3_champion"`, default `"best_of_2"`), `user_guidance`, `taste_presets`, `audience` (default `"peer software engineers"`, resolved via `serving/audiences.py` underneath `voice.md` overrides), `det_retry` (default `True`), and `tiebreak_threshold` (default `0.96`). Returns `rewritten_markdown`, `wall_latency_s`, `mode`, per-section `sections: SectionRace[]`, `verification`, and inline `scorecard`.
+6. `polish_selection`: Context-aware rewrite of an arbitrary highlighted span (`selection`, `surrounding_before`, `surrounding_after`, `doc_title`, `user_guidance`, `taste_presets`, `audience`, `mode`, `det_retry`). Resolves `taste note > voice.md > audience defaults` and returns `PolishSelectionResult` with `auto_winner`, `needs_tiebreak`, `pair_similarity`, and both **Crisp Rewrite** / **Steady Edit** candidates.
+7. `compute_scorecard`: Zero-cost offline (`<5 ms`, no API key required) before/after **Slop, Voice & Clarity Scorecard** comparing `before_markdown` and `after_markdown`, returning structured metric rows, `%` improvements (including Long Sentences, Wordy Phrases, and Passive Constructions), a formatted Markdown table, and full deterministic fidelity status.
+8. `inspect_routing`: Zero-cost offline dry-run (`<5 ms`, no API key required) identifying weak sections, AI framing patterns, planned section routing, and **Where to Tighten** clarity cues.
+9. `check_fidelity`: Zero-cost offline wrapper around `serving/fidelity.py:check_pair` verifying code blocks, flags, URLs, proposal IDs, heading hierarchy, and buzzwords.
 
 ### Exposed App-Only MCP Tools (`visibility: ["app"]`)
 
 Hidden from the model context and callable directly by the Readout MCP App (`ui://readout/app.html`):
 
+- `app_list_audiences`
 - `app_inspect_document`
 - `app_polish_selection`
 - `app_polish_document`
 - `app_scorecard`
 - `app_save_draft`
-- `app_get_voice_profile` / `app_update_voice_profile` (when updating voice memory from inside the interactive pane)
+- `app_get_voice_profile` / `app_update_voice_profile` (when updating voice memory or custom audiences from inside the interactive pane)
 
 ### Exposed MCP Resources
 
@@ -348,9 +381,9 @@ The plugin bundle at `plugins/readout/` packages the MCP server launcher, Readou
 | `plugins/readout/assets/readout.html` | Compiled single-file Readout UI bundle copied from the frontend build output. |
 | `plugins/readout/mcp_config.json` | Registers server `"app"` (namespaced `readout_app` in Antigravity), running `bash ${PLUGIN_ROOT}/bin/readout-mcp` with `READOUT_DATA_DIR=${PLUGIN_DATA}` and `READOUT_APP_HTML=${PLUGIN_ROOT}/assets/readout.html`. |
 | `plugins/readout/bin/readout-mcp` | Executable portable launcher that resolves `READOUT_REPO`, `.repo_path`, in-tree checkout, vendored `lib/`, installed `readout-mcp` / `python3 -m mcp_server`, or `uvx --from git+https://github.com/pranavc28/readout.git readout-mcp` without writing anything to `stdout`. |
-| `plugins/readout/skills/readout/SKILL.md` | Cross-IDE agent instructions covering `get_voice_profile` / `update_voice_profile` (`voice.md` platform paths & privacy rules), plain-English **Crisp Rewrite** / **Steady Edit** labels, `open_readout` (clean blank canvas + content-specific `suggestions` + offline **Where to Tighten** cues), `polish_document` + quiet Agent Tiebreak, `polish_selection`, and the mandatory `compute_scorecard` **Slop, Voice & Clarity Scorecard** table. |
-| `plugins/readout/rules/AGENTS.md` | Plain-markdown rule (no YAML frontmatter) reminding agents to load `voice.md` before drafting, offer Readout with actionable tightening suggestions, persist distilled taste rules, and share the Scorecard when revisions finish. |
-| `plugins/readout/README.md` | Setup instructions for Antigravity 1-folder install, `uvx`/pip, Claude Code / Cursor / Codex / ChatGPT, `voice.md` memory paths, hosted Web App, and CLI usage. |
+| `plugins/readout/skills/readout/SKILL.md` | Cross-IDE agent instructions covering direct chat-to-Readout routing (`open_readout(..., source_kind="chat", audience=..., suggestions=[...])`), all 7 built-in + custom audiences (`list_audiences`), `get_voice_profile` / `update_voice_profile` (`voice.md` overrides, platform paths & privacy rules), plain-English **Crisp Rewrite** / **Steady Edit** labels, `polish_document` + quiet Agent Tiebreak, `polish_selection`, and the mandatory `compute_scorecard` **Slop, Voice & Clarity Scorecard** table. |
+| `plugins/readout/rules/AGENTS.md` | Plain-markdown rule (no YAML frontmatter) reminding agents to load `voice.md` before drafting, route chat-generated Markdown straight into `open_readout(..., source_kind="chat", audience=..., suggestions=[...])` without requiring a file on disk, select the matching audience, persist distilled taste rules, and share the Scorecard when revisions finish. |
+| `plugins/readout/README.md` | Setup instructions for Antigravity 1-folder install, `uvx`/pip, Claude Code / Cursor / Codex / ChatGPT, direct chat-to-Readout workflow, supported audience defaults table, `voice.md` memory paths, hosted Web App, and CLI usage. |
 
 ## 9. Telemetry, Verification & Checkpoint Upgrades
 
@@ -362,7 +395,7 @@ Each polishing call can record metadata-only telemetry under `${READOUT_DATA_DIR
 
 Before shipping or updating checkpoints, four verification checks must pass (enforced in GitHub Actions via `.github/workflows/ci.yml`):
 
-1. Unit & API tests (`python -m unittest tests/test_serving.py`): standalone signal scoring, clarity diagnostics (long sentences >32w, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections), platform-aware `voice.md` resolution/layering/update tests, table/Mermaid masking round-trip fidelity, Best-of-2 race tie-resolution, `compute_scorecard` / `app_scorecard` / `POST /api/scorecard` metric math and `%` deltas, Tinker OAI response parsing (`message.content` vs `reasoning_content`), selection prompt context-leak guards, blank `open_readout` behavior, and FastAPI + MCP tool contracts.
+1. Unit & API tests (`python -m unittest tests/test_serving.py`): standalone signal scoring, clarity diagnostics (long sentences >32w, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections), `serving/audiences.py` registry + precedence tests (`taste note > voice.md > audience defaults` across all 7 built-in + custom audiences), platform-aware `voice.md` resolution/layering/update tests, table/Mermaid masking round-trip fidelity, Best-of-2 race tie-resolution, `compute_scorecard` / `app_scorecard` / `POST /api/scorecard` metric math and `%` deltas, Tinker OAI response parsing (`message.content` vs `reasoning_content`), selection prompt context-leak guards, direct chat-to-Readout `open_readout(..., source_kind="chat", audience=...)` + blank-canvas behavior, and FastAPI (`GET /api/audiences`, `/api/*`) + MCP tool (`list_audiences`, `app_list_audiences`, etc.) contracts.
 2. Frontend typecheck & bundle build (`cd studio_ui && npm ci && npx tsc --noEmit && npm run build`): zero TypeScript errors and clean single-file HTML output (`readout.html`).
 3. Offline 58-document routing calibration: `inspect_routing` with `origin="unknown"` across all 40 locked human docs and 18 AI drafts (`>= 95%` accuracy).
 4. Plugin & launcher validation: strict schema check on `plugins/readout/plugin.json`, JSON validation on `plugins/readout/mcp_config.json`, XML check on `plugins/readout/assets/logo.svg`, `bash -n` + executable permission check on `plugins/readout/bin/readout-mcp`, YAML frontmatter validation on `plugins/readout/skills/readout/SKILL.md`, and no-frontmatter check on `plugins/readout/rules/AGENTS.md`.
@@ -371,12 +404,13 @@ Before shipping or updating checkpoints, four verification checks must pass (enf
 
 Adapter URIs, base model metadata, and routing thresholds live in `serving/registry.py` and support environment or JSON overrides. Promoting a future public Tinker checkpoint requires changing one URI string with zero client, plugin, or UI changes.
 
-## 10. Resolved Decisions (v1 to v6)
+## 10. Resolved Decisions (v1 to v7)
 
 1. Clean human sections in hybrid re-runs: `preserve_clean_sections` defaults to `False` so **Steady Edit** still applies light restraint copyediting, while callers can toggle `preserve_clean_sections=True` to pass clean sections through untouched at zero latency.
 2. Cross-adapter fallback on hard blockers: enabled by default in `mode="routed"` (**Crisp Rewrite** falls back to **Steady Edit** if a hard deterministic blocker survives retry), and naturally superseded in `mode="best_of_2"` because both checkpoints run concurrently per section.
-3. Raw Markdown string interface vs. file paths: MCP tools accept raw `markdown: str` (and `open_readout` accepts an optional read-only `file_path`) so unsaved chat drafts, browser sessions, and remote Streamable HTTP servers share one stateless contract; local file writing lives cleanly in the terminal CLI (`serving/cli.py`).
+3. Direct chat-to-Readout routing over mandatory disk files: MCP tools accept raw `markdown: str`, and `open_readout(..., source_kind="chat", audience=..., suggestions=[...])` makes routing unsaved chat drafts first-class alongside optional read-only `file_path`; local file writing lives cleanly in the terminal CLI (`serving/cli.py`).
 4. Blank canvas over pre-loaded sample RFC: calling `open_readout` without content or opening `/` in a browser starts on an empty paste/drop writing canvas rather than injecting a sample document, keeping every session immediately ready for real prose.
 5. Actionable coaching on clean prose: Readout pairs AI-slop signals with offline **Where to Tighten** clarity cues (long sentences >32w, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections) and optional agent-supplied `suggestions` so clean docs never hit a dead-end green badge.
-6. Portable plain-Markdown author voice memory: preferences persist in platform-native `voice.md` files (with automatic `<repo>/.readout/voice.md` layering) rather than an opaque binary database, keeping rules transparent, editable, private, and portable across Antigravity, Claude Code, Cursor, Codex, and CLI.
-7. Editorial naming & scorecard transparency: all user-facing labels use **Crisp Rewrite** and **Steady Edit**, and every finished polishing pass or interactive user feedback session produces a deterministic **Slop, Voice & Clarity Scorecard** table via `compute_scorecard`.
+6. Researched audience defaults beneath portable `voice.md` overrides: `serving/audiences.py` provides 7 built-in audiences (`peer software engineers`, `staff & principal engineers`, `engineering leadership`, `external OSS contributors`, `students`, `PhD students in engineering`, `medical students`) plus custom audiences (`list_audiences` / `app_list_audiences` / `GET /api/audiences`), strictly layered under `voice.md` and explicit taste notes (`taste note > voice.md > audience defaults`).
+7. Portable plain-Markdown author voice memory: preferences persist in platform-native `voice.md` files (with automatic `<repo>/.readout/voice.md` layering) rather than an opaque binary database, keeping rules transparent, editable, private, and portable across Antigravity, Claude Code, Cursor, Codex, and CLI.
+8. Editorial naming & scorecard transparency: all user-facing labels use **Crisp Rewrite** and **Steady Edit**, and every finished polishing pass or interactive user feedback session produces a deterministic **Slop, Voice & Clarity Scorecard** table via `compute_scorecard`.

@@ -7,6 +7,8 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
+  AudienceListResponse,
+  AudiencePreset,
   HostCapabilities,
   InspectResult,
   OpenReadoutPayload,
@@ -126,6 +128,12 @@ export class ReadoutBridge {
 
   getHostCapabilities(): HostCapabilities {
     return { ...this.capabilities };
+  }
+
+  hasCapability(cap: "message" | "updateModelContext"): boolean {
+    if (cap === "message") return this.capabilities.canSendMessage;
+    if (cap === "updateModelContext") return this.capabilities.canUpdateModelContext;
+    return false;
   }
 
   getByokKey(): string {
@@ -356,6 +364,36 @@ export class ReadoutBridge {
     }
 
     return await this.webFetchJson<StatusResult>("/api/status", { method: "GET" });
+  }
+
+  async listAudiences(): Promise<AudienceListResponse> {
+    const unwrap = (raw: unknown): AudienceListResponse => {
+      if (Array.isArray(raw)) {
+        return { audiences: raw as AudiencePreset[] };
+      }
+      if (raw && typeof raw === "object") {
+        const obj = raw as Record<string, unknown>;
+        return {
+          audiences: Array.isArray(obj.audiences) ? (obj.audiences as AudiencePreset[]) : [],
+          custom_audiences: Array.isArray(obj.custom_audiences)
+            ? obj.custom_audiences.map((item) => String(item))
+            : undefined,
+          default_audience:
+            typeof obj.default_audience === "string" ? obj.default_audience : undefined,
+        };
+      }
+      return { audiences: [] };
+    };
+
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool({
+        name: "app_list_audiences",
+        arguments: {},
+      });
+      return unwrap(parseToolResult<unknown>(res, "app_list_audiences"));
+    }
+    const raw = await this.webFetchJson<unknown>("/api/audiences", { method: "GET" });
+    return unwrap(raw);
   }
 
   async getVoiceProfile(): Promise<VoiceProfile> {

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from starlette.routing import Route
 
 from mcp_server.server import create_mcp_server
+from serving.audiences import list_audiences
 from serving.engine import ReadoutEngine, get_default_engine
 from serving.fidelity import check_pair
 from serving.registry import (
@@ -120,6 +121,7 @@ class VoiceUpdateRequest(BaseModel):
     category: str = "preference"
     taste_presets: list[str] | None = None
     audience: str = ""
+    custom_audience: str = ""
     chosen_take: str = ""
     raw_markdown: str = ""
     platform: str = ""
@@ -218,6 +220,15 @@ def create_app(
     def api_sample() -> dict[str, Any]:
         return load_sample_document()
 
+    @app.get("/api/audiences")
+    def api_audiences() -> dict[str, Any]:
+        voice_profile = get_voice_profile()
+        return {
+            "audiences": list_audiences(),
+            "custom_audiences": list(voice_profile.get("custom_audiences") or []),
+            "default_audience": str(voice_profile.get("default_audience") or "peer software engineers"),
+        }
+
     @app.post("/api/inspect")
     def api_inspect(req: InspectRequest) -> dict[str, Any]:
         return inspect_document(req.markdown, origin=req.origin)
@@ -308,6 +319,7 @@ def create_app(
             category=req.category,
             taste_presets=req.taste_presets,
             audience=req.audience or None,
+            custom_audience=req.custom_audience or None,
             chosen_take=req.chosen_take or None,
             platform=plat,
         )

@@ -1,4 +1,10 @@
 """Readout production serving core."""
+from serving.audiences import (
+    DEFAULT_AUDIENCE_VALUE,
+    format_audience_guidance,
+    list_audiences,
+    resolve_audience,
+)
 from serving.engine import DocPolishEngine, ReadoutEngine, get_default_engine
 from serving.fidelity import (
     apply_det_verify_and_retry,
@@ -54,6 +60,7 @@ __all__ = [
     "APP_NAME",
     "BASE_MODEL",
     "DEFAULT_ADAPTERS",
+    "DEFAULT_AUDIENCE_VALUE",
     "DEFAULT_REPO_URL",
     "DocPolishEngine",
     "DraftStore",
@@ -69,6 +76,7 @@ __all__ = [
     "compute_scorecard",
     "compute_voice_directness",
     "extract_prompt_memory",
+    "format_audience_guidance",
     "get_adapter",
     "get_adapters",
     "get_backend",
@@ -81,6 +89,7 @@ __all__ = [
     "get_voice_profile",
     "inspect_document",
     "is_dev_mode",
+    "list_audiences",
     "load_app_html",
     "load_sample_document",
     "load_studio_html",
@@ -89,6 +98,7 @@ __all__ = [
     "recommend_section_adapter",
     "record_voice_preference",
     "resolve_api_key",
+    "resolve_audience",
     "resolve_voice_path",
     "restore_structured_blocks",
     "save_voice_markdown",

@@ -10,6 +10,7 @@ from typing import Any
 from mcp import types
 from mcp.server.mcpserver import MCPServer
 
+from serving.audiences import list_audiences, resolve_audience
 from serving.engine import ReadoutEngine, get_default_engine
 from serving.fidelity import check_pair
 from serving.registry import (
@@ -128,6 +129,7 @@ def _format_voice_summary(profile: dict[str, Any]) -> str:
     prefs = profile.get("preferences") or []
     avoid = profile.get("avoid") or []
     preserve = profile.get("preserve") or []
+    custom_auds = profile.get("custom_audiences") or []
     stats = profile.get("take_stats") or {"crisp": 0, "steady": 0}
     lines = [
         f"Readout voice profile ({profile.get('platform', 'generic')}): {profile.get('path')} [{status_word}]",
@@ -135,8 +137,29 @@ def _format_voice_summary(profile: dict[str, Any]) -> str:
         f"Default audience: {profile.get('default_audience')} | "
         f"Picks: crisp={stats.get('crisp', 0)}, steady={stats.get('steady', 0)}",
     ]
+    if custom_auds:
+        lines.append(f"Saved custom audiences: {', '.join(custom_auds)}")
     if profile.get("repo_override_path"):
         lines.append(f"Repo override active: {profile['repo_override_path']}")
+    return "\n".join(lines)
+
+
+def _format_audiences_summary(
+    audiences: list[dict[str, Any]],
+    custom_audiences: list[str],
+    default_audience: str,
+) -> str:
+    lines = [f"Readout built-in audiences ({len(audiences)} profiles; active default: {default_audience}):"]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for aud in audiences:
+        groups.setdefault(str(aud.get("group") or "Other"), []).append(aud)
+    for group_name, items in groups.items():
+        lines.append(f"\n{group_name}:")
+        for item in items:
+            lines.append(f"- {item['label']} (`{item['value']}`): {item['description']}")
+    if custom_audiences:
+        lines.append(f"\nCustom audiences (from voice.md): {', '.join(custom_audiences)}")
+    lines.append("\nAny custom audience string (e.g., 'biotech investors') is also accepted.")
     return "\n".join(lines)
 
 
@@ -149,11 +172,12 @@ def create_mcp_server(
         "readout",
         title="Readout",
         instructions=(
-            "Use inspect_routing, check_fidelity, and compute_scorecard offline to analyze technical proposals "
-            "and surface prose-tightening suggestions; use polish_document or polish_selection to refine RFCs "
-            "and design docs with Readout's Crisp Rewrite and Steady Edit modes; use get_voice_profile and "
-            "update_voice_profile to inspect or update persistent voice.md preferences; use open_readout to "
-            "launch the interactive Readout app."
+            "Use inspect_routing, check_fidelity, compute_scorecard, and list_audiences offline to analyze "
+            "documents and pick built-in or custom audience defaults; use polish_document or polish_selection "
+            "to refine chat-generated or workspace drafts with Readout's Crisp Rewrite and Steady Edit modes; "
+            "use get_voice_profile and update_voice_profile to inspect or update persistent voice.md preferences "
+            "(including custom audiences); use open_readout(markdown=...) to route chat-generated Markdown or "
+            "workspace files directly into the interactive Readout app."
         ),
     )
 
@@ -197,9 +221,12 @@ def create_mcp_server(
         name="polish_document",
         title="Polish Document",
         description=(
-            "Polish a technical design doc, RFC, KEP, or Swift proposal across ## sections with Readout using "
-            "Best-of-2 (Crisp Rewrite + Steady Edit), routed 1x mode, or a specific mode (ai_deslop / v3_champion), "
-            "with Mermaid/table masking, persistent voice.md preferences, deterministic fidelity retry, and a Slop & Voice Scorecard."
+            "Polish any Markdown document—whether generated directly in chat (no file on disk required) or read from "
+            "the workspace—across ## sections with Readout using Best-of-2 (Crisp Rewrite + Steady Edit), routed 1x "
+            "mode, or a specific mode (ai_deslop / v3_champion). Supports all 7 built-in audiences (peer software "
+            "engineers, staff & principal engineers, engineering leadership, external OSS contributors, students, "
+            "PhD students in engineering, medical students) plus any custom audience string, with Mermaid/table "
+            "masking, persistent voice.md preferences, deterministic fidelity retry, and a Slop & Voice Scorecard."
         ),
     )
     def polish_document_tool(
@@ -236,9 +263,11 @@ def create_mcp_server(
         name="polish_selection",
         title="Polish Selection",
         description=(
-            "Polish a highlighted passage (phrase, sentence, paragraph, or section) with Readout using "
-            "Crisp Rewrite and/or Steady Edit, read-only surrounding context, persistent voice.md preferences, "
-            "taste presets, and custom revision guidance."
+            "Polish a highlighted or chat-generated Markdown passage (phrase, sentence, paragraph, or section) with "
+            "Readout using Crisp Rewrite and/or Steady Edit, read-only surrounding context, persistent voice.md "
+            "preferences, taste presets, and custom revision guidance. Supports all 7 built-in audiences (peer "
+            "software engineers, staff & principal engineers, engineering leadership, external OSS contributors, "
+            "students, PhD students in engineering, medical students) plus any custom audience string."
         ),
     )
     def polish_selection_tool(
@@ -277,9 +306,10 @@ def create_mcp_server(
         name="open_readout",
         title="Readout",
         description=(
-            "Launch the interactive Readout MCP App to inspect prose-tightening suggestions, highlight passages, "
-            "steer revision taste, compare Crisp Rewrite vs Steady Edit, edit voice.md preferences, and track your "
-            "Slop & Voice Scorecard. Opens an empty workspace when markdown and file_path are omitted."
+            "Open Readout in the side pane. Pass `markdown` directly to route a draft generated in chat into Readout "
+            "(no file on disk required), pass `file_path` for a workspace file, or omit both for a clean blank "
+            "canvas. Optionally pass `audience` (e.g., 'peer software engineers', 'PhD students in engineering', "
+            "'medical students', 'students', or any custom audience) and 3-5 concrete tightening `suggestions`."
         ),
         meta={
             "ui": {"resourceUri": READOUT_UI_URI},
@@ -302,32 +332,65 @@ def create_mcp_server(
         markdown: str = "",
         file_path: str = "",
         title: str = "Untitled Draft",
+        audience: str = "",
         suggestions: list[dict[str, Any]] | None = None,
+        source_kind: str = "auto",
     ) -> types.CallToolResult:
         try:
             doc_md = (markdown or "").strip()
             resolved_title = (title or "Untitled Draft").strip() or "Untitled Draft"
             resolved_path = (file_path or "").strip()
+            loaded_from_file = False
 
             if not doc_md and resolved_path:
                 p = Path(resolved_path).expanduser()
                 if p.is_file():
                     doc_md = p.read_text(encoding="utf8")
+                    loaded_from_file = True
                     if resolved_title == "Untitled Draft":
                         h1 = next(
                             (ln.lstrip("#").strip() for ln in doc_md.splitlines() if ln.strip().startswith("# ")),
                             p.stem,
                         )
                         resolved_title = h1 or p.stem
+            elif doc_md and resolved_title == "Untitled Draft":
+                h1 = next(
+                    (ln.lstrip("#").strip() for ln in doc_md.splitlines() if ln.strip().startswith("# ")),
+                    "",
+                )
+                if h1:
+                    resolved_title = h1
+
+            raw_source_kind = (source_kind or "auto").strip().lower()
+            if raw_source_kind in ("file", "chat", "empty"):
+                resolved_source_kind = raw_source_kind
+            elif loaded_from_file or (resolved_path and doc_md):
+                resolved_source_kind = "file"
+            elif doc_md:
+                resolved_source_kind = "chat"
+            else:
+                resolved_source_kind = "empty"
+
+            voice_profile = get_voice_profile()
+            explicit_aud = (audience or "").strip()
+            resolved_audience = resolve_audience(
+                explicit_aud if explicit_aud else voice_profile.get("default_audience")
+            )
+            builtin_audiences = list_audiences()
 
             inspection = inspect_document(doc_md)
+            draft_meta: dict[str, Any] = {
+                "source_kind": resolved_source_kind,
+                "audience": resolved_audience["value"],
+            }
+            if resolved_path:
+                draft_meta["file_path"] = resolved_path
             saved = _drafts().save(
                 doc_md,
                 title=resolved_title,
-                metadata={"file_path": resolved_path} if resolved_path else {},
+                metadata=draft_meta,
             )
             status = get_registry_status()
-            voice_profile = get_voice_profile()
             agent_suggestions = _normalize_agent_suggestions(suggestions)
 
             payload: dict[str, Any] = {
@@ -335,6 +398,10 @@ def create_mcp_server(
                 "title": resolved_title,
                 "markdown": doc_md,
                 "file_path": resolved_path,
+                "source_kind": resolved_source_kind,
+                "audience": resolved_audience["value"],
+                "audience_profile": resolved_audience,
+                "audiences": builtin_audiences,
                 "inspection": inspection,
                 "status": status,
                 "voice_profile": voice_profile,
@@ -343,15 +410,48 @@ def create_mcp_server(
             if doc_md:
                 summary = (
                     f"Opened Readout with '{resolved_title}' "
-                    f"({inspection['total_words']} words, voice_directness={inspection['voice_directness']:.1f}/100, "
+                    f"(source={resolved_source_kind}, audience={resolved_audience['label']}, "
+                    f"{inspection['total_words']} words, voice_directness={inspection['voice_directness']:.1f}/100, "
                     f"suggestions={len(inspection['suggestions'])}, recommended_mode={inspection['recommended_mode']})."
                 )
             else:
-                summary = f"Opened Readout with an empty workspace ('{resolved_title}')."
+                summary = (
+                    f"Opened Readout with an empty workspace ('{resolved_title}', "
+                    f"audience={resolved_audience['label']})."
+                )
             return _tool_result(summary, payload)
         except Exception as exc:
             logger.exception("open_readout failed")
             return _tool_result(f"open_readout failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @srv.tool(
+        name="list_audiences",
+        title="List Audiences",
+        description=(
+            "List Readout's 7 built-in audience profiles grouped into Engineering (peer software engineers, "
+            "staff & principal engineers, engineering leadership, external OSS contributors) and Academic & Clinical "
+            "(students, PhD students in engineering, medical students), including default preferences, preserve "
+            "invariants, avoid rules, and any custom audiences saved in voice.md."
+        ),
+    )
+    def list_audiences_tool() -> types.CallToolResult:
+        try:
+            audiences = list_audiences()
+            voice_profile = get_voice_profile()
+            custom_audiences = list(voice_profile.get("custom_audiences") or [])
+            default_audience = str(voice_profile.get("default_audience") or "peer software engineers")
+            payload = {
+                "audiences": audiences,
+                "custom_audiences": custom_audiences,
+                "default_audience": default_audience,
+            }
+            return _tool_result(
+                _format_audiences_summary(audiences, custom_audiences, default_audience),
+                payload,
+            )
+        except Exception as exc:
+            logger.exception("list_audiences failed")
+            return _tool_result(f"list_audiences failed: {exc}", {"error": str(exc)}, is_error=True)
 
     @srv.tool(
         name="inspect_routing",
@@ -448,8 +548,8 @@ def create_mcp_server(
         name="update_voice_profile",
         title="Update Voice Profile",
         description=(
-            "Append a deduplicated writing preference, avoid rule, preserve rule, taste note, audience, "
-            "or take pick to the persistent voice.md file—or save full edited raw_markdown directly. "
+            "Append a deduplicated writing preference, avoid rule, preserve rule, taste note, default or custom "
+            "audience, or take pick to the persistent voice.md file—or save full edited raw_markdown directly. "
             "Creates voice.md automatically if missing."
         ),
     )
@@ -458,6 +558,7 @@ def create_mcp_server(
         category: str = "preference",
         taste_presets: list[str] | None = None,
         audience: str = "",
+        custom_audience: str = "",
         chosen_take: str = "",
         raw_markdown: str = "",
         platform: str = "",
@@ -472,6 +573,7 @@ def create_mcp_server(
                     category=category,
                     taste_presets=taste_presets,
                     audience=audience or None,
+                    custom_audience=custom_audience or None,
                     chosen_take=chosen_take or None,
                     platform=plat,
                 )
@@ -649,6 +751,7 @@ def create_mcp_server(
         category: str = "preference",
         taste_presets: list[str] | None = None,
         audience: str = "",
+        custom_audience: str = "",
         chosen_take: str = "",
         raw_markdown: str = "",
     ) -> types.CallToolResult:
@@ -661,12 +764,33 @@ def create_mcp_server(
                     category=category,
                     taste_presets=taste_presets,
                     audience=audience or None,
+                    custom_audience=custom_audience or None,
                     chosen_take=chosen_take or None,
                 )
             return _tool_result(json.dumps(profile), profile)
         except Exception as exc:
             logger.exception("app_update_voice_profile failed")
             return _tool_result(f"app_update_voice_profile failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @srv.tool(
+        name="app_list_audiences",
+        title="App: List Audiences",
+        description="App-only reader returning Readout's built-in audience profiles and saved custom audiences.",
+        meta={"ui": {"visibility": ["app"]}},
+    )
+    def app_list_audiences_tool() -> types.CallToolResult:
+        try:
+            audiences = list_audiences()
+            voice_profile = get_voice_profile()
+            payload = {
+                "audiences": audiences,
+                "custom_audiences": list(voice_profile.get("custom_audiences") or []),
+                "default_audience": str(voice_profile.get("default_audience") or "peer software engineers"),
+            }
+            return _tool_result(json.dumps(payload), payload)
+        except Exception as exc:
+            logger.exception("app_list_audiences failed")
+            return _tool_result(f"app_list_audiences failed: {exc}", {"error": str(exc)}, is_error=True)
 
     return srv
 

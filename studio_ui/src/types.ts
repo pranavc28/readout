@@ -6,6 +6,200 @@ export type SelectionGranularity = "phrase" | "sentence" | "paragraph" | "sectio
 export type ThemeMode = "light" | "dark";
 export type TransportMode = "mcp" | "web";
 export type SuggestionSeverity = "high" | "medium" | "low";
+export type SourceKind = "chat" | "file" | "empty";
+
+export interface AudiencePreset {
+  id: string;
+  value: string;
+  label: string;
+  group: string;
+  description: string;
+  recommended_tone?: string;
+  default_preferences: string[];
+  always_preserve: string[];
+  avoid: string[];
+  is_custom?: boolean;
+}
+
+export const DEFAULT_AUDIENCE_PRESETS: readonly AudiencePreset[] = [
+  {
+    id: "peer_software_engineers",
+    value: "peer software engineers",
+    label: "Peer software engineers",
+    group: "Engineering",
+    is_custom: false,
+    description:
+      "RFCs, KEPs, design docs, and architecture specs for fellow implementation engineers.",
+    recommended_tone: "Direct, peer-to-peer technical clarity focused on mechanisms and trade-offs.",
+    default_preferences: [
+      "Direct peer-engineer prose with active verbs",
+      "Lead with concrete mechanisms over marketing adjectives",
+      "State trade-offs and non-goals explicitly",
+    ],
+    always_preserve: [
+      "Code blocks, identifiers, CLI flags, and schemas verbatim",
+      "Latency/SLO metrics and numeric thresholds",
+      "RFC 2119 modalities (MUST/SHOULD), Mermaid diagrams, and open questions",
+    ],
+    avoid: [
+      "AI pitch-deck framing and bold-leadin bullet soup",
+      "Banned buzzwords (seamless, robust, holistic, leverage, synergy)",
+      "Invented APIs, CLI flags, URLs, or unsupported guarantees",
+    ],
+  },
+  {
+    id: "staff_principal_engineers",
+    value: "staff & principal engineers",
+    label: "Staff & principal engineers",
+    group: "Engineering",
+    is_custom: false,
+    description:
+      "High-stakes architecture reviews, system boundaries, failure modes, and honest alternatives (incl. status quo).",
+    recommended_tone:
+      "Candid engineering judgment grounded in bottlenecks, boundaries, and blast radius.",
+    default_preferences: [
+      "Candid engineering judgment; lead with production bottleneck & system boundaries",
+      "Spell out failure modes, rollback paths, and blast radius explicitly",
+      "Keep Alternatives Considered honest, including the status quo",
+    ],
+    always_preserve: [
+      "Code blocks, API contracts, and system invariants",
+      "Failure thresholds and p99/SLO targets",
+      "RFC 2119 modalities (MUST/SHOULD), explicit risks, and open questions",
+    ],
+    avoid: [
+      "Strawman alternatives that dismiss viable options",
+      "Hand-waving operational risks or migration costs",
+      "Throat-clearing intros and filler superlatives",
+    ],
+  },
+  {
+    id: "engineering_leadership",
+    value: "engineering leadership",
+    label: "Engineering leadership",
+    group: "Engineering",
+    is_custom: false,
+    description:
+      "Amazon 6-pager and Minto Pyramid BLUF decision memos for VPs, directors, and engineering executives.",
+    recommended_tone: "Decision-first (BLUF), quantified, accountable executive narrative.",
+    default_preferences: [
+      "State decision, recommendation, and explicit ask in paragraph 1 (BLUF)",
+      "Organize into 2-4 quantified pillars (impact, cost/ROI, risk, timeline)",
+      "Name DRI and decision dates; keep implementation mechanics out unless load-bearing",
+    ],
+    always_preserve: [
+      "Headcount, budget/cost/revenue/ROI numbers, and target dates",
+      "SLAs/SLOs and named DRIs",
+      "Explicit risks and trade-offs",
+    ],
+    avoid: [
+      "Burying the lede or passive ownership dodging ('alignment will be driven')",
+      "Unquantified claims ('high impact', 'best-in-class') and weasel words ('roughly', 'we hope')",
+      "Deep schema or code trivia outside executive necessity",
+    ],
+  },
+  {
+    id: "oss_contributors",
+    value: "external OSS contributors",
+    label: "External OSS contributors",
+    group: "Engineering",
+    is_custom: false,
+    description:
+      "Public RFCs, READMEs, migration guides, and public API proposals for open-source readers.",
+    recommended_tone: "Welcoming, self-contained, and concise public technical prose.",
+    default_preferences: [
+      "Clear, self-contained context for outside readers",
+      "Explicit compatibility guarantees and migration paths",
+      "Concrete runnable examples in a welcoming yet concise technical voice",
+    ],
+    always_preserve: [
+      "Public API signatures, version numbers, and deprecation schedules",
+      "Code snippets and CLI commands",
+      "External links and issue/PR references",
+    ],
+    avoid: [
+      "Unexplained internal acronyms or tribal jargon",
+      "Assuming private org context",
+      "Vague breaking-change hand-waving",
+    ],
+  },
+  {
+    id: "students",
+    value: "students",
+    label: "Students (undergrad / grad)",
+    group: "Academic & Clinical",
+    is_custom: false,
+    description:
+      "University essays, STEM/engineering lab reports, coursework, and study summaries (Harvard/UNC Writing Centers, Williams Clarity & Grace, They Say / I Say, Purdue OWL).",
+    recommended_tone: "Claim-first, evidence-anchored academic clarity without AI template stiffness.",
+    default_preferences: [
+      "Open body paragraphs with claim-first topic sentences",
+      "Anchor every claim in concrete textual quotes, lab data, or derivations",
+      "Use active verbs and conceptual Old->New bridges; open narrowly and close with synthesis ('So what?')",
+    ],
+    always_preserve: [
+      "Exact citations (APA/MLA/Chicago/IEEE) and verbatim quotes",
+      "Lab measurements with SI units, significant figures, and ± uncertainties",
+      "Equations/derivations, the author's actual thesis stance, and required lab/course headings",
+    ],
+    avoid: [
+      "Sweeping openers ('Throughout history...', 'In today's fast-paced world...') and dictionary definitions",
+      "Rigid five-paragraph AI templates and mechanical transitions ('Furthermore', 'Moreover', 'In conclusion')",
+      "Pompous thesaurus swaps ('utilize', 'elucidate', 'myriad') and flattening stance into 'both sides' neutrality",
+    ],
+  },
+  {
+    id: "phd_engineering",
+    value: "PhD students in engineering",
+    label: "PhD students in engineering",
+    group: "Academic & Clinical",
+    is_custom: false,
+    description:
+      "IEEE/ACM/NeurIPS/ICML/arXiv papers, thesis chapters, NSF/DARPA grants, and peer-review rebuttals (Zobel Writing for CS, Whitesides, Peyton Jones, NeurIPS Checklist, Lipton & Steinhardt).",
+    recommended_tone:
+      "Rigorous, calibrated scholarly prose backed by metrics, ablations, and formal bounds.",
+    default_preferences: [
+      "Frame Problem -> Gap -> Contribution explicitly; back claims with numbers/ablations/bounds, not praise adjectives",
+      "Active voice for this paper's contributions vs. named citations for prior work; thematic Related Work (no laundry list)",
+      "Old->New sentence flow and candid Limitations/variance reporting",
+    ],
+    always_preserve: [
+      "All LaTeX equations ($...$, $$...$$, \\label{}, \\ref{}, \\eqref{}), notation, and algorithm pseudocode",
+      "Exact Theorem/Lemma/Proof hypotheses and quantifiers",
+      "Benchmark metrics, error bars (±), p-values, CIs, seeds, \\cite{}/[@key] citations, and double-blind anonymization",
+    ],
+    avoid: [
+      "Unbacked hype ('novel', 'groundbreaking', 'revolutionary', 'SOTA' w/o baselines) and non-statistical 'significant'",
+      "Meta-prose ('In this section we will discuss...'), agentless passive ('It was found that...'), and decorative 'mathiness'",
+      "LLM excess words ('delve', 'underscores', 'showcases', 'intricate', 'meticulous', 'commendable')",
+    ],
+  },
+  {
+    id: "medical_students",
+    value: "medical students",
+    label: "Medical students & clinical trainees",
+    group: "Academic & Clinical",
+    is_custom: false,
+    description:
+      "Clinical clerkship notes (HPI/SOAP/A&P), case reports (CARE), systematic reviews (PRISMA/ICMJE), and USMLE/board summaries (AMA Manual of Style 11th ed., AAMC EPA 5, NEJM/JAMA, Joint Commission 'Do Not Use').",
+    recommended_tone: "Precise, objective, person-first clinical prose with strict epistemic calibration.",
+    default_preferences: [
+      "Lead with crisp problem representation (one-liner), chronological tempo, and pertinent +/- tied to differential",
+      "Telegraphic problem-oriented A&P; objective third-person past tense in manuscripts; match verb strength to evidence",
+      "Neutral, person-first AMA style ('patient with diabetes', 'did not respond to', 'unable to adhere', 'reports')",
+    ],
+    always_preserve: [
+      "ALL vitals, exam findings, labs+units (mg/dL, mEq/L, mm Hg), drug names/doses/routes/schedules (PO q12h, IV q8h), timelines",
+      "EVERY pertinent negative ('afebrile', 'no focal neuro deficits') and ranked differentials",
+      "Exact uncertainty qualifiers ('differential includes', 'consistent with', 'cannot rule out', 'associated with') & PMIDs/DOIs/p-values/CIs",
+    ],
+    avoid: [
+      "Epistemic inflation: NEVER upgrade 'consistent with'/'cannot rule out'/'associated with' to 'confirms'/'diagnoses'/'causes'/'proves'",
+      "AI empathetic filler ('bravely shared', 'holistic care journey'), narrative bloat, or triple hedges",
+      "Stigmatizing terms ('diabetic', 'noncompliant', 'failed treatment', 'claims') & Joint Commission bans (U/u, IU, QD/QOD, 5.0 mg, .5 mg, MS/MSO4/MgSO4)",
+    ],
+  },
+];
 
 export interface TighteningSuggestion {
   id: string;
@@ -30,6 +224,7 @@ export interface VoiceProfile {
   preserve: string[];
   taste_notes?: string[];
   default_audience: string;
+  custom_audiences?: string[];
   preferred_take?: string;
   take_stats: { crisp: number; steady: number };
   prompt_summary: string;
@@ -37,12 +232,19 @@ export interface VoiceProfile {
 
 export type VoiceRuleCategory = "preference" | "avoid" | "preserve" | "taste_note";
 
+export interface AudienceListResponse {
+  audiences: AudiencePreset[];
+  custom_audiences?: string[];
+  default_audience?: string;
+}
+
 export interface UpdateVoiceProfileRequest {
   raw_markdown?: string;
   note?: string;
   category?: VoiceRuleCategory;
   taste_presets?: string[];
   audience?: string;
+  custom_audience?: string;
   chosen_take?: "crisp" | "steady";
   platform?: string;
 }
@@ -188,12 +390,19 @@ export interface StatusResult {
 export interface OpenReadoutPayload {
   title?: string;
   markdown?: string;
+  file_path?: string;
   draft_id?: string;
+  audience?: string;
+  audience_profile?: AudiencePreset;
+  source_kind?: SourceKind;
+  audiences?: AudiencePreset[];
   inspection?: InspectResult;
   status?: StatusResult;
   voice_profile?: VoiceProfile;
   agent_suggestions?: TighteningSuggestion[];
 }
+
+export type OpenPayload = OpenReadoutPayload;
 
 export interface ActiveSelection {
   startOffset: number;

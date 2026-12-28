@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from serving.audiences import resolve_audience
 from serving.fidelity import (
     apply_det_verify_and_retry,
     check_pair,
@@ -506,6 +507,21 @@ class ReadoutEngine:
             return ""
 
     @staticmethod
+    def _resolve_effective_audience(audience: str, use_voice_profile: bool) -> dict[str, Any]:
+        raw = (audience or "").strip()
+        if raw:
+            return resolve_audience(raw)
+        if use_voice_profile:
+            try:
+                profile = get_voice_profile()
+                default_aud = str(profile.get("default_audience") or "").strip()
+                if default_aud:
+                    return resolve_audience(default_aud)
+            except Exception:
+                pass
+        return resolve_audience("")
+
+    @staticmethod
     def _maybe_remember_preference(
         *,
         remember_preference: bool,
@@ -517,14 +533,15 @@ class ReadoutEngine:
             return
         clean_guidance = (user_guidance or "").strip()
         clean_presets = [str(p).strip() for p in (taste_presets or []) if str(p).strip()]
-        if not clean_guidance and not clean_presets:
+        resolved_aud = resolve_audience(audience)
+        has_non_default_aud = resolved_aud["value"].lower() != DEFAULT_AUDIENCE.lower()
+        if not clean_guidance and not clean_presets and not has_non_default_aud:
             return
         try:
-            aud = (audience or "").strip()
             record_voice_preference(
                 note=clean_guidance,
                 taste_presets=clean_presets or None,
-                audience=aud if (aud and aud.lower() != DEFAULT_AUDIENCE) else None,
+                audience=resolved_aud["value"] if has_non_default_aud else None,
             )
         except Exception:
             pass
@@ -555,11 +572,13 @@ class ReadoutEngine:
 
         t0 = time.monotonic()
         voice_profile_text = self._load_voice_summary(use_voice_profile)
+        resolved_aud = self._resolve_effective_audience(audience, use_voice_profile)
+        effective_audience = resolved_aud["value"]
         self._maybe_remember_preference(
             remember_preference=remember_preference,
             user_guidance=user_guidance,
             taste_presets=taste_presets,
-            audience=audience,
+            audience=effective_audience,
         )
         masked_sel, block_store = mask_structured_blocks(selection)
         prompt = build_selection_prompt(
@@ -569,7 +588,7 @@ class ReadoutEngine:
             doc_title=doc_title,
             user_guidance=user_guidance,
             taste_presets=taste_presets,
-            audience=audience,
+            audience=effective_audience,
             voice_profile_text=voice_profile_text,
         )
         sel_sig = score_input_signals(selection)
@@ -654,6 +673,10 @@ class ReadoutEngine:
 
         return {
             "mode": norm_mode,
+            "audience": resolved_aud["value"],
+            "audience_id": resolved_aud["id"],
+            "audience_label": resolved_aud["label"],
+            "audience_is_custom": bool(resolved_aud["is_custom"]),
             "selection": selection,
             "latency_s": round(time.monotonic() - t0, 3),
             "auto_winner": auto_winner,
@@ -792,11 +815,13 @@ class ReadoutEngine:
 
         t0 = time.monotonic()
         voice_profile_text = self._load_voice_summary(use_voice_profile)
+        resolved_aud = self._resolve_effective_audience(audience, use_voice_profile)
+        effective_audience = resolved_aud["value"]
         self._maybe_remember_preference(
             remember_preference=remember_preference,
             user_guidance=user_guidance,
             taste_presets=taste_presets,
-            audience=audience,
+            audience=effective_audience,
         )
         title_line, preamble, status_line, raw_sections = split_document(markdown)
         is_whole_doc = len(raw_sections) == 0
@@ -845,7 +870,7 @@ class ReadoutEngine:
                             is_whole_doc=is_whole_doc,
                             user_guidance=user_guidance,
                             taste_presets=taste_presets,
-                            audience=audience,
+                            audience=effective_audience,
                             voice_profile_text=voice_profile_text,
                             det_retry=det_retry,
                             api_key=api_key,
@@ -868,7 +893,7 @@ class ReadoutEngine:
                     is_whole_doc=is_whole_doc,
                     user_guidance=user_guidance,
                     taste_presets=taste_presets,
-                    audience=audience,
+                    audience=effective_audience,
                     voice_profile_text=voice_profile_text,
                     det_retry=det_retry,
                     api_key=api_key,
@@ -888,7 +913,7 @@ class ReadoutEngine:
                         is_whole_doc=is_whole_doc,
                         user_guidance=user_guidance,
                         taste_presets=taste_presets,
-                        audience=audience,
+                        audience=effective_audience,
                         voice_profile_text=voice_profile_text,
                         det_retry=det_retry,
                         api_key=api_key,
@@ -916,7 +941,7 @@ class ReadoutEngine:
                         is_whole_doc=is_whole_doc,
                         user_guidance=user_guidance,
                         taste_presets=taste_presets,
-                        audience=audience,
+                        audience=effective_audience,
                         voice_profile_text=voice_profile_text,
                         det_retry=det_retry,
                         api_key=api_key,
@@ -1007,6 +1032,10 @@ class ReadoutEngine:
             "rewritten_markdown": rewritten_markdown,
             "wall_latency_s": round(time.monotonic() - t0, 3),
             "mode": norm_mode,
+            "audience": resolved_aud["value"],
+            "audience_id": resolved_aud["id"],
+            "audience_label": resolved_aud["label"],
+            "audience_is_custom": bool(resolved_aud["is_custom"]),
             "sections": section_results,
             "verification": {
                 "masked_det_pass": bool(full_det["pass"]),

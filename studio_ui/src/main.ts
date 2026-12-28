@@ -18,28 +18,31 @@ import {
   type IndexedSection,
   type ParsedDocument,
 } from "./markdown";
-import type {
-  ActiveSelection,
-  AdapterId,
-  CandidateResult,
-  InspectResult,
-  InspectSection,
-  OpenReadoutPayload,
-  PolishDocumentResult,
-  PolishSelectionResult,
-  ScorecardMetric,
-  ScorecardResult,
-  SectionRace,
-  SelectionPolishMode,
-  SessionStats,
-  StatusResult,
-  SuggestionSeverity,
-  ThemeMode,
-  TighteningSuggestion,
-  UndoSnapshot,
-  ViewMode,
-  VoiceProfile,
-  VoiceRuleCategory,
+import {
+  DEFAULT_AUDIENCE_PRESETS,
+  type ActiveSelection,
+  type AdapterId,
+  type AudiencePreset,
+  type CandidateResult,
+  type InspectResult,
+  type InspectSection,
+  type OpenReadoutPayload,
+  type PolishDocumentResult,
+  type PolishSelectionResult,
+  type ScorecardMetric,
+  type ScorecardResult,
+  type SectionRace,
+  type SelectionPolishMode,
+  type SessionStats,
+  type SourceKind,
+  type StatusResult,
+  type SuggestionSeverity,
+  type ThemeMode,
+  type TighteningSuggestion,
+  type UndoSnapshot,
+  type ViewMode,
+  type VoiceProfile,
+  type VoiceRuleCategory,
 } from "./types";
 
 const TASTE_PRESETS = [
@@ -52,12 +55,25 @@ const TASTE_PRESETS = [
   "Shorten by 30%",
 ] as const;
 
-const AUDIENCE_OPTIONS = [
-  "peer software engineers",
-  "staff & principal engineers",
-  "OSS contributors",
-  "engineering leadership",
-] as const;
+const DEFAULT_AUDIENCE_VALUE = DEFAULT_AUDIENCE_PRESETS[0].value;
+const ADD_CUSTOM_AUDIENCE_VALUE = "__readout_add_custom_audience__";
+
+const AUDIENCE_LEGACY_ALIASES: Record<string, string> = {
+  "oss contributors": "external OSS contributors",
+  "external contributors": "external OSS contributors",
+  "peer engineers": "peer software engineers",
+  "staff & principal": "staff & principal engineers",
+  "staff and principal engineers": "staff & principal engineers",
+  "eng leadership": "engineering leadership",
+  "undergrad": "students",
+  "grad students": "students",
+  "students (undergrad / grad)": "students",
+  "phd": "PhD students in engineering",
+  "phd students": "PhD students in engineering",
+  "med students": "medical students",
+  "medical students & clinical trainees": "medical students",
+  "clinical trainees": "medical students",
+};
 
 const EDITORIAL_MODE_META: Record<
   AdapterId,
@@ -111,6 +127,7 @@ interface ReadoutState {
   markdown: string;
   baselineMarkdown: string;
   draftId: string | undefined;
+  sourceKind: SourceKind;
   emptyCanvasActive: boolean;
   viewMode: ViewMode;
   inspectorTab: InspectorTab;
@@ -124,6 +141,14 @@ interface ReadoutState {
   agentSuggestions: TighteningSuggestion[];
   flashedSuggestionSecIdx: number | null;
   hasAutoFocusedSuggestions: boolean;
+
+  audiences: AudiencePreset[];
+  sessionCustomAudiences: string[];
+  addingCustomAudienceFor: "refine" | "voice" | null;
+  customAudienceDraft: string;
+  savingCustomAudience: boolean;
+  refineAudienceDefaultsOpen: boolean;
+  voiceAudienceDefaultsOpen: boolean;
 
   voiceProfile: VoiceProfile | null;
   voiceLoading: boolean;
@@ -146,6 +171,7 @@ interface ReadoutState {
 
   polishingSelection: boolean;
   polishingDoc: boolean;
+  sendingToChat: boolean;
   elapsedSeconds: number;
   errorBanner: string | null;
 
@@ -262,6 +288,157 @@ function isMultiLineDocumentPaste(pasted: string): boolean {
   return nonEmptyLines.length >= 2;
 }
 
+function normalizeAudienceKey(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function makeCustomAudiencePreset(name: string): AudiencePreset {
+  const cleaned = name.trim().replace(/\s+/g, " ");
+  const slug =
+    cleaned
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 48) || "audience";
+  return {
+    id: `custom_${slug}`,
+    value: cleaned,
+    label: cleaned,
+    group: "Custom",
+    is_custom: true,
+    description: `Custom target audience: ${cleaned}.`,
+    recommended_tone: `Clear, direct, evidence-backed prose calibrated for ${cleaned}.`,
+    default_preferences: [
+      `Write clearly and directly for ${cleaned}, leading with concrete points and evidence`,
+      "Cut AI filler, throat-clearing, and vague hedging while preserving domain precision",
+    ],
+    always_preserve: [
+      "All source facts, numbers, units, citations, identifiers, code blocks, and tables verbatim",
+      "Explicit caveats, uncertainties, and open questions from the source",
+    ],
+    avoid: [
+      "Inventing unsupported facts, claims, citations, metrics, or guarantees",
+      "AI pitch-deck framing, buzzwords, and mechanical transition filler",
+    ],
+  };
+}
+
+function findAudiencePreset(
+  raw: string,
+  presets: readonly AudiencePreset[],
+): AudiencePreset | undefined {
+  const norm = normalizeAudienceKey(raw);
+  if (!norm) return undefined;
+  const aliased = AUDIENCE_LEGACY_ALIASES[norm];
+  const targetNorm = aliased ? normalizeAudienceKey(aliased) : norm;
+
+  return presets.find((p) => {
+    const valNorm = normalizeAudienceKey(p.value);
+    const lblNorm = normalizeAudienceKey(p.label);
+    const idNorm = normalizeAudienceKey(p.id).replace(/_/g, " ");
+    return (
+      valNorm === targetNorm ||
+      lblNorm === targetNorm ||
+      idNorm === targetNorm ||
+      p.id.toLowerCase() === norm
+    );
+  });
+}
+
+function mergeAudiencePresets(
+  base: readonly AudiencePreset[],
+  extraCustomNames: string[],
+): AudiencePreset[] {
+  const result: AudiencePreset[] = [];
+  const seen = new Set<string>();
+
+  const pushPreset = (preset: AudiencePreset) => {
+    const key = normalizeAudienceKey(preset.value);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    result.push(preset);
+  };
+
+  const sourceList = base.length > 0 ? base : DEFAULT_AUDIENCE_PRESETS;
+  for (const preset of sourceList) {
+    pushPreset(preset);
+  }
+
+  for (const rawName of extraCustomNames) {
+    const clean = rawName.trim();
+    if (!clean) continue;
+    if (findAudiencePreset(clean, result)) continue;
+    pushPreset(makeCustomAudiencePreset(clean));
+  }
+
+  return result;
+}
+
+function buildAudienceSelectOptionsHtml(
+  presets: readonly AudiencePreset[],
+  selectedValue: string,
+): string {
+  const matchedSelected = findAudiencePreset(selectedValue, presets);
+  const selectedKey = normalizeAudienceKey(matchedSelected?.value ?? selectedValue);
+
+  const grouped = new Map<string, AudiencePreset[]>();
+  const preferredGroupOrder = ["Engineering", "Academic & Clinical"];
+
+  for (const g of preferredGroupOrder) {
+    grouped.set(g, []);
+  }
+
+  const customItems: AudiencePreset[] = [];
+  for (const preset of presets) {
+    if (preset.is_custom || normalizeAudienceKey(preset.group) === "custom") {
+      customItems.push(preset);
+      continue;
+    }
+    const groupName = preset.group?.trim() || "Other";
+    const list = grouped.get(groupName) ?? [];
+    list.push(preset);
+    grouped.set(groupName, list);
+  }
+
+  const parts: string[] = [];
+  for (const [groupLabel, items] of grouped.entries()) {
+    if (items.length === 0) continue;
+    const optsHtml = items
+      .map((p) => {
+        const isSel = normalizeAudienceKey(p.value) === selectedKey;
+        return `<option value="${escapeHtml(p.value)}" ${isSel ? "selected" : ""}>${escapeHtml(p.label)}</option>`;
+      })
+      .join("");
+    parts.push(`<optgroup label="${escapeHtml(groupLabel)}">${optsHtml}</optgroup>`);
+  }
+
+  const customOptsHtml = customItems
+    .map((p) => {
+      const isSel = normalizeAudienceKey(p.value) === selectedKey;
+      return `<option value="${escapeHtml(p.value)}" ${isSel ? "selected" : ""}>${escapeHtml(p.label)}</option>`;
+    })
+    .join("");
+
+  parts.push(
+    `<optgroup label="Custom">${customOptsHtml}<option value="${ADD_CUSTOM_AUDIENCE_VALUE}">+ Add custom audience…</option></optgroup>`,
+  );
+
+  return parts.join("");
+}
+
+function voiceProfileContainsRule(vp: VoiceProfile | null, ruleText: string): boolean {
+  if (!vp) return false;
+  const target = normalizeAudienceKey(ruleText);
+  if (!target) return false;
+  const buckets = [
+    ...(vp.preferences ?? []),
+    ...(vp.preserve ?? []),
+    ...(vp.avoid ?? []),
+    ...(vp.taste_notes ?? []),
+  ];
+  return buckets.some((item) => normalizeAudienceKey(item) === target);
+}
+
 class ReadoutApp {
   private root: HTMLElement;
   private bridge: ReadoutBridge;
@@ -308,6 +485,7 @@ class ReadoutApp {
       markdown: "",
       baselineMarkdown: "",
       draftId: undefined,
+      sourceKind: "empty",
       emptyCanvasActive: true,
       viewMode: "rendered",
       inspectorTab: "suggestions",
@@ -321,6 +499,14 @@ class ReadoutApp {
       agentSuggestions: [],
       flashedSuggestionSecIdx: null,
       hasAutoFocusedSuggestions: false,
+
+      audiences: [...DEFAULT_AUDIENCE_PRESETS],
+      sessionCustomAudiences: [],
+      addingCustomAudienceFor: null,
+      customAudienceDraft: "",
+      savingCustomAudience: false,
+      refineAudienceDefaultsOpen: false,
+      voiceAudienceDefaultsOpen: false,
 
       voiceProfile: null,
       voiceLoading: false,
@@ -336,13 +522,14 @@ class ReadoutApp {
       selection: null,
       userGuidance: "",
       selectedPresets: new Set<string>(),
-      audience: AUDIENCE_OPTIONS[0],
+      audience: DEFAULT_AUDIENCE_VALUE,
       audienceTouchedByUser: false,
       selectionMode: "best_of_2",
       includeContext: true,
 
       polishingSelection: false,
       polishingDoc: false,
+      sendingToChat: false,
       elapsedSeconds: 0,
       errorBanner: null,
 
@@ -394,7 +581,11 @@ class ReadoutApp {
     await this.bridge.init();
     this.state.theme = this.bridge.getSavedTheme();
 
-    await Promise.all([this.refreshStatus(), this.refreshVoiceProfile()]);
+    await Promise.all([
+      this.refreshStatus(),
+      this.refreshVoiceProfile(),
+      this.refreshAudiences(),
+    ]);
 
     this.renderToolbar();
     this.renderInspector();
@@ -434,8 +625,8 @@ class ReadoutApp {
         <div class="empty-canvas-drop-hint">Drop your .md file to open in Readout</div>
         <div class="empty-canvas-head">
           <div class="empty-canvas-head-left">
-            <span class="empty-canvas-eyebrow">Draft Canvas</span>
-            <span class="empty-canvas-sub">Paste Markdown or drop a <code>.md</code> file</span>
+            <div class="empty-canvas-headline">Paste Markdown, drop a <code>.md</code> file, or route any chat draft straight here</div>
+            <div class="empty-canvas-tip">Tip: After drafting in chat, just say &ldquo;Open that in Readout&rdquo; (or specify an audience like &ldquo;Open in Readout for medical students&rdquo;).</div>
           </div>
           <button type="button" class="btn btn-sm" id="empty-switch-view-btn" style="display:none;">
             Switch to Highlight View
@@ -445,7 +636,7 @@ class ReadoutApp {
           id="empty-canvas-textarea"
           class="empty-canvas-textarea"
           spellcheck="false"
-          placeholder="Paste your Markdown draft here, drop a .md file, or ask your agent to open a document in Readout..."
+          placeholder="Paste Markdown here, drop a .md file, or say &quot;Open that in Readout&quot; in chat..."
         ></textarea>
         <div class="empty-canvas-foot">
           <div class="empty-canvas-foot-left">
@@ -781,6 +972,13 @@ class ReadoutApp {
         Boolean(activeEl?.isContentEditable);
 
       if (ev.key === "Escape") {
+        if (this.state.addingCustomAudienceFor !== null) {
+          ev.preventDefault();
+          this.state.addingCustomAudienceFor = null;
+          this.state.customAudienceDraft = "";
+          this.renderInspector();
+          return;
+        }
         if (this.state.scorecardOpen) {
           ev.preventDefault();
           this.closeScorecardModal();
@@ -894,6 +1092,7 @@ class ReadoutApp {
     const text = normalizeNewlines(this.state.markdown);
     if (!text.trim()) return;
     this.state.emptyCanvasActive = false;
+    this.state.sourceKind = "empty";
     this.state.viewMode = "rendered";
     this.state.baselineMarkdown = text;
     this.state.title = extractDocTitle(text);
@@ -918,6 +1117,7 @@ class ReadoutApp {
       const fallbackName = file.name.replace(/\.(md|markdown|txt)$/i, "") || "Untitled Draft";
       const title = extracted !== "Untitled Document" ? extracted : fallbackName;
       const hadExisting = this.state.markdown.trim().length > 0;
+      this.state.sourceKind = "file";
       this.loadDocument(content, title, undefined, hadExisting, true);
       this.showToast(`Opened ${file.name}`);
     } catch (err) {
@@ -931,9 +1131,17 @@ class ReadoutApp {
 
   private handleToolInput(args: Record<string, unknown>): void {
     const md = typeof args.markdown === "string" ? args.markdown : undefined;
+    const filePath = typeof args.file_path === "string" ? args.file_path.trim() : "";
     const title = typeof args.title === "string" ? args.title : undefined;
     const draftId = typeof args.draft_id === "string" ? args.draft_id : undefined;
+    const audienceArg = typeof args.audience === "string" ? args.audience.trim() : "";
+
+    if (audienceArg) {
+      this.applyIncomingAudience(audienceArg, true);
+    }
+
     if (md && md.trim()) {
+      this.state.sourceKind = filePath ? "file" : "chat";
       this.loadDocument(md, title, draftId, false, true);
     } else if (title) {
       this.state.title = title;
@@ -946,14 +1154,43 @@ class ReadoutApp {
       this.state.status = payload.status;
       this.state.statusError = null;
     }
+    if (Array.isArray(payload.audiences) && payload.audiences.length > 0) {
+      this.state.audiences = payload.audiences;
+    }
+    if (payload.audience_profile && payload.audience_profile.is_custom) {
+      const customProf = payload.audience_profile;
+      const alreadyHas = this.state.audiences.some(
+        (a) => normalizeAudienceKey(a.value) === normalizeAudienceKey(customProf.value),
+      );
+      if (!alreadyHas) {
+        this.state.audiences = [...this.state.audiences, customProf];
+      }
+    }
     if (payload.voice_profile) {
       this.applyVoiceProfileState(payload.voice_profile);
     }
+    if (typeof payload.audience === "string" && payload.audience.trim()) {
+      this.applyIncomingAudience(payload.audience.trim(), true);
+    }
+
+    const hasMd = typeof payload.markdown === "string" && payload.markdown.trim().length > 0;
+    if (
+      payload.source_kind === "chat" ||
+      payload.source_kind === "file" ||
+      payload.source_kind === "empty"
+    ) {
+      this.state.sourceKind = payload.source_kind;
+    } else if (hasMd) {
+      this.state.sourceKind = payload.file_path?.trim() ? "file" : "chat";
+    } else {
+      this.state.sourceKind = "empty";
+    }
+
     const incomingAgentSuggestions = Array.isArray(payload.agent_suggestions)
       ? payload.agent_suggestions
       : [];
 
-    if (typeof payload.markdown === "string" && payload.markdown.trim()) {
+    if (hasMd && payload.markdown) {
       this.loadDocument(
         payload.markdown,
         payload.title,
@@ -1037,15 +1274,132 @@ class ReadoutApp {
   }
 
   // ========================================================================
-  // Voice Profile State & Persistence (voice.md)
+  // Audience Presets, Custom Audiences & Voice Profile State (voice.md)
   // ========================================================================
+
+  private getResolvedAudiences(): AudiencePreset[] {
+    const extras: string[] = [
+      ...(this.state.voiceProfile?.custom_audiences ?? []),
+      ...this.state.sessionCustomAudiences,
+    ];
+    if (this.state.audience.trim()) {
+      extras.push(this.state.audience.trim());
+    }
+    if (this.state.voiceProfile?.default_audience?.trim()) {
+      extras.push(this.state.voiceProfile.default_audience.trim());
+    }
+    return mergeAudiencePresets(this.state.audiences, extras);
+  }
+
+  private resolveAudienceValue(raw: string): string {
+    const clean = raw.trim();
+    if (!clean) return DEFAULT_AUDIENCE_VALUE;
+    const matched = findAudiencePreset(clean, this.getResolvedAudiences());
+    return matched ? matched.value : clean;
+  }
+
+  private registerCustomAudienceLocally(name: string): void {
+    const clean = name.trim();
+    if (!clean) return;
+    if (findAudiencePreset(clean, this.state.audiences)) return;
+    const norm = normalizeAudienceKey(clean);
+    if (!this.state.sessionCustomAudiences.some((a) => normalizeAudienceKey(a) === norm)) {
+      this.state.sessionCustomAudiences.push(clean);
+    }
+  }
+
+  private applyIncomingAudience(rawAudience: string, markTouched: boolean): void {
+    const resolved = this.resolveAudienceValue(rawAudience);
+    this.registerCustomAudienceLocally(resolved);
+    this.state.audience = resolved;
+    if (markTouched) {
+      this.state.audienceTouchedByUser = true;
+    }
+  }
+
+  private async refreshAudiences(): Promise<void> {
+    try {
+      const res = await this.bridge.listAudiences();
+      let changed = false;
+      if (Array.isArray(res.audiences) && res.audiences.length > 0) {
+        this.state.audiences = res.audiences;
+        changed = true;
+      }
+      if (Array.isArray(res.custom_audiences)) {
+        for (const ca of res.custom_audiences) {
+          this.registerCustomAudienceLocally(ca);
+        }
+        changed = true;
+      }
+      if (!this.state.audienceTouchedByUser && res.default_audience) {
+        this.state.audience = this.resolveAudienceValue(res.default_audience);
+        changed = true;
+      } else if (this.state.audience) {
+        this.state.audience = this.resolveAudienceValue(this.state.audience);
+      }
+      if (changed && (this.state.inspectorTab === "selection" || this.state.inspectorTab === "voice")) {
+        this.renderInspector();
+      }
+    } catch {
+      // Offline / older backend fallback — built-in DEFAULT_AUDIENCE_PRESETS stays active
+    }
+  }
+
+  private async saveCustomAudience(rawName: string, context: "refine" | "voice"): Promise<void> {
+    const clean = rawName.trim().replace(/\s+/g, " ");
+    if (!clean) {
+      this.showToast("Enter an audience name first");
+      return;
+    }
+
+    const resolved = this.resolveAudienceValue(clean);
+    this.registerCustomAudienceLocally(resolved);
+    this.state.audience = resolved;
+    this.state.audienceTouchedByUser = true;
+    this.state.savingCustomAudience = true;
+    this.renderInspector();
+
+    let persisted = false;
+    try {
+      const req =
+        context === "voice"
+          ? { audience: resolved, custom_audience: resolved }
+          : { custom_audience: resolved };
+      const updated = await this.bridge.updateVoiceProfile(req);
+      this.applyVoiceProfileState(updated);
+      this.state.audience = resolved;
+      persisted = true;
+    } catch {
+      // Keep active locally if backend is unreachable
+    } finally {
+      this.state.savingCustomAudience = false;
+      this.state.addingCustomAudienceFor = null;
+      this.state.customAudienceDraft = "";
+      this.renderToolbar();
+      this.renderInspector();
+    }
+
+    if (persisted) {
+      void this.refreshAudiences();
+      this.showToast(
+        context === "voice"
+          ? `Default audience saved: ${resolved}`
+          : `Custom audience "${resolved}" saved to voice.md`,
+      );
+    } else {
+      this.showToast(`Active audience set to "${resolved}"`);
+    }
+  }
 
   private applyVoiceProfileState(vp: VoiceProfile): void {
     this.state.voiceProfile = vp;
     this.state.voiceRawDraft = vp.markdown || "";
     this.state.voiceError = null;
+    for (const customAud of vp.custom_audiences ?? []) {
+      this.registerCustomAudienceLocally(customAud);
+    }
     if (!this.state.audienceTouchedByUser && vp.default_audience) {
-      this.state.audience = vp.default_audience;
+      this.state.audience = this.resolveAudienceValue(vp.default_audience);
     }
   }
 
@@ -1863,44 +2217,95 @@ class ReadoutApp {
     this.renderScorecardModal();
   }
 
+  private formatPolishedDocChatMessage(sc: ScorecardResult | null): string {
+    const title = this.state.title || "Polished Document";
+    const lines: string[] = [];
+
+    if (sc) {
+      const h = sc.headline;
+      const voiceDelta =
+        h.voice_boost_pct > 0
+          ? `+${h.voice_boost_pct.toFixed(1)}%`
+          : `${h.voice_boost_pct.toFixed(1)}%`;
+      const slopDelta =
+        h.prose_slop_before === 0 && h.prose_slop_after === 0
+          ? "0.00 slop"
+          : h.slop_reduction_pct >= 0
+            ? `-${h.slop_reduction_pct.toFixed(1)}%`
+            : `+${Math.abs(h.slop_reduction_pct).toFixed(1)}%`;
+
+      lines.push(
+        `### Readout Polish Summary — ${title}`,
+        "",
+        `- **Voice Directness:** ${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)} / 100 (${voiceDelta})`,
+        `- **Prose Slop:** ${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)} (${slopDelta})`,
+        `- **Fidelity Gate:** ${h.fidelity_pass ? "PASS" : "CHECK"} (${h.structured_blocks_preserved} structured blocks preserved)`,
+        `- **Session Edits:** ${h.edits_accepted} accepted (${h.crisp_picks} Crisp Rewrite · ${h.steady_picks} Steady Edit)`,
+        "",
+        sc.markdown_table,
+        "",
+      );
+    } else {
+      lines.push(`### Polished Document from Readout — ${title}`, "");
+    }
+
+    lines.push("#### Polished Document", "", "```markdown", this.state.markdown.trim(), "```");
+    return lines.join("\n");
+  }
+
   private async handleSendScorecardToChat(): Promise<void> {
-    const sc = this.state.scorecardResult;
-    if (!sc) return;
-
-    const h = sc.headline;
-    const voiceDelta =
-      h.voice_boost_pct > 0
-        ? `+${h.voice_boost_pct.toFixed(1)}%`
-        : `${h.voice_boost_pct.toFixed(1)}%`;
-    const slopDelta =
-      h.prose_slop_before === 0 && h.prose_slop_after === 0
-        ? "0.00 slop"
-        : h.slop_reduction_pct >= 0
-          ? `-${h.slop_reduction_pct.toFixed(1)}%`
-          : `+${Math.abs(h.slop_reduction_pct).toFixed(1)}%`;
-
-    const summaryLines = [
-      `### Readout Polish Summary — ${this.state.title || "Polished Document"}`,
-      "",
-      `- **Voice Directness:** ${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)} / 100 (${voiceDelta})`,
-      `- **Prose Slop:** ${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)} (${slopDelta})`,
-      `- **Fidelity Gate:** ${h.fidelity_pass ? "PASS" : "CHECK"} (${h.structured_blocks_preserved} structured blocks preserved)`,
-      `- **Session Edits:** ${h.edits_accepted} accepted (${h.crisp_picks} Crisp Rewrite · ${h.steady_picks} Steady Edit)`,
-      "",
-      sc.markdown_table,
-      "",
-      "#### Polished Document",
-      "",
-      "```markdown",
-      this.state.markdown.trim(),
-      "```",
-    ];
+    if (!this.state.markdown.trim() || this.state.sendingToChat) return;
+    this.state.sendingToChat = true;
+    this.renderToolbar();
+    this.renderReadoutBar();
+    this.renderScorecardModal();
 
     try {
-      await this.bridge.sendToChat(summaryLines.join("\n"));
-      this.showToast("Sent scorecard & polished document to chat");
+      const msg = this.formatPolishedDocChatMessage(this.state.scorecardResult);
+      await this.bridge.sendToChat(msg);
+      this.showToast(
+        this.state.scorecardResult
+          ? "Sent polished Markdown & Scorecard to chat"
+          : "Sent polished Markdown to chat",
+      );
     } catch (err) {
       this.showToast(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.state.sendingToChat = false;
+      this.renderToolbar();
+      this.renderReadoutBar();
+      this.renderScorecardModal();
+    }
+  }
+
+  private async handleSendPolishedDocToChat(): Promise<void> {
+    if (!this.state.markdown.trim() || this.state.sendingToChat) return;
+    this.state.sendingToChat = true;
+    this.renderToolbar();
+    this.renderReadoutBar();
+
+    try {
+      let sc: ScorecardResult | null = null;
+      try {
+        sc = await this.bridge.computeScorecard(this.state.baselineMarkdown, this.state.markdown, {
+          edits_accepted: this.state.sessionStats.editsAccepted,
+          crisp_picks: this.state.sessionStats.crispPicks,
+          steady_picks: this.state.sessionStats.steadyPicks,
+        });
+        this.state.scorecardResult = sc;
+      } catch {
+        // Still send polished Markdown cleanly even if scorecard service is unavailable
+      }
+      await this.bridge.sendToChat(this.formatPolishedDocChatMessage(sc));
+      this.showToast(
+        sc ? "Sent polished Markdown & Scorecard to chat" : "Sent polished Markdown to chat",
+      );
+    } catch (err) {
+      this.showToast(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.state.sendingToChat = false;
+      this.renderToolbar();
+      this.renderReadoutBar();
     }
   }
 
@@ -2117,6 +2522,9 @@ class ReadoutApp {
     const editsCount = this.state.sessionStats.editsAccepted;
     const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
     const voiceTabActive = this.state.inspectorTab === "voice";
+    const canSendChat = this.bridge.hasCapability("message");
+    const showFromChatPill = this.state.sourceKind === "chat" && hasDoc;
+    const showToolbarSendChat = canSendChat && hasDoc && (editsCount > 0 || showFromChatPill);
 
     this.toolbarEl.innerHTML = `
       <div class="toolbar-left">
@@ -2135,6 +2543,11 @@ class ReadoutApp {
           aria-label="Document title"
           placeholder="Untitled Draft"
         />
+        ${
+          showFromChatPill
+            ? `<span class="source-pill source-pill-chat" title="Draft routed live from your chat conversation"><span class="source-pill-dot" aria-hidden="true"></span>From chat</span>`
+            : ""
+        }
       </div>
 
       <div class="toolbar-center">
@@ -2170,6 +2583,11 @@ class ReadoutApp {
           <span>Finish &amp; Scorecard</span>
           ${editsCount > 0 ? `<span class="btn-badge">${editsCount}</span>` : ""}
         </button>
+        ${
+          showToolbarSendChat
+            ? `<button class="btn btn-sm btn-send-chat" data-action="toolbar-send-chat" ${busy || this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</button>`
+            : ""
+        }
         <button class="btn btn-sm" data-action="undo" ${undoCount === 0 ? "disabled" : ""} title="Undo last edit (Cmd/Ctrl+Z)">
           Undo ${undoCount > 0 ? `<span class="btn-badge">${undoCount}</span>` : ""}
         </button>
@@ -2224,6 +2642,10 @@ class ReadoutApp {
 
     this.toolbarEl.querySelector('[data-action="open-scorecard"]')?.addEventListener("click", () => {
       void this.openScorecardModal();
+    });
+
+    this.toolbarEl.querySelector('[data-action="toolbar-send-chat"]')?.addEventListener("click", () => {
+      void this.handleSendPolishedDocToChat();
     });
 
     this.toolbarEl.querySelector('[data-action="undo"]')?.addEventListener("click", () => {
@@ -2289,7 +2711,7 @@ class ReadoutApp {
           <span class="readout-metric-item"><strong>0</strong> words</span>
         </div>
         <div>
-          <span class="readout-session-note">Paste Markdown or drop a .md file to begin</span>
+          <span class="readout-session-note">Paste Markdown, drop a .md file, or route a chat draft here</span>
         </div>
       `;
       return;
@@ -2300,6 +2722,7 @@ class ReadoutApp {
     const edits = this.state.sessionStats.editsAccepted;
     const allSuggestions = this.getAllSuggestions();
     const hasHigh = allSuggestions.some((s) => s.severity === "high");
+    const canSendChat = this.bridge.hasCapability("message");
 
     let voicePillHtml = `<span class="pill-badge neutral">${this.state.inspectLoading ? "Scoring…" : "Voice —"}</span>`;
     if (insp) {
@@ -2328,10 +2751,23 @@ class ReadoutApp {
           ? `<span class="pill-badge neutral">No automated flags</span>`
           : "";
 
-    const rightNoteHtml =
-      edits > 0
-        ? `<button class="btn btn-ghost btn-sm" data-action="bar-scorecard">${edits} edit${edits === 1 ? "" : "s"} accepted · View Scorecard →</button>`
-        : `<span class="readout-session-note hide-xs">Highlight any passage to refine</span>`;
+    let rightNoteHtml: string;
+    if (edits > 0) {
+      rightNoteHtml = `
+        <div class="readout-bar-actions">
+          <button class="btn btn-ghost btn-sm" data-action="bar-scorecard">${edits} edit${edits === 1 ? "" : "s"} accepted · Scorecard →</button>
+          ${
+            canSendChat
+              ? `<button class="btn btn-primary btn-sm" data-action="bar-send-chat" ${this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</button>`
+              : ""
+          }
+        </div>
+      `;
+    } else if (this.state.sourceKind === "chat" && canSendChat) {
+      rightNoteHtml = `<span class="readout-session-note hide-xs">Routed from chat · highlight any passage to refine</span>`;
+    } else {
+      rightNoteHtml = `<span class="readout-session-note hide-xs">Highlight any passage to refine</span>`;
+    }
 
     this.readoutBarEl.innerHTML = `
       <div class="readout-metrics">
@@ -2354,6 +2790,10 @@ class ReadoutApp {
 
     this.readoutBarEl.querySelector('[data-action="bar-scorecard"]')?.addEventListener("click", () => {
       void this.openScorecardModal();
+    });
+
+    this.readoutBarEl.querySelector('[data-action="bar-send-chat"]')?.addEventListener("click", () => {
+      void this.handleSendPolishedDocToChat();
     });
   }
 
@@ -2672,7 +3112,7 @@ class ReadoutApp {
         <div class="empty-selection-box">
           <h3>Where to Tighten</h3>
           <p class="settings-note">
-            Paste a Markdown draft, drop a <code>.md</code> file, or ask your agent to open a document in Readout.
+            Paste Markdown, drop a <code>.md</code> file, or say &ldquo;Open that in Readout&rdquo; after drafting in chat.
           </p>
           <p class="settings-note">
             Readout automatically surfaces long sentences (&gt;32w), wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections, and AI phrasing — ready to tighten in one click.
@@ -2887,18 +3327,10 @@ class ReadoutApp {
       return `<button type="button" class="preset-chip ${active ? "active" : ""}" data-preset="${escapeHtml(preset)}">${escapeHtml(preset)}</button>`;
     }).join("");
 
-    const audienceOptionsList = AUDIENCE_OPTIONS.includes(
-      this.state.audience as (typeof AUDIENCE_OPTIONS)[number],
-    )
-      ? [...AUDIENCE_OPTIONS]
-      : [this.state.audience, ...AUDIENCE_OPTIONS];
-
-    const audienceOptsHtml = audienceOptionsList
-      .map(
-        (aud) =>
-          `<option value="${escapeHtml(aud)}" ${this.state.audience === aud ? "selected" : ""}>${escapeHtml(aud)}</option>`,
-      )
-      .join("");
+    const resolvedAudiences = this.getResolvedAudiences();
+    const audienceOptsHtml = buildAudienceSelectOptionsHtml(resolvedAudiences, this.state.audience);
+    const customAudienceInlineHtml = this.buildCustomAudienceInlineHtml("refine");
+    const audienceDefaultsHtml = this.buildAudienceDefaultsHtml(this.state.audience, "refine");
 
     const hostActionsHtml =
       caps.canUpdateModelContext || caps.canSendMessage
@@ -2986,6 +3418,9 @@ class ReadoutApp {
             </select>
           </label>
         </div>
+
+        ${customAudienceInlineHtml}
+        ${audienceDefaultsHtml}
 
         <label class="checkbox-row">
           <input type="checkbox" id="context-checkbox" ${this.state.includeContext ? "checked" : ""} />
@@ -3326,9 +3761,22 @@ class ReadoutApp {
 
     const audSelect = this.inspectorScrollEl.querySelector<HTMLSelectElement>("#audience-select");
     audSelect?.addEventListener("change", () => {
+      if (audSelect.value === ADD_CUSTOM_AUDIENCE_VALUE) {
+        this.state.addingCustomAudienceFor = "refine";
+        this.state.customAudienceDraft = "";
+        this.renderInspector();
+        requestAnimationFrame(() => {
+          this.inspectorScrollEl.querySelector<HTMLInputElement>("#custom-audience-input")?.focus();
+        });
+        return;
+      }
       this.state.audience = audSelect.value;
       this.state.audienceTouchedByUser = true;
+      this.state.addingCustomAudienceFor = null;
+      this.renderInspector();
     });
+
+    this.bindAudienceDefaultsAndCustomEvents("refine");
 
     const modeSelect = this.inspectorScrollEl.querySelector<HTMLSelectElement>("#mode-select");
     modeSelect?.addEventListener("change", () => {
@@ -3411,6 +3859,169 @@ class ReadoutApp {
   }
 
   // ========================================================================
+  // Audience Defaults Disclosure & Inline Custom Audience Creator
+  // ========================================================================
+
+  private buildCustomAudienceInlineHtml(context: "refine" | "voice"): string {
+    if (this.state.addingCustomAudienceFor !== context) return "";
+    return `
+      <div class="custom-audience-inline" data-custom-aud-ctx="${context}">
+        <div class="custom-audience-inline-label">Add custom audience (saved to <code>voice.md</code>)</div>
+        <div class="custom-audience-inline-row">
+          <input
+            id="custom-audience-input"
+            class="field-input"
+            type="text"
+            value="${escapeHtml(this.state.customAudienceDraft)}"
+            placeholder="e.g. biotech investors, law students, product managers"
+            autocomplete="off"
+          />
+          <button type="button" class="btn btn-primary btn-sm" data-action="save-custom-audience" ${this.state.savingCustomAudience ? "disabled" : ""}>
+            ${this.state.savingCustomAudience ? "Saving…" : "Save"}
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="cancel-custom-audience" ${this.state.savingCustomAudience ? "disabled" : ""}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  private buildAudienceDefaultsHtml(audienceValue: string, context: "refine" | "voice"): string {
+    const resolvedList = this.getResolvedAudiences();
+    const preset =
+      findAudiencePreset(audienceValue, resolvedList) ??
+      (audienceValue.trim() ? makeCustomAudiencePreset(audienceValue) : resolvedList[0]);
+    if (!preset) return "";
+
+    const prefs = preset.default_preferences ?? [];
+    const preserve = preset.always_preserve ?? [];
+    const avoid = preset.avoid ?? [];
+    const total = prefs.length + preserve.length + avoid.length;
+    const isOpen =
+      context === "refine"
+        ? this.state.refineAudienceDefaultsOpen
+        : this.state.voiceAudienceDefaultsOpen;
+
+    const summaryText =
+      total > 0
+        ? `Audience defaults (${prefs.length} preferences · ${preserve.length} preserve · ${avoid.length} avoid)`
+        : `Audience defaults (${preset.label})`;
+
+    const renderGroup = (
+      title: string,
+      items: string[],
+      category: Exclude<VoiceRuleCategory, "taste_note">,
+    ): string => {
+      if (items.length === 0) return "";
+      const rows = items
+        .map((rule) => {
+          const saved = voiceProfileContainsRule(this.state.voiceProfile, rule);
+          const actionHtml = saved
+            ? `<span class="aud-rule-saved">✓ In My Voice</span>`
+            : `<button type="button" class="aud-copy-btn" data-copy-aud-rule="${escapeHtml(rule)}" data-copy-aud-cat="${category}" ${this.state.voiceSaving ? "disabled" : ""}>+ Copy to My Voice</button>`;
+          return `
+            <div class="audience-defaults-item">
+              <span class="audience-defaults-item-text">${escapeHtml(rule)}</span>
+              ${actionHtml}
+            </div>
+          `;
+        })
+        .join("");
+
+      return `
+        <div class="audience-defaults-group">
+          <div class="audience-defaults-group-title">${escapeHtml(title)}</div>
+          <div class="audience-defaults-list">${rows}</div>
+        </div>
+      `;
+    };
+
+    return `
+      <details class="audience-defaults" data-aud-defaults-ctx="${context}" ${isOpen ? "open" : ""}>
+        <summary>${escapeHtml(summaryText)}</summary>
+        <div class="audience-defaults-body">
+          ${
+            preset.description
+              ? `<p class="audience-defaults-desc"><strong>${escapeHtml(preset.label)}:</strong> ${escapeHtml(preset.description)}</p>`
+              : ""
+          }
+          ${renderGroup("Preferences", prefs, "preference")}
+          ${renderGroup("Always preserve", preserve, "preserve")}
+          ${renderGroup("Avoid", avoid, "avoid")}
+        </div>
+      </details>
+    `;
+  }
+
+  private bindAudienceDefaultsAndCustomEvents(context: "refine" | "voice"): void {
+    const detailsEl = this.inspectorScrollEl.querySelector<HTMLDetailsElement>(
+      `details.audience-defaults[data-aud-defaults-ctx="${context}"]`,
+    );
+    detailsEl?.addEventListener("toggle", () => {
+      if (context === "refine") {
+        this.state.refineAudienceDefaultsOpen = detailsEl.open;
+      } else {
+        this.state.voiceAudienceDefaultsOpen = detailsEl.open;
+      }
+    });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>("[data-copy-aud-rule]")
+      .forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const rule = btn.dataset.copyAudRule ?? "";
+          const cat = (btn.dataset.copyAudCat as Exclude<VoiceRuleCategory, "taste_note">) || "preference";
+          if (!rule) return;
+          const ok = await this.saveTasteNoteToVoice(rule, cat);
+          if (ok) {
+            this.showToast("Copied rule to My Voice (voice.md)");
+          }
+        });
+      });
+
+    if (this.state.addingCustomAudienceFor === context) {
+      const inputEl = this.inspectorScrollEl.querySelector<HTMLInputElement>(
+        "#custom-audience-input",
+      );
+      const submitCustom = () => {
+        const val = (inputEl?.value ?? this.state.customAudienceDraft).trim();
+        void this.saveCustomAudience(val, context);
+      };
+
+      inputEl?.addEventListener("input", () => {
+        this.state.customAudienceDraft = inputEl.value;
+      });
+      inputEl?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          submitCustom();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.state.addingCustomAudienceFor = null;
+          this.state.customAudienceDraft = "";
+          this.renderInspector();
+        }
+      });
+
+      this.inspectorScrollEl
+        .querySelector('[data-action="save-custom-audience"]')
+        ?.addEventListener("click", () => {
+          submitCustom();
+        });
+
+      this.inspectorScrollEl
+        .querySelector('[data-action="cancel-custom-audience"]')
+        ?.addEventListener("click", () => {
+          this.state.addingCustomAudienceFor = null;
+          this.state.customAudienceDraft = "";
+          this.renderInspector();
+        });
+    }
+  }
+
+  // ========================================================================
   // My Voice Memory Tab (voice.md)
   // ========================================================================
 
@@ -3472,11 +4083,16 @@ class ReadoutApp {
           <span class="card-title">
             Personal Voice File
             <span class="pill-badge info">${escapeHtml(formatPlatformLabel(vp.platform))}</span>
-            <span class="pill-badge ${vp.exists ? "clean" : "neutral"}">${vp.exists ? "Saved" : "New"}</span>
+            ${vp.exists ? `<span class="pill-badge clean">Saved</span>` : ""}
           </span>
           <button type="button" class="btn btn-ghost btn-sm" data-action="copy-voice-path">Copy path</button>
         </div>
         <code class="voice-path-code">${escapeHtml(vp.path)}</code>
+        ${
+          !vp.exists
+            ? `<p class="settings-note voice-unsaved-note">Not written to disk yet — saves automatically when you add your first preference.</p>`
+            : ""
+        }
         ${
           vp.repo_override_path
             ? `<p class="settings-note" style="margin-top:6px;">Repo override active: <code>${escapeHtml(vp.repo_override_path)}</code></p>`
@@ -3542,12 +4158,11 @@ class ReadoutApp {
       `;
     };
 
-    const currentAudience = vp.default_audience || AUDIENCE_OPTIONS[0];
-    const voiceAudOptions = AUDIENCE_OPTIONS.includes(
-      currentAudience as (typeof AUDIENCE_OPTIONS)[number],
-    )
-      ? [...AUDIENCE_OPTIONS]
-      : [currentAudience, ...AUDIENCE_OPTIONS];
+    const resolvedAudiences = this.getResolvedAudiences();
+    const currentAudience = this.resolveAudienceValue(vp.default_audience || DEFAULT_AUDIENCE_VALUE);
+    const voiceAudOptsHtml = buildAudienceSelectOptionsHtml(resolvedAudiences, currentAudience);
+    const voiceCustomAudienceInlineHtml = this.buildCustomAudienceInlineHtml("voice");
+    const voiceAudienceDefaultsHtml = this.buildAudienceDefaultsHtml(currentAudience, "voice");
 
     const totalRules = countVoiceRules(vp);
     const rulesEditorBodyHtml =
@@ -3594,14 +4209,12 @@ class ReadoutApp {
           <label class="field-label" style="margin-top:10px;">
             Default Audience
             <select class="field-select" id="voice-default-audience">
-              ${voiceAudOptions
-                .map(
-                  (aud) =>
-                    `<option value="${escapeHtml(aud)}" ${currentAudience === aud ? "selected" : ""}>${escapeHtml(aud)}</option>`,
-                )
-                .join("")}
+              ${voiceAudOptsHtml}
             </select>
           </label>
+
+          ${voiceCustomAudienceInlineHtml}
+          ${voiceAudienceDefaultsHtml}
 
           ${
             totalRules === 0
@@ -3702,8 +4315,20 @@ class ReadoutApp {
       "#voice-default-audience",
     );
     audSelect?.addEventListener("change", () => {
+      if (audSelect.value === ADD_CUSTOM_AUDIENCE_VALUE) {
+        this.state.addingCustomAudienceFor = "voice";
+        this.state.customAudienceDraft = "";
+        this.renderInspector();
+        requestAnimationFrame(() => {
+          this.inspectorScrollEl.querySelector<HTMLInputElement>("#custom-audience-input")?.focus();
+        });
+        return;
+      }
+      this.state.addingCustomAudienceFor = null;
       void this.updateVoiceDefaultAudience(audSelect.value);
     });
+
+    this.bindAudienceDefaultsAndCustomEvents("voice");
 
     this.inspectorScrollEl
       .querySelectorAll<HTMLButtonElement>("[data-remove-voice-rule]")
@@ -4049,7 +4674,6 @@ class ReadoutApp {
       return;
     }
 
-    const caps = this.bridge.getHostCapabilities();
     let bodyHtml = "";
     let hasResult = false;
 
@@ -4079,9 +4703,11 @@ class ReadoutApp {
       bodyHtml = this.buildScorecardBodyHtml(this.state.scorecardResult);
     }
 
+    const canSendChat = this.bridge.hasCapability("message");
+    const hasDoc = this.state.markdown.trim().length > 0;
     const sendChatBtn =
-      hasResult && caps.canSendMessage
-        ? `<button class="btn btn-primary btn-sm" data-action="scorecard-send-chat">Send Scorecard &amp; Polished Doc to Chat</button>`
+      !this.state.scorecardLoading && hasDoc && canSendChat
+        ? `<button class="btn btn-primary btn-sm" data-action="scorecard-send-chat" ${this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</button>`
         : "";
 
     this.scorecardHostEl.innerHTML = `
@@ -4500,6 +5126,7 @@ class ReadoutApp {
         this.renderSettingsPopover();
         await this.refreshStatus();
         await this.refreshVoiceProfile(true);
+        await this.refreshAudiences();
         if (this.state.markdown.trim()) {
           void this.runInspectNow();
         }

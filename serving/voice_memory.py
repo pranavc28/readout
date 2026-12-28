@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from serving.audiences import resolve_audience
 from serving.prompts import TASTE_PRESETS
 
 DEFAULT_AUDIENCE = "peer software engineers"
@@ -177,6 +178,20 @@ def _parse_voice_markdown(markdown: str) -> dict[str, Any]:
     default_audience = DEFAULT_AUDIENCE
     preferred_take = "auto"
     take_stats = {"crisp": 0, "steady": 0}
+    custom_audiences: list[str] = []
+    seen_custom_audiences: set[str] = set()
+
+    def _add_custom_audience(raw_name: str) -> None:
+        cleaned_name = " ".join(raw_name.strip().split())
+        if not cleaned_name or cleaned_name.lower() in ("none", "(none)", "n/a"):
+            return
+        resolved = resolve_audience(cleaned_name)
+        if not resolved["is_custom"]:
+            return
+        nk = _norm_key(resolved["value"])
+        if nk and nk not in seen_custom_audiences:
+            seen_custom_audiences.add(nk)
+            custom_audiences.append(resolved["value"])
 
     bucket_map: dict[str, list[str]] = {
         "preferences": preferences,
@@ -219,11 +234,17 @@ def _parse_voice_markdown(markdown: str) -> dict[str, Any]:
                 if m_picks:
                     take_stats["crisp"] = int(m_picks.group(1))
                     take_stats["steady"] = int(m_picks.group(2))
+            elif low.startswith("custom audiences:") or low.startswith("custom audience:"):
+                val = item.split(":", 1)[1].strip()
+                for part in re.split(r"[,;]+", val):
+                    _add_custom_audience(part)
         elif cur_section in bucket_map:
             nk = _norm_key(item)
             if nk and nk not in seen_per_bucket[cur_section]:
                 seen_per_bucket[cur_section].add(nk)
                 bucket_map[cur_section].append(item)
+
+    _add_custom_audience(default_audience)
 
     return {
         "preferences": preferences,
@@ -231,6 +252,7 @@ def _parse_voice_markdown(markdown: str) -> dict[str, Any]:
         "avoid": avoid,
         "taste_notes": taste_notes,
         "default_audience": default_audience,
+        "custom_audiences": custom_audiences,
         "preferred_take": preferred_take,
         "take_stats": take_stats,
     }
@@ -288,18 +310,48 @@ def _update_defaults_section(
     *,
     audience: str | None = None,
     chosen_take: str | None = None,
+    custom_audience: str | None = None,
+    custom_audiences: list[str] | None = None,
 ) -> str:
-    """Update default audience, preferred take, and recorded pick counters in ``## Defaults``."""
+    """Update default audience, custom audiences, preferred take, and recorded pick counters in ``## Defaults``."""
     parsed = _parse_voice_markdown(markdown)
     cur_audience = parsed["default_audience"]
     cur_preferred = parsed["preferred_take"]
+    cur_custom_audiences = list(parsed["custom_audiences"])
+    seen_custom = {_norm_key(a) for a in cur_custom_audiences}
     crisp = int(parsed["take_stats"]["crisp"])
     steady = int(parsed["take_stats"]["steady"])
 
+    def _add_custom(raw_val: str) -> bool:
+        cleaned_val = " ".join(raw_val.strip().split())
+        if not cleaned_val:
+            return False
+        res = resolve_audience(cleaned_val)
+        if not res["is_custom"]:
+            return False
+        nk = _norm_key(res["value"])
+        if nk and nk not in seen_custom:
+            seen_custom.add(nk)
+            cur_custom_audiences.append(res["value"])
+            return True
+        return False
+
     changed = False
     if audience and audience.strip():
-        cur_audience = audience.strip()
+        resolved_aud = resolve_audience(audience)
+        cur_audience = resolved_aud["value"]
         changed = True
+        if resolved_aud["is_custom"]:
+            _add_custom(resolved_aud["value"])
+
+    if custom_audience and custom_audience.strip():
+        if _add_custom(custom_audience):
+            changed = True
+
+    if custom_audiences:
+        for raw_ca in custom_audiences:
+            if raw_ca and str(raw_ca).strip() and _add_custom(str(raw_ca)):
+                changed = True
 
     if chosen_take and chosen_take.strip():
         norm_take = chosen_take.strip().lower().replace("-", "_").replace(" ", "_")
@@ -323,6 +375,8 @@ def _update_defaults_section(
         f"- Preferred take: {cur_preferred}",
         f"- Recorded picks: crisp={crisp}, steady={steady}",
     ]
+    if cur_custom_audiences:
+        default_lines.append(f"- Custom audiences: {', '.join(cur_custom_audiences)}")
 
     span = _find_section_span(markdown, "Defaults")
     if span is None:
@@ -343,6 +397,8 @@ def _update_defaults_section(
                 low.startswith("default audience:")
                 or low.startswith("preferred take:")
                 or low.startswith("recorded picks:")
+                or low.startswith("custom audiences:")
+                or low.startswith("custom audience:")
             ):
                 continue
         if ln.strip():
@@ -477,6 +533,7 @@ def get_voice_profile(
         "preserve": parsed["preserve"],
         "taste_notes": parsed["taste_notes"],
         "default_audience": parsed["default_audience"],
+        "custom_audiences": parsed["custom_audiences"],
         "preferred_take": parsed["preferred_take"],
         "take_stats": parsed["take_stats"],
     }
@@ -505,6 +562,8 @@ def record_voice_preference(
     category: str = "preference",
     taste_presets: list[str] | None = None,
     audience: str | None = None,
+    custom_audience: str | None = None,
+    custom_audiences: list[str] | None = None,
     chosen_take: str | None = None,
     platform: str | None = None,
     cwd: str | Path | None = None,
@@ -541,6 +600,8 @@ def record_voice_preference(
     markdown = _update_defaults_section(
         markdown,
         audience=audience,
+        custom_audience=custom_audience,
+        custom_audiences=custom_audiences,
         chosen_take=chosen_take,
     )
 

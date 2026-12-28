@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Iterable
 
+from serving.audiences import format_audience_guidance, resolve_audience
+
 GROUNDING_RULE = (
     "Treat the source material below as the sole technical ground truth. "
     "Do not invent APIs, flags, identifiers, URLs, guarantees, or verification results "
@@ -10,6 +12,12 @@ GROUNDING_RULE = (
 )
 
 AIM_BOTH = "Prioritize clear technical reasoning and a natural engineering voice."
+AIM_AUDIENCE_CALIBRATED = "Prioritize clear reasoning and a natural voice calibrated for the target audience."
+
+AUDIENCE_PRECEDENCE_NOTE = (
+    "If the Author Voice Profile or Author Taste Instructions conflict with "
+    "Audience Defaults, follow the author's preferences."
+)
 
 SURGICAL_PREFIX = (
     "This is a standalone section-level rewrite. Preserve the `#` document title and "
@@ -111,15 +119,31 @@ def build_grounded_prompt(
     if not isinstance(source_text, str) or not source_text.strip():
         raise ValueError("Grounded prompt requires non-empty source_text")
 
-    aud = (audience or "").strip() or "peer software engineers"
-    parts: list[str] = [
-        (
+    resolved_aud = resolve_audience(audience)
+    aud = resolved_aud["value"]
+    if resolved_aud["group"] == "Engineering":
+        lead_line = (
             f"Rewrite the design proposal below for {aud} while preserving every technical fact, "
             "code block, identifier, constraint, modality, and open question from the source."
-        ),
-        AIM_BOTH,
+        )
+        aim_line = AIM_BOTH
+    else:
+        lead_line = (
+            f"Rewrite the document below for {aud} while preserving every fact, citation, metric, "
+            "unit, equation, code block, constraint, qualifier, and open question from the source."
+        )
+        aim_line = AIM_AUDIENCE_CALIBRATED
+
+    parts: list[str] = [
+        lead_line,
+        aim_line,
         GROUNDING_RULE,
     ]
+
+    if not resolved_aud["is_custom"]:
+        audience_block = format_audience_guidance(aud)
+        if audience_block:
+            parts.append(f"{audience_block}\n\n{AUDIENCE_PRECEDENCE_NOTE}")
 
     voice_block = format_voice_profile(voice_profile_text)
     if voice_block:
@@ -167,14 +191,26 @@ def build_selection_prompt(
     if not isinstance(selection_text, str) or not selection_text.strip():
         raise ValueError("Selection prompt requires non-empty selection_text")
 
-    aud = (audience or "").strip() or "peer software engineers"
-    parts: list[str] = [
-        (
+    resolved_aud = resolve_audience(audience)
+    aud = resolved_aud["value"]
+    if resolved_aud["group"] == "Engineering":
+        lead_line = (
             f"Rewrite ONLY the highlighted excerpt in `## Highlighted Selection to Rewrite` for {aud}. "
             "Preserve every technical fact, identifier, code block, CLI flag, number, constraint, "
             "and modality from the highlighted selection."
-        ),
-        AIM_BOTH,
+        )
+        aim_line = AIM_BOTH
+    else:
+        lead_line = (
+            f"Rewrite ONLY the highlighted excerpt in `## Highlighted Selection to Rewrite` for {aud}. "
+            "Preserve every fact, citation, metric, unit, equation, identifier, code block, "
+            "constraint, and qualifier from the highlighted selection."
+        )
+        aim_line = AIM_AUDIENCE_CALIBRATED
+
+    parts: list[str] = [
+        lead_line,
+        aim_line,
         GROUNDING_RULE,
         (
             "Output Contract: Return ONLY the rewritten text for the highlighted selection. "
@@ -202,6 +238,11 @@ def build_selection_prompt(
         if after_clean:
             ctx_lines.extend(["", "### Following Text (Read-Only)", after_clean])
         parts.append("\n".join(ctx_lines))
+
+    if not resolved_aud["is_custom"]:
+        audience_block = format_audience_guidance(aud)
+        if audience_block:
+            parts.append(f"{audience_block}\n\n{AUDIENCE_PRECEDENCE_NOTE}")
 
     voice_block = format_voice_profile(voice_profile_text)
     if voice_block:

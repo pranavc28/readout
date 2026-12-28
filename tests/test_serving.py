@@ -16,6 +16,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from mcp_server.server import READOUT_UI_URI, STATUS_RESOURCE_URI, create_mcp_server
+from serving.audiences import format_audience_guidance, list_audiences, resolve_audience
 from serving.cli import main as cli_main
 from serving.engine import ReadoutEngine, compute_pair_similarity, strip_context_echo
 from serving.fidelity import (
@@ -1120,6 +1121,7 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
                 "polish_document",
                 "polish_selection",
                 "open_readout",
+                "list_audiences",
                 "inspect_routing",
                 "check_fidelity",
                 "compute_scorecard",
@@ -1134,6 +1136,7 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
                 "app_scorecard",
                 "app_get_voice_profile",
                 "app_update_voice_profile",
+                "app_list_audiences",
             }
             self.assertTrue(expected_model_tools.issubset(tools.keys()))
             self.assertTrue(expected_app_tools.issubset(tools.keys()))
@@ -1786,6 +1789,391 @@ class TestVoiceMemoryAndInjection(unittest.TestCase):
                     rc_show = cli_main(["voice", "--show"])
                 self.assertEqual(rc_show, 0)
                 self.assertIn("Keep tables untouched.", buf_show.getvalue())
+
+
+class TestAudiencesAndChatRouting(unittest.TestCase):
+    def test_builtin_audiences_registry_groups_and_researched_rules(self) -> None:
+        audiences = list_audiences()
+        self.assertEqual(len(audiences), 7)
+
+        ids = [a["id"] for a in audiences]
+        self.assertEqual(
+            ids,
+            [
+                "peer_software_engineers",
+                "staff_principal_engineers",
+                "engineering_leadership",
+                "oss_contributors",
+                "students",
+                "phd_engineering",
+                "medical_students",
+            ],
+        )
+
+        by_id = {a["id"]: a for a in audiences}
+        req_keys = {
+            "id",
+            "value",
+            "label",
+            "group",
+            "is_custom",
+            "description",
+            "recommended_tone",
+            "default_preferences",
+            "always_preserve",
+            "avoid",
+        }
+        for aud in audiences:
+            self.assertTrue(req_keys.issubset(aud.keys()), aud["id"])
+            self.assertFalse(aud["is_custom"])
+            self.assertTrue(aud["default_preferences"])
+            self.assertTrue(aud["always_preserve"])
+            self.assertTrue(aud["avoid"])
+
+        eng_groups = [a["id"] for a in audiences if a["group"] == "Engineering"]
+        acad_groups = [a["id"] for a in audiences if a["group"] == "Academic & Clinical"]
+        self.assertEqual(len(eng_groups), 4)
+        self.assertEqual(len(acad_groups), 3)
+
+        # Spot-check researched domain invariants
+        med = by_id["medical_students"]
+        self.assertEqual(med["value"], "medical students")
+        self.assertEqual(med["label"], "Medical students & clinical trainees")
+        med_blob = json.dumps(med).lower()
+        self.assertIn("epistemic inflation", med_blob)
+        self.assertIn("pertinent negative", med_blob)
+        self.assertIn("joint commission", med_blob)
+        self.assertIn("patient with diabetes", med_blob)
+
+        phd = by_id["phd_engineering"]
+        self.assertEqual(phd["value"], "PhD students in engineering")
+        phd_blob = json.dumps(phd).lower()
+        self.assertIn("latex", phd_blob)
+        self.assertIn("double-blind", phd_blob)
+        self.assertIn("delve", phd_blob)
+        self.assertIn("theorem", phd_blob)
+
+        stu = by_id["students"]
+        self.assertEqual(stu["value"], "students")
+        self.assertEqual(stu["label"], "Students (undergrad / grad)")
+        stu_blob = json.dumps(stu).lower()
+        self.assertIn("claim-first", stu_blob)
+        self.assertIn("si units", stu_blob)
+        self.assertIn("throughout history", stu_blob)
+
+        # Deep-copy safety
+        audiences[0]["default_preferences"].append("MUTATED")
+        self.assertNotIn("MUTATED", list_audiences()[0]["default_preferences"])
+
+    def test_resolve_audience_aliases_and_custom_fallback(self) -> None:
+        alias_cases = [
+            (None, "peer_software_engineers", "peer software engineers"),
+            ("", "peer_software_engineers", "peer software engineers"),
+            ("swe", "peer_software_engineers", "peer software engineers"),
+            ("Peer software engineers", "peer_software_engineers", "peer software engineers"),
+            ("staff", "staff_principal_engineers", "staff & principal engineers"),
+            ("Staff & principal engineers", "staff_principal_engineers", "staff & principal engineers"),
+            ("exec", "engineering_leadership", "engineering leadership"),
+            ("leadership", "engineering_leadership", "engineering leadership"),
+            ("oss", "oss_contributors", "external OSS contributors"),
+            ("student", "students", "students"),
+            ("Students (undergrad / grad)", "students", "students"),
+            ("phd", "phd_engineering", "PhD students in engineering"),
+            ("PhD Engineering", "phd_engineering", "PhD students in engineering"),
+            ("med", "medical_students", "medical students"),
+            ("med students", "medical_students", "medical students"),
+            ("medical", "medical_students", "medical students"),
+            ("medical_students", "medical_students", "medical students"),
+        ]
+        for raw, expected_id, expected_value in alias_cases:
+            res = resolve_audience(raw)
+            self.assertEqual(res["id"], expected_id, f"alias={raw!r}")
+            self.assertEqual(res["value"], expected_value, f"alias={raw!r}")
+            self.assertFalse(res["is_custom"], f"alias={raw!r}")
+
+        custom = resolve_audience("  biotech   investors ")
+        self.assertTrue(custom["is_custom"])
+        self.assertEqual(custom["value"], "biotech investors")
+        self.assertEqual(custom["label"], "biotech investors")
+        self.assertEqual(custom["group"], "Custom")
+        self.assertEqual(custom["id"], "custom_biotech_investors")
+        self.assertTrue(custom["default_preferences"])
+
+    def test_format_audience_guidance_and_prompt_precedence_order(self) -> None:
+        for aud in list_audiences():
+            block = format_audience_guidance(aud["value"], max_chars=800)
+            self.assertLessEqual(len(block), 800, aud["id"])
+            self.assertTrue(block.startswith(f"## Audience Writing Defaults ({aud['label']})"))
+            self.assertIn("- Preferences:", block)
+            self.assertIn("- Always preserve:", block)
+            self.assertIn("- Avoid:", block)
+
+        # Tight cap keeps all three bullets within budget
+        tight = format_audience_guidance("medical students", max_chars=360)
+        self.assertLessEqual(len(tight), 360)
+        self.assertIn("- Preferences:", tight)
+        self.assertIn("- Always preserve:", tight)
+        self.assertIn("- Avoid:", tight)
+
+        # Prompt injection order: Audience Defaults BEFORE Author Voice Profile & Author Taste
+        precedence_note = (
+            "If the Author Voice Profile or Author Taste Instructions conflict with "
+            "Audience Defaults, follow the author's preferences."
+        )
+        voice_summary = "- Keep sentences under 20 words.\n- Prefer active verbs."
+
+        doc_prompt = build_grounded_prompt(
+            "# Clinical Case\n\n## Assessment\n\nFindings consistent with pneumonia.",
+            audience="med students",
+            voice_profile_text=voice_summary,
+            user_guidance="Use bulleted A&P format.",
+        )
+        self.assertIn("## Audience Writing Defaults (Medical students & clinical trainees)", doc_prompt)
+        self.assertIn(precedence_note, doc_prompt)
+        self.assertIn("## Author Voice Profile (Persistent Preferences)", doc_prompt)
+        self.assertIn("## Author Taste & Revision Instructions", doc_prompt)
+        idx_aud = doc_prompt.index("## Audience Writing Defaults")
+        idx_prec = doc_prompt.index(precedence_note)
+        idx_voice = doc_prompt.index("## Author Voice Profile (Persistent Preferences)")
+        idx_taste = doc_prompt.index("## Author Taste & Revision Instructions")
+        self.assertLess(idx_aud, idx_prec)
+        self.assertLess(idx_prec, idx_voice)
+        self.assertLess(idx_voice, idx_taste)
+
+        sel_prompt = build_selection_prompt(
+            "Our method significantly outperforms prior baselines.",
+            audience="phd",
+            voice_profile_text=voice_summary,
+            user_guidance="Cite p < 0.01 explicitly.",
+        )
+        self.assertIn("## Audience Writing Defaults (PhD students in engineering)", sel_prompt)
+        self.assertIn(precedence_note, sel_prompt)
+        self.assertLess(
+            sel_prompt.index("## Audience Writing Defaults"),
+            sel_prompt.index("## Author Voice Profile (Persistent Preferences)"),
+        )
+        self.assertLess(
+            sel_prompt.index("## Author Voice Profile (Persistent Preferences)"),
+            sel_prompt.index("## Author Taste & Revision Instructions"),
+        )
+
+        # Custom audience does NOT inject built-in Audience Writing Defaults block
+        custom_doc_prompt = build_grounded_prompt(
+            "# Series B Memo\n\n## Pipeline\n\nPhase 2 data arrives in Q3.",
+            audience="biotech investors",
+            voice_profile_text=voice_summary,
+        )
+        self.assertIn("for biotech investors", custom_doc_prompt)
+        self.assertNotIn("## Audience Writing Defaults", custom_doc_prompt)
+        self.assertIn("## Author Voice Profile (Persistent Preferences)", custom_doc_prompt)
+
+    def test_custom_audience_persistence_in_voice_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            voice_file = Path(tmp) / "voice.md"
+            with mock.patch.dict(os.environ, {"READOUT_VOICE_PATH": str(voice_file)}, clear=False):
+                p0 = get_voice_profile()
+                self.assertEqual(p0["custom_audiences"], [])
+
+                p1 = record_voice_preference(audience="biotech investors")
+                self.assertEqual(p1["default_audience"], "biotech investors")
+                self.assertEqual(p1["custom_audiences"], ["biotech investors"])
+                self.assertIn("- Custom audiences: biotech investors", voice_file.read_text(encoding="utf8"))
+
+                # Switching back to a built-in default preserves saved custom audiences
+                p2 = record_voice_preference(audience="phd", custom_audience="patent attorneys")
+                self.assertEqual(p2["default_audience"], "PhD students in engineering")
+                self.assertEqual(p2["custom_audiences"], ["biotech investors", "patent attorneys"])
+
+                # Case-insensitive deduplication
+                p3 = record_voice_preference(custom_audience="BIOTECH INVESTORS")
+                self.assertEqual(p3["custom_audiences"], ["biotech investors", "patent attorneys"])
+
+                # Manual raw_markdown edit with Custom audiences parses cleanly
+                p4 = save_voice_markdown(
+                    "# Readout Voice & Style Memory\n\n"
+                    "## Defaults\n"
+                    "- Default audience: medical students\n"
+                    "- Custom audiences: clinical reviewers, biotech investors\n"
+                )
+                self.assertEqual(p4["default_audience"], "medical students")
+                self.assertEqual(p4["custom_audiences"], ["clinical reviewers", "biotech investors"])
+
+    def test_engine_audiences_builtin_and_custom_in_selection_and_document(self) -> None:
+        captured_prompts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf8"))
+            captured_prompts.append(body["messages"][0]["content"])
+            return httpx.Response(200, json={"choices": [{"message": {"content": "## Assessment\n\nClean text."}}]})
+
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            voice_file = Path(tmp) / "voice.md"
+            with mock.patch.dict(os.environ, {"READOUT_VOICE_PATH": str(voice_file)}, clear=False):
+                sel_res = engine.polish_selection(
+                    "Patient failed metformin therapy.",
+                    audience="med students",
+                    mode="ai_deslop",
+                    api_key="k",
+                )
+                self.assertEqual(sel_res["audience"], "medical students")
+                self.assertEqual(sel_res["audience_id"], "medical_students")
+                self.assertEqual(sel_res["audience_label"], "Medical students & clinical trainees")
+                self.assertFalse(sel_res["audience_is_custom"])
+                self.assertIn("Audience Writing Defaults (Medical students & clinical trainees)", captured_prompts[0])
+
+                doc_res = engine.polish_document(
+                    "# Trial Summary\n\n## Assessment\n\nPhase 2 endpoint met.",
+                    audience="biotech investors",
+                    mode="ai_deslop",
+                    remember_preference=True,
+                    api_key="k",
+                )
+                self.assertEqual(doc_res["audience"], "biotech investors")
+                self.assertEqual(doc_res["audience_label"], "biotech investors")
+                self.assertTrue(doc_res["audience_is_custom"])
+                self.assertIn("for biotech investors", captured_prompts[1])
+                self.assertNotIn("## Audience Writing Defaults", captured_prompts[1])
+
+                # Custom audience remembered in voice.md
+                reloaded = get_voice_profile()
+                self.assertEqual(reloaded["default_audience"], "biotech investors")
+                self.assertIn("biotech investors", reloaded["custom_audiences"])
+
+    def test_mcp_open_readout_chat_routing_and_list_audiences_tools(self) -> None:
+        srv = create_mcp_server(draft_store=DraftStore())
+
+        async def _verify() -> None:
+            tools = {t.name: t for t in await srv.list_tools()}
+            self.assertIn("list_audiences", tools)
+            self.assertIn("app_list_audiences", tools)
+            self.assertEqual(tools["app_list_audiences"].meta["ui"]["visibility"], ["app"])
+            self.assertIn("chat", (tools["open_readout"].description or "").lower())
+            self.assertIn("custom audience", (tools["polish_document"].description or "").lower())
+            self.assertIn("custom audience", (tools["polish_selection"].description or "").lower())
+
+            with tempfile.TemporaryDirectory() as tmp:
+                voice_file = Path(tmp) / "voice.md"
+                disk_file = Path(tmp) / "paper.md"
+                disk_file.write_text("# Disk Paper\n\n## Method\n\nRun ablation.\n", encoding="utf8")
+
+                with mock.patch.dict(os.environ, {"READOUT_VOICE_PATH": str(voice_file)}, clear=False):
+                    # 1. Chat-generated Markdown routed directly (no file on disk)
+                    chat_res = await srv.call_tool(
+                        "open_readout",
+                        {
+                            "markdown": "# Sparse Attention Ablation\n\n## Method\n\nWe evaluate 3 seeds.\n",
+                            "audience": "phd",
+                            "suggestions": [
+                                {
+                                    "heading": "Method",
+                                    "severity": "medium",
+                                    "title": "Report variance",
+                                    "detail": "Include standard deviation across the 3 seeds.",
+                                    "suggested_note": "Add ± std across seeds.",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertFalse(chat_res.is_error)
+                    sc_chat = chat_res.structured_content
+                    self.assertEqual(sc_chat["source_kind"], "chat")
+                    self.assertEqual(sc_chat["title"], "Sparse Attention Ablation")
+                    self.assertEqual(sc_chat["audience"], "PhD students in engineering")
+                    self.assertEqual(len(sc_chat["audiences"]), 7)
+                    self.assertIn("voice_profile", sc_chat)
+                    self.assertEqual(len(sc_chat["agent_suggestions"]), 1)
+
+                    # 2. File loaded from disk -> source_kind == "file"
+                    file_res = await srv.call_tool(
+                        "open_readout",
+                        {"file_path": str(disk_file), "audience": "students"},
+                    )
+                    self.assertFalse(file_res.is_error)
+                    sc_file = file_res.structured_content
+                    self.assertEqual(sc_file["source_kind"], "file")
+                    self.assertEqual(sc_file["title"], "Disk Paper")
+                    self.assertEqual(sc_file["audience"], "students")
+                    self.assertIn("Run ablation.", sc_file["markdown"])
+
+                    # 3. Empty workspace -> source_kind == "empty"
+                    empty_res = await srv.call_tool("open_readout", {})
+                    self.assertFalse(empty_res.is_error)
+                    self.assertEqual(empty_res.structured_content["source_kind"], "empty")
+                    self.assertEqual(empty_res.structured_content["audience"], "peer software engineers")
+                    self.assertEqual(len(empty_res.structured_content["audiences"]), 7)
+
+                    # 4. Save a custom audience and verify list_audiences & app_list_audiences
+                    await srv.call_tool(
+                        "update_voice_profile",
+                        {"audience": "biotech investors"},
+                    )
+                    la_res = await srv.call_tool("list_audiences", {})
+                    self.assertFalse(la_res.is_error)
+                    self.assertEqual(len(la_res.structured_content["audiences"]), 7)
+                    self.assertEqual(la_res.structured_content["custom_audiences"], ["biotech investors"])
+                    self.assertEqual(la_res.structured_content["default_audience"], "biotech investors")
+                    self.assertIn("Medical students & clinical trainees", la_res.content[0].text)
+
+                    app_la_res = await srv.call_tool("app_list_audiences", {})
+                    self.assertFalse(app_la_res.is_error)
+                    self.assertEqual(len(app_la_res.structured_content["audiences"]), 7)
+                    self.assertEqual(app_la_res.structured_content["custom_audiences"], ["biotech investors"])
+
+                    # 5. open_readout without explicit audience inherits saved default_audience
+                    inherited_res = await srv.call_tool("open_readout", {"markdown": "# Memo\n\nBody.\n"})
+                    self.assertFalse(inherited_res.is_error)
+                    self.assertEqual(inherited_res.structured_content["audience"], "biotech investors")
+                    self.assertEqual(inherited_res.structured_content["source_kind"], "chat")
+
+        asyncio.run(_verify())
+
+    def test_rest_api_audiences_and_cli_audiences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            voice_file = Path(tmp) / "voice.md"
+            with mock.patch.dict(os.environ, {"READOUT_VOICE_PATH": str(voice_file)}, clear=False):
+                record_voice_preference(custom_audience="biotech investors")
+
+                app = create_app(draft_store=DraftStore())
+                with TestClient(app) as client:
+                    r_aud = client.get("/api/audiences")
+                    self.assertEqual(r_aud.status_code, 200)
+                    data = r_aud.json()
+                    self.assertEqual(len(data["audiences"]), 7)
+                    self.assertEqual(data["custom_audiences"], ["biotech investors"])
+                    self.assertEqual(data["default_audience"], "peer software engineers")
+
+                # CLI: `readout audiences`
+                buf_txt = io.StringIO()
+                with redirect_stdout(buf_txt):
+                    rc_txt = cli_main(["audiences"])
+                self.assertEqual(rc_txt, 0)
+                txt_out = buf_txt.getvalue()
+                self.assertIn("== Engineering ==", txt_out)
+                self.assertIn("== Academic & Clinical ==", txt_out)
+                self.assertIn("PhD students in engineering", txt_out)
+                self.assertIn("Medical students & clinical trainees", txt_out)
+                self.assertIn("biotech investors", txt_out)
+
+                # CLI: `readout audiences --json`
+                buf_json = io.StringIO()
+                with redirect_stdout(buf_json):
+                    rc_json = cli_main(["audiences", "--json"])
+                self.assertEqual(rc_json, 0)
+                parsed = json.loads(buf_json.getvalue())
+                self.assertEqual(len(parsed["audiences"]), 7)
+                self.assertEqual(parsed["custom_audiences"], ["biotech investors"])
+
+                # CLI: `readout audiences med`
+                buf_one = io.StringIO()
+                with redirect_stdout(buf_one):
+                    rc_one = cli_main(["audiences", "med"])
+                self.assertEqual(rc_one, 0)
+                self.assertIn("Medical students & clinical trainees", buf_one.getvalue())
 
 
 if __name__ == "__main__":
