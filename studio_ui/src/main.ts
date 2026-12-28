@@ -149,7 +149,6 @@ interface ReadoutState {
   hoveredSuggestionId: string | null;
   deselectedSuggestionIds: Set<string>;
   dismissedSuggestionIds: Set<string>;
-  batchApplyMode: AdapterId;
   applyingBatch: boolean;
   batchProgress: { done: number; total: number } | null;
   flashedSuggestionSecIdx: number | null;
@@ -518,7 +517,6 @@ class ReadoutApp {
       hoveredSuggestionId: null,
       deselectedSuggestionIds: new Set<string>(),
       dismissedSuggestionIds: new Set<string>(),
-      batchApplyMode: "ai_deslop",
       applyingBatch: false,
       batchProgress: null,
       flashedSuggestionSecIdx: null,
@@ -1991,7 +1989,6 @@ class ReadoutApp {
       }
     }
 
-    const chosenMode: AdapterId = this.state.batchApplyMode;
     this.clearHoverSpotlight();
     this.state.hoveredSuggestionId = null;
     this.state.applyingBatch = true;
@@ -2005,6 +2002,7 @@ class ReadoutApp {
       endOffset: number;
       replacement: string;
       suggestionIds: string[];
+      adapter: AdapterId;
     }> = [];
     let failedCount = 0;
 
@@ -2036,13 +2034,15 @@ class ReadoutApp {
                 user_guidance: item.notes.join(" "),
                 taste_presets: Array.from(this.state.selectedPresets),
                 audience: this.state.audience,
-                mode: chosenMode,
+                mode: "routed",
                 det_retry: true,
                 use_voice_profile: this.state.useVoiceProfile,
                 remember_preference: false,
               });
+              const winnerKey: AdapterId =
+                res.auto_winner === "v3_champion" ? "v3_champion" : "ai_deslop";
               const cand =
-                res.candidates[chosenMode] ??
+                res.candidates[winnerKey] ??
                 res.candidates.ai_deslop ??
                 res.candidates.v3_champion;
               if (cand && cand.markdown.trim() && cand.markdown !== sel.text) {
@@ -2051,6 +2051,7 @@ class ReadoutApp {
                   endOffset: item.endOffset,
                   replacement: cand.markdown,
                   suggestionIds: item.suggestionIds,
+                  adapter: winnerKey,
                 });
               }
             } catch {
@@ -2084,7 +2085,7 @@ class ReadoutApp {
       }
 
       this.pushUndo(
-        `Before applying ${replacements.length} suggestion batch (${adapterLabel(chosenMode)})`,
+        `Before applying ${replacements.length} suggestion${replacements.length === 1 ? "" : "s"}`,
       );
 
       // Splice bottom-to-top so earlier character offsets remain byte-exact
@@ -2114,19 +2115,20 @@ class ReadoutApp {
       }
 
       this.state.sessionStats.editsAccepted += replacements.length;
-      if (chosenMode === "ai_deslop") {
-        this.state.sessionStats.crispPicks += replacements.length;
-      } else {
-        this.state.sessionStats.steadyPicks += replacements.length;
+      for (const rep of replacements) {
+        if (rep.adapter === "ai_deslop") {
+          this.state.sessionStats.crispPicks += 1;
+        } else {
+          this.state.sessionStats.steadyPicks += 1;
+        }
       }
 
       this.renderAll();
       void this.runInspectNow();
-      void this.recordTakeChoiceQuietly(chosenMode === "ai_deslop" ? "crisp" : "steady");
 
       const skipNote = failedCount > 0 ? ` (${failedCount} skipped)` : "";
       this.showToast(
-        `Applied ${appliedIds.size} suggestion${appliedIds.size === 1 ? "" : "s"} with ${adapterLabel(chosenMode)}${skipNote} — ⌘Z to Undo`,
+        `Applied ${appliedIds.size} suggestion${appliedIds.size === 1 ? "" : "s"}${skipNote} — ⌘Z to Undo`,
       );
     } finally {
       this.state.applyingBatch = false;
@@ -3862,7 +3864,9 @@ class ReadoutApp {
     const modeLabel =
       this.state.selectionMode === "best_of_2"
         ? "Compare Both"
-        : adapterLabel(this.state.selectionMode);
+        : this.state.selectionMode === "routed"
+          ? "Auto"
+          : adapterLabel(this.state.selectionMode);
     const clampedX = Math.max(248, Math.min(window.innerWidth - 248, pos.x));
     const clampedY = Math.max(124, pos.y);
 
@@ -4242,8 +4246,12 @@ class ReadoutApp {
         return true;
       })
       .sort((a, b) => {
+        const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+        if (sevDiff !== 0) return sevDiff;
         if (Boolean(a.isAgent) !== Boolean(b.isAgent)) return a.isAgent ? -1 : 1;
-        return SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+        const secA = a.sec_idx ?? 9999;
+        const secB = b.sec_idx ?? 9999;
+        return secA - secB;
       });
 
     const selectedFiltered = filteredSuggestions.filter(
@@ -4253,7 +4261,6 @@ class ReadoutApp {
       filteredSuggestions.length > 0 && selectedFiltered.length === filteredSuggestions.length;
     const busy = this.state.applyingBatch || this.state.polishingDoc || this.state.polishingSelection;
     const prog = this.state.batchProgress;
-    const batchMode = this.state.batchApplyMode;
 
     const selectCountLabel = allSelected
       ? `All ${filteredSuggestions.length} selected`
@@ -4263,7 +4270,7 @@ class ReadoutApp {
       ? `
         <button type="button" class="btn btn-primary btn-sm batch-apply-primary" disabled>
           <span class="spinner"></span>
-          <span>Applying ${prog ? `${prog.done} of ${prog.total}` : "suggestions"} (${adapterLabel(batchMode)})…</span>
+          <span>Tightening ${prog ? `${prog.done} of ${prog.total}` : "passages"}…</span>
         </button>
       `
       : allSelected
@@ -4291,10 +4298,6 @@ class ReadoutApp {
             <span>Select all</span>
             <span class="batch-select-count">${escapeHtml(selectCountLabel)}</span>
           </label>
-          <div class="batch-mode-toggle" role="group" aria-label="Batch rewrite mode">
-            <button type="button" class="batch-mode-btn mode-full ${batchMode === "ai_deslop" ? "active" : ""}" data-batch-mode="ai_deslop" aria-pressed="${batchMode === "ai_deslop"}" ${busy ? "disabled" : ""}>Full Rewrite</button>
-            <button type="button" class="batch-mode-btn mode-light ${batchMode === "v3_champion" ? "active" : ""}" data-batch-mode="v3_champion" aria-pressed="${batchMode === "v3_champion"}" ${busy ? "disabled" : ""}>Light Edit</button>
-          </div>
         </div>
 
         <div class="batch-apply-actions">
@@ -4396,18 +4399,6 @@ class ReadoutApp {
         this.renderSuggestionsInspector();
       });
     }
-
-    this.inspectorScrollEl
-      .querySelectorAll<HTMLButtonElement>("[data-batch-mode]")
-      .forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const mode = btn.dataset.batchMode as AdapterId;
-          if (mode && mode !== this.state.batchApplyMode) {
-            this.state.batchApplyMode = mode;
-            this.renderSuggestionsInspector();
-          }
-        });
-      });
 
     this.inspectorScrollEl
       .querySelector('[data-action="apply-selected-suggestions"]')

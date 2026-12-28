@@ -1,5 +1,5 @@
 export type AdapterId = "ai_deslop" | "v3_champion";
-export type SelectionPolishMode = "best_of_2" | "ai_deslop" | "v3_champion";
+export type SelectionPolishMode = "best_of_2" | "routed" | "ai_deslop" | "v3_champion";
 export type DocumentPolishMode = "best_of_2" | "routed" | "ai_deslop" | "v3_champion";
 export type ViewMode = "rendered" | "markdown" | "split";
 export type SelectionGranularity = "phrase" | "sentence" | "paragraph" | "section" | "excerpt";

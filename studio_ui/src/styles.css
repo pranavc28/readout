@@ -2892,45 +2892,6 @@ mark.readout-highlight {
   font-variant-numeric: tabular-nums;
 }
 
-.batch-mode-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-primary);
-}
-
-.batch-mode-btn {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-family: var(--font-ui);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 3px 8px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background var(--ease-state), color var(--ease-state);
-}
-
-.batch-mode-btn:hover {
-  color: var(--text-primary);
-}
-
-.batch-mode-btn.active.mode-full {
-  background: var(--accent-crisp-soft);
-  color: var(--accent-crisp-ink);
-}
-
-.batch-mode-btn.active.mode-light {
-  background: var(--accent-brand-soft);
-  color: var(--accent-brand-ink);
-}
-
 .batch-apply-actions {
   display: flex;
   align-items: center;
@@ -3142,18 +3103,22 @@ mark.readout-hover-mark {
 }
 
 .suggestion-excerpt {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.48;
-  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  line-height: 1.56;
+  color: var(--text-primary);
   background: var(--bg-secondary);
-  border-left: 2px solid var(--border-primary);
-  padding: 6px 9px;
+  border-left: 3px solid var(--border-primary);
+  padding: 8px 11px;
   border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.suggestion-card:hover .suggestion-excerpt,
+.suggestion-card.is-hovered .suggestion-excerpt {
+  border-left-color: var(--accent-brand);
 }
 
 .suggestion-card-foot {
@@ -4028,6 +3993,24 @@ mark.readout-hover-mark {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+
+.coaching-filter-pill.sev-pill-high.active {
+  background: var(--bg-danger);
+  border-color: var(--text-danger);
+  color: var(--text-danger);
+}
+
+.coaching-filter-pill.sev-pill-medium.active {
+  background: var(--accent-crisp-soft);
+  border-color: var(--brand-amber);
+  color: var(--accent-crisp-ink);
+}
+
+.coaching-filter-pill.sev-pill-low.active {
+  background: var(--bg-secondary);
+  border-color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 .coaching-filter-pill:disabled {

@@ -134,7 +134,7 @@ _KIND_PRIORITY: dict[str, int] = {
 }
 
 
-def _clip_excerpt(text: str, max_len: int = 160) -> str:
+def _clip_excerpt(text: str, max_len: int = 1200) -> str:
     s = " ".join((text or "").strip().split())
     if len(s) <= max_len:
         return s

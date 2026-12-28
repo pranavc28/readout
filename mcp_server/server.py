@@ -66,17 +66,43 @@ def _normalize_agent_suggestions(suggestions: list[dict[str, Any]] | None) -> li
             sev = "medium"
         sec_idx_raw = raw.get("sec_idx")
         sec_idx = sec_idx_raw if isinstance(sec_idx_raw, int) and not isinstance(sec_idx_raw, bool) else None
+        heading = str(
+            raw.get("heading")
+            or raw.get("section_heading")
+            or raw.get("section")
+            or "Document"
+        ).strip() or "Document"
+        title = str(
+            raw.get("title")
+            or raw.get("category")
+            or raw.get("summary")
+            or "Tighten passage"
+        ).strip() or "Tighten passage"
+        detail = str(
+            raw.get("detail")
+            or raw.get("issue")
+            or raw.get("reason")
+            or raw.get("explanation")
+            or ""
+        ).strip()
+        suggested_note = str(
+            raw.get("suggested_note")
+            or raw.get("suggested_instruction")
+            or raw.get("instruction")
+            or raw.get("note")
+            or ""
+        ).strip()
         out.append(
             {
                 "id": str(raw.get("id") or f"agent_{idx}"),
                 "sec_idx": sec_idx,
-                "heading": str(raw.get("heading") or "Document"),
+                "heading": heading,
                 "severity": sev,
                 "kind": str(raw.get("kind") or "agent"),
-                "title": str(raw.get("title") or "Tighten passage"),
-                "detail": str(raw.get("detail") or ""),
-                "suggested_note": str(raw.get("suggested_note") or raw.get("note") or ""),
-                "excerpt": str(raw.get("excerpt") or ""),
+                "title": title,
+                "detail": detail,
+                "suggested_note": suggested_note,
+                "excerpt": str(raw.get("excerpt") or "").strip(),
             }
         )
     return out
