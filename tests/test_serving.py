@@ -1347,6 +1347,10 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
         self.assertIn("Where to Tighten", html)
         self.assertIn("Full Rewrite", html)
         self.assertIn("Light Edit", html)
+        self.assertIn("Previewing suggestion", html)
+        self.assertIn("Apply All", html)
+        self.assertIn("Apply Selected", html)
+        self.assertIn("Spotlighted in doc", html)
         self.assertNotIn("Crisp Rewrite", html)
         self.assertNotIn("Steady Edit", html)
 

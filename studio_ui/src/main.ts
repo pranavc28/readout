@@ -142,6 +142,12 @@ interface ReadoutState {
   inspectLoading: boolean;
   agentSuggestions: TighteningSuggestion[];
   suggestionsFilter: SuggestionsFilter;
+  hoveredSuggestionId: string | null;
+  deselectedSuggestionIds: Set<string>;
+  dismissedSuggestionIds: Set<string>;
+  batchApplyMode: AdapterId;
+  applyingBatch: boolean;
+  batchProgress: { done: number; total: number } | null;
   flashedSuggestionSecIdx: number | null;
   hasAutoFocusedSuggestions: boolean;
 
@@ -504,6 +510,12 @@ class ReadoutApp {
       inspectLoading: false,
       agentSuggestions: [],
       suggestionsFilter: "all",
+      hoveredSuggestionId: null,
+      deselectedSuggestionIds: new Set<string>(),
+      dismissedSuggestionIds: new Set<string>(),
+      batchApplyMode: "ai_deslop",
+      applyingBatch: false,
+      batchProgress: null,
       flashedSuggestionSecIdx: null,
       hasAutoFocusedSuggestions: false,
 
@@ -1332,6 +1344,9 @@ class ReadoutApp {
     }
     if (resetBaseline) {
       this.state.baselineMarkdown = normalized;
+      this.state.deselectedSuggestionIds.clear();
+      this.state.dismissedSuggestionIds.clear();
+      this.state.hoveredSuggestionId = null;
       this.state.sessionStats = {
         editsAccepted: 0,
         crispPicks: 0,
@@ -1606,16 +1621,16 @@ class ReadoutApp {
   // Actionable Tightening Suggestions Helpers
   // ========================================================================
 
-  private getAllSuggestions(): EnrichedSuggestion[] {
+  private getAllRawSuggestions(): EnrichedSuggestion[] {
     const out: EnrichedSuggestion[] = [];
     const seen = new Set<string>();
 
     const pushUnique = (s: TighteningSuggestion, isAgent = false) => {
       if (!s || !s.title) return;
-      const key = s.id || `${s.sec_idx ?? "doc"}::${s.kind}::${s.title.toLowerCase()}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      out.push({ ...s, isAgent });
+      const stableId = s.id || `${s.sec_idx ?? "doc"}::${s.kind}::${s.title.toLowerCase()}`;
+      if (seen.has(stableId)) return;
+      seen.add(stableId);
+      out.push({ ...s, id: stableId, isAgent });
     };
 
     for (const s of this.state.agentSuggestions) {
@@ -1638,6 +1653,480 @@ class ReadoutApp {
     }
 
     return out;
+  }
+
+  private getAllSuggestions(): EnrichedSuggestion[] {
+    return this.getAllRawSuggestions().filter(
+      (s) => !this.state.dismissedSuggestionIds.has(s.id),
+    );
+  }
+
+  private getDismissedSuggestionsCount(): number {
+    return this.getAllRawSuggestions().filter((s) =>
+      this.state.dismissedSuggestionIds.has(s.id),
+    ).length;
+  }
+
+  private dismissSuggestion(id: string): void {
+    if (!id) return;
+    this.state.dismissedSuggestionIds.add(id);
+    this.state.deselectedSuggestionIds.delete(id);
+    if (this.state.hoveredSuggestionId === id) {
+      this.state.hoveredSuggestionId = null;
+      this.clearHoverSpotlight();
+    }
+    this.renderReadoutBar();
+    this.renderCanvasPaper();
+    this.renderInspector();
+    this.renderMobileTabs();
+    this.showToast("Suggestion dismissed — click Restore anytime to bring it back");
+  }
+
+  private restoreDismissedSuggestions(): void {
+    const count = this.getDismissedSuggestionsCount();
+    this.state.dismissedSuggestionIds.clear();
+    this.renderReadoutBar();
+    this.renderCanvasPaper();
+    this.renderInspector();
+    this.renderMobileTabs();
+    if (count > 0) {
+      this.showToast(`Restored ${count} dismissed suggestion${count === 1 ? "" : "s"}`);
+    }
+  }
+
+  private extractSuggestionNeedles(s: TighteningSuggestion): string[] {
+    const needles: string[] = [];
+    if (s.excerpt && s.excerpt.trim().length >= 4) {
+      const clean = s.excerpt.trim().replace(/^["'“]+|["'”]+$/g, "").replace(/\.{3,}$/, "").trim();
+      if (clean.length >= 4) needles.push(clean);
+    }
+    for (const src of [s.title, s.detail]) {
+      if (!src) continue;
+      const matches = src.matchAll(/["“]([^"”]{4,90})["”]/g);
+      for (const m of matches) {
+        const phrase = m[1].trim();
+        if (phrase.length >= 4) needles.push(phrase);
+      }
+    }
+    return Array.from(new Set(needles));
+  }
+
+  private resolveSuggestionTarget(s: EnrichedSuggestion): {
+    primaryBlock: IndexedBlock | null;
+    extraBlocks: IndexedBlock[];
+    matchedSection: IndexedSection | undefined;
+    needles: string[];
+    sectionLabel: string;
+    kindLabel: string;
+    wordCount: number;
+  } {
+    const normHeading = s.heading ? normalizeHeadingKey(s.heading) : "";
+    let matchedSection: IndexedSection | undefined;
+    if (normHeading && normHeading !== "document" && normHeading !== "document-wide") {
+      matchedSection = this.parsed.sections.find((sec) => sec.normalizedHeading === normHeading);
+    }
+    if (!matchedSection && s.sec_idx !== null && s.sec_idx >= 0) {
+      matchedSection =
+        this.parsed.sections.find((sec) => sec.secIdx === s.sec_idx) ??
+        this.parsed.sections[s.sec_idx];
+    }
+
+    const needles = this.extractSuggestionNeedles(s);
+    const candidateBlocks = matchedSection
+      ? this.parsed.blocks.filter(
+          (b) =>
+            b.startOffset >= matchedSection!.startOffset &&
+            b.endOffset <= matchedSection!.endOffset &&
+            b.id !== matchedSection!.headingBlockId &&
+            b.type !== "hr",
+        )
+      : this.parsed.blocks.filter((b) => b.type !== "heading" && b.type !== "hr");
+
+    const proseBlocks = candidateBlocks.filter((b) => b.type !== "code");
+    const searchPool = proseBlocks.length > 0 ? proseBlocks : candidateBlocks;
+
+    let matchedBlock: IndexedBlock | null = null;
+    if (needles.length > 0) {
+      for (const blk of searchPool) {
+        const low = blk.raw.toLowerCase();
+        if (needles.some((n) => low.includes(n.toLowerCase().slice(0, 60)))) {
+          matchedBlock = blk;
+          break;
+        }
+      }
+      if (!matchedBlock && matchedSection) {
+        // Fallback across full doc if excerpt sits slightly outside section bounds
+        for (const blk of this.parsed.blocks) {
+          if (blk.type === "code" || blk.type === "hr") continue;
+          const low = blk.raw.toLowerCase();
+          if (needles.some((n) => low.includes(n.toLowerCase().slice(0, 60)))) {
+            matchedBlock = blk;
+            break;
+          }
+        }
+      }
+    }
+
+    let primaryBlock: IndexedBlock | null = matchedBlock;
+    let extraBlocks: IndexedBlock[] = [];
+    if (!primaryBlock) {
+      if (searchPool.length > 0) {
+        primaryBlock = searchPool[0];
+        extraBlocks = searchPool.slice(1, 3);
+      } else if (matchedSection) {
+        primaryBlock =
+          this.parsed.blocks.find((b) => b.id === matchedSection!.headingBlockId) ?? null;
+      } else {
+        primaryBlock = this.parsed.blocks[0] ?? null;
+      }
+    }
+
+    const secHeading = matchedSection?.heading || s.heading || "Document";
+    const sectionLabel =
+      matchedSection && !secHeading.startsWith("§")
+        ? `§${secHeading}`
+        : secHeading;
+    const kindLabel = s.isAgent
+      ? "Agent suggestion"
+      : s.kind
+        ? s.kind
+            .replace(/_/g, " ")
+            .replace(/\b\w/g, (ch) => ch.toUpperCase())
+            .replace(/\bAi\b/g, "AI")
+        : "Clarity cue";
+    const wordCount = primaryBlock ? countWords(primaryBlock.raw) : 0;
+
+    return {
+      primaryBlock,
+      extraBlocks,
+      matchedSection,
+      needles,
+      sectionLabel,
+      kindLabel,
+      wordCount,
+    };
+  }
+
+  private clearHoverSpotlight(): void {
+    this.renderedPaperEl
+      .querySelectorAll('[data-spotlight-ui="true"]')
+      .forEach((el) => el.remove());
+    this.renderedPaperEl
+      .querySelectorAll(".is-hover-spotlight, .is-hover-spotlight-child")
+      .forEach((el) => el.classList.remove("is-hover-spotlight", "is-hover-spotlight-child"));
+    this.renderedPaperEl.querySelectorAll("mark.readout-hover-mark").forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) {
+        parent.insertBefore(mark.firstChild, mark);
+      }
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+  }
+
+  private highlightPhrasesInElement(container: HTMLElement, phrases: string[]): void {
+    if (phrases.length === 0) return;
+    const sorted = [...phrases].filter((p) => p.length >= 4).sort((a, b) => b.length - a.length);
+    for (const phrase of sorted) {
+      const needleLow = phrase.toLowerCase();
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+      const textNodes: Text[] = [];
+      let cur = walker.nextNode();
+      while (cur) {
+        const parentEl = cur.parentElement;
+        if (
+          parentEl &&
+          !parentEl.closest("code, pre, mark, [data-spotlight-ui]") &&
+          (cur.nodeValue?.toLowerCase().includes(needleLow) ?? false)
+        ) {
+          textNodes.push(cur as Text);
+        }
+        cur = walker.nextNode();
+      }
+      for (const node of textNodes) {
+        const val = node.nodeValue ?? "";
+        const idx = val.toLowerCase().indexOf(needleLow);
+        if (idx === -1) continue;
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, Math.min(val.length, idx + phrase.length));
+        const mark = document.createElement("mark");
+        mark.className = "readout-hover-mark";
+        try {
+          range.surroundContents(mark);
+        } catch {
+          // Ignore cross-element boundary edge cases safely
+        }
+      }
+    }
+  }
+
+  private setHoveredSuggestion(suggestion: EnrichedSuggestion | null): void {
+    const nextId = suggestion?.id ?? null;
+    if (this.state.hoveredSuggestionId === nextId) return;
+    this.state.hoveredSuggestionId = nextId;
+
+    this.inspectorScrollEl.querySelectorAll<HTMLElement>("[data-suggestion-card-id]").forEach((el) => {
+      el.classList.toggle("is-hovered", nextId !== null && el.dataset.suggestionCardId === nextId);
+    });
+
+    this.clearHoverSpotlight();
+    if (!suggestion || this.isShowingEmptyCanvas() || this.state.viewMode === "markdown") return;
+
+    const target = this.resolveSuggestionTarget(suggestion);
+    if (!target.primaryBlock) return;
+
+    const primaryEl = this.renderedPaperEl.querySelector<HTMLElement>(
+      `[data-block-id="${target.primaryBlock.id}"]`,
+    );
+    if (!primaryEl) return;
+
+    primaryEl.classList.add("is-hover-spotlight");
+    const banner = document.createElement("div");
+    banner.className = "suggestion-spotlight-banner";
+    banner.dataset.spotlightUi = "true";
+    banner.innerHTML = `
+      <span class="spotlight-pill">${ICONS.target}<span>Previewing suggestion · ${escapeHtml(target.sectionLabel)}</span></span>
+      <span class="spotlight-meta">${escapeHtml(target.kindLabel)}${target.wordCount > 0 ? ` · ${target.wordCount}w` : ""}</span>
+    `;
+    primaryEl.insertBefore(banner, primaryEl.firstChild);
+
+    const contentEl = primaryEl.querySelector<HTMLElement>(".md-block-content");
+    if (contentEl && target.needles.length > 0) {
+      this.highlightPhrasesInElement(contentEl, target.needles);
+    }
+
+    for (const extra of target.extraBlocks) {
+      const extraEl = this.renderedPaperEl.querySelector<HTMLElement>(
+        `[data-block-id="${extra.id}"]`,
+      );
+      extraEl?.classList.add("is-hover-spotlight-child");
+    }
+
+    // Smoothly scroll into view only if the highlighted passage sits outside the viewport
+    const scrollRect = this.renderedScrollEl.getBoundingClientRect();
+    const elRect = primaryEl.getBoundingClientRect();
+    const isOutOfView = elRect.top < scrollRect.top + 12 || elRect.bottom > scrollRect.bottom - 12;
+    if (isOutOfView) {
+      primaryEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  private async runApplySuggestionsBatch(targets: EnrichedSuggestion[]): Promise<void> {
+    if (
+      targets.length === 0 ||
+      this.state.applyingBatch ||
+      this.state.polishingDoc ||
+      this.state.polishingSelection
+    ) {
+      return;
+    }
+
+    const md = this.state.markdown;
+    if (!md.trim()) return;
+
+    // Group targets onto non-overlapping raw Markdown spans so overlapping suggestions merge cleanly
+    interface BatchTarget {
+      startOffset: number;
+      endOffset: number;
+      label: string;
+      notes: string[];
+      suggestionIds: string[];
+    }
+
+    const rawTargets: BatchTarget[] = [];
+    for (const s of targets) {
+      const loc = this.resolveSuggestionTarget(s);
+      let startOffset = -1;
+      let endOffset = -1;
+      let label = loc.sectionLabel;
+
+      if (loc.primaryBlock && loc.needles.length > 0 && loc.primaryBlock.type !== "code") {
+        startOffset = loc.primaryBlock.startOffset;
+        endOffset = loc.primaryBlock.endOffset;
+      } else if (loc.matchedSection) {
+        startOffset = loc.matchedSection.startOffset;
+        endOffset = loc.matchedSection.endOffset;
+      } else if (loc.primaryBlock) {
+        startOffset = loc.primaryBlock.startOffset;
+        endOffset = loc.primaryBlock.endOffset;
+      }
+
+      if (startOffset < 0 || endOffset <= startOffset) continue;
+      const note = (s.suggested_note || s.title).trim();
+      rawTargets.push({
+        startOffset,
+        endOffset,
+        label,
+        notes: note ? [note] : [],
+        suggestionIds: [s.id],
+      });
+    }
+
+    if (rawTargets.length === 0) {
+      this.showToast("No editable text passages matched the selected suggestions");
+      return;
+    }
+
+    rawTargets.sort((a, b) => a.startOffset - b.startOffset || b.endOffset - a.endOffset);
+    const merged: BatchTarget[] = [];
+    for (const item of rawTargets) {
+      const prev = merged[merged.length - 1];
+      if (prev && item.startOffset < prev.endOffset) {
+        prev.endOffset = Math.max(prev.endOffset, item.endOffset);
+        for (const n of item.notes) {
+          if (!prev.notes.includes(n)) prev.notes.push(n);
+        }
+        prev.suggestionIds.push(...item.suggestionIds);
+      } else {
+        merged.push({ ...item, notes: [...item.notes], suggestionIds: [...item.suggestionIds] });
+      }
+    }
+
+    const chosenMode: AdapterId = this.state.batchApplyMode;
+    this.clearHoverSpotlight();
+    this.state.hoveredSuggestionId = null;
+    this.state.applyingBatch = true;
+    this.state.batchProgress = { done: 0, total: merged.length };
+    this.state.errorBanner = null;
+    this.renderToolbar();
+    this.renderInspector();
+
+    const replacements: Array<{
+      startOffset: number;
+      endOffset: number;
+      replacement: string;
+      suggestionIds: string[];
+    }> = [];
+    let failedCount = 0;
+
+    try {
+      const concurrency = 3;
+      for (let i = 0; i < merged.length; i += concurrency) {
+        const slice = merged.slice(i, i + concurrency);
+        await Promise.all(
+          slice.map(async (item) => {
+            const sel = createActiveSelection(md, item.startOffset, item.endOffset, {
+              granularity: "section",
+              label: item.label,
+            });
+            if (!sel) {
+              if (this.state.batchProgress) {
+                this.state.batchProgress = {
+                  done: this.state.batchProgress.done + 1,
+                  total: this.state.batchProgress.total,
+                };
+              }
+              return;
+            }
+            try {
+              const res = await this.bridge.polishSelection({
+                selection: sel.text,
+                surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
+                surrounding_after: this.state.includeContext ? sel.surroundingAfter : "",
+                doc_title: this.state.title,
+                user_guidance: item.notes.join(" "),
+                taste_presets: Array.from(this.state.selectedPresets),
+                audience: this.state.audience,
+                mode: chosenMode,
+                det_retry: true,
+                use_voice_profile: this.state.useVoiceProfile,
+                remember_preference: false,
+              });
+              const cand =
+                res.candidates[chosenMode] ??
+                res.candidates.ai_deslop ??
+                res.candidates.v3_champion;
+              if (cand && cand.markdown.trim() && cand.markdown !== sel.text) {
+                replacements.push({
+                  startOffset: item.startOffset,
+                  endOffset: item.endOffset,
+                  replacement: cand.markdown,
+                  suggestionIds: item.suggestionIds,
+                });
+              }
+            } catch {
+              failedCount += 1;
+            } finally {
+              if (this.state.batchProgress) {
+                this.state.batchProgress = {
+                  done: this.state.batchProgress.done + 1,
+                  total: this.state.batchProgress.total,
+                };
+                this.renderInspector();
+              }
+            }
+          }),
+        );
+      }
+
+      if (replacements.length === 0) {
+        this.showToast(
+          failedCount > 0
+            ? "Could not apply suggestions — check your API key or connection in Settings"
+            : "Selected passages already look clean — no changes needed",
+        );
+        return;
+      }
+
+      // Guard against concurrent manual edits while in flight
+      if (this.state.markdown !== md) {
+        this.showToast("Document changed while applying suggestions — please retry");
+        return;
+      }
+
+      this.pushUndo(
+        `Before applying ${replacements.length} suggestion batch (${adapterLabel(chosenMode)})`,
+      );
+
+      // Splice bottom-to-top so earlier character offsets remain byte-exact
+      replacements.sort((a, b) => b.startOffset - a.startOffset);
+      let nextMd = md;
+      const appliedIds = new Set<string>();
+      for (const rep of replacements) {
+        nextMd = spliceMarkdown(nextMd, rep.startOffset, rep.endOffset, rep.replacement).markdown;
+        for (const sid of rep.suggestionIds) {
+          appliedIds.add(sid);
+        }
+      }
+
+      this.state.markdown = nextMd;
+      this.markdownEditorEl.value = nextMd;
+      this.emptyCanvasTextareaEl.value = nextMd;
+      this.parsed = parseMarkdownDocument(nextMd);
+      this.state.selection = null;
+      this.state.selectionResult = null;
+      this.state.floatingPill = null;
+      this.state.scorecardResult = null;
+      this.state.agentSuggestions = this.state.agentSuggestions.filter(
+        (s) => !appliedIds.has(s.id),
+      );
+      for (const sid of appliedIds) {
+        this.state.deselectedSuggestionIds.delete(sid);
+      }
+
+      this.state.sessionStats.editsAccepted += replacements.length;
+      if (chosenMode === "ai_deslop") {
+        this.state.sessionStats.crispPicks += replacements.length;
+      } else {
+        this.state.sessionStats.steadyPicks += replacements.length;
+      }
+
+      this.renderAll();
+      void this.runInspectNow();
+      void this.recordTakeChoiceQuietly(chosenMode === "ai_deslop" ? "crisp" : "steady");
+
+      const skipNote = failedCount > 0 ? ` (${failedCount} skipped)` : "";
+      this.showToast(
+        `Applied ${appliedIds.size} suggestion${appliedIds.size === 1 ? "" : "s"} with ${adapterLabel(chosenMode)}${skipNote} — ⌘Z to Undo`,
+      );
+    } finally {
+      this.state.applyingBatch = false;
+      this.state.batchProgress = null;
+      this.renderToolbar();
+      this.renderInspector();
+    }
   }
 
   private getSuggestionsForSection(
@@ -3454,6 +3943,7 @@ class ReadoutApp {
 
     this.inspectorTabsEl.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        this.setHoveredSuggestion(null);
         this.state.inspectorTab = btn.dataset.tab as InspectorTab;
         this.updateWorkspaceWidthClass();
         this.renderToolbar();
@@ -3479,7 +3969,12 @@ class ReadoutApp {
   // Actionable "Where to Tighten" Suggestions Inspector
   // ========================================================================
 
-  private buildSuggestionCardHtml(s: EnrichedSuggestion, flash = false, isTop = false): string {
+  private buildSuggestionCardHtml(
+    s: EnrichedSuggestion,
+    flash = false,
+    isTop = false,
+    showCheckbox = true,
+  ): string {
     const sevClass = `sev-${s.severity}`;
     const sevLabel = SEVERITY_LABELS[s.severity] || "Medium";
     const secLabel = s.heading ? s.heading : "Document-wide";
@@ -3489,32 +3984,128 @@ class ReadoutApp {
         ? s.kind
             .replace(/_/g, " ")
             .replace(/\b\w/g, (ch) => ch.toUpperCase())
+            .replace(/\bAi\b/g, "AI")
         : "Clarity";
     const categoryPillClass = s.isAgent ? "pill-badge info" : "pill-badge neutral";
-    const btnClass = isTop ? "btn btn-primary btn-sm" : "btn btn-subtle-primary btn-sm";
+    const isChecked = !this.state.deselectedSuggestionIds.has(s.id);
+    const isHovered = this.state.hoveredSuggestionId === s.id;
+    const btnClass =
+      isTop || s.severity === "high" ? "btn btn-primary btn-sm" : "btn btn-subtle-primary btn-sm";
+    const busy = this.state.applyingBatch || this.state.polishingDoc || this.state.polishingSelection;
+
+    const cardCls = [
+      "suggestion-card",
+      flash ? "is-flash" : "",
+      isHovered ? "is-hovered" : "",
+      showCheckbox && !isChecked ? "is-unchecked" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
 
     return `
-      <article class="suggestion-card ${flash ? "is-flash" : ""}">
+      <article class="${cardCls}" data-suggestion-card-id="${escapeHtml(s.id)}" tabindex="0">
         <div class="suggestion-card-top">
           <span class="suggestion-card-meta">
+            ${
+              showCheckbox
+                ? `<input type="checkbox" class="suggestion-checkbox" data-select-sug-id="${escapeHtml(s.id)}" aria-label="Select suggestion: ${escapeHtml(s.title)}" ${isChecked ? "checked" : ""} ${busy ? "disabled" : ""} />`
+                : ""
+            }
             <span class="sev-dot ${sevClass}" title="${sevLabel} priority"></span>
             <span class="suggestion-sev-text ${sevClass}">${sevLabel}</span>
             <span class="${categoryPillClass}">${escapeHtml(categoryLabel)}</span>
           </span>
           <span class="suggestion-sec-tag" title="${escapeHtml(secLabel)}">${escapeHtml(secLabel)}</span>
         </div>
-        <div class="suggestion-title">${escapeHtml(s.title)}</div>
-        ${s.detail ? `<div class="suggestion-detail">${escapeHtml(s.detail)}</div>` : ""}
-        ${s.excerpt ? `<div class="suggestion-excerpt">${escapeHtml(s.excerpt)}</div>` : ""}
-        <div class="suggestion-card-foot">
+        <div class="${showCheckbox ? "suggestion-card-body" : ""}" style="${showCheckbox ? "" : "display:flex;flex-direction:column;gap:6px;"}">
+          <div class="suggestion-title">${escapeHtml(s.title)}</div>
+          ${s.detail ? `<div class="suggestion-detail">${escapeHtml(s.detail)}</div>` : ""}
+          ${s.excerpt ? `<div class="suggestion-excerpt">${escapeHtml(s.excerpt)}</div>` : ""}
+        </div>
+        <div class="suggestion-card-foot" style="${showCheckbox ? "" : "padding-left:0;"}">
           <span class="suggestion-note-preview" title="${escapeHtml(s.suggested_note)}">${escapeHtml(s.suggested_note || "")}</span>
-          <button type="button" class="${btnClass}" data-tighten-id="${escapeHtml(s.id)}">
-            ${ICONS.wand}
-            <span>Highlight &amp; Tighten</span>
-          </button>
+          <span class="suggestion-spotlight-hint" aria-hidden="true">${ICONS.eye}<span>Spotlighted in doc</span></span>
+          <div class="suggestion-card-actions">
+            <button type="button" class="btn btn-dismiss btn-sm" data-dismiss-id="${escapeHtml(s.id)}" title="Dismiss this suggestion" ${busy ? "disabled" : ""}>
+              ${ICONS.closeSm}
+              <span>Dismiss</span>
+            </button>
+            <button type="button" class="${btnClass}" data-tighten-id="${escapeHtml(s.id)}" title="Highlight passage in Refine to compare Full Rewrite vs Light Edit" ${busy ? "disabled" : ""}>
+              ${ICONS.wand}
+              <span>Tighten</span>
+            </button>
+          </div>
         </div>
       </article>
     `;
+  }
+
+  private bindSuggestionCardEvents(suggestionMap: Map<string, EnrichedSuggestion>): void {
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLElement>("[data-suggestion-card-id]")
+      .forEach((card) => {
+        const id = card.dataset.suggestionCardId ?? "";
+        const item = suggestionMap.get(id) ?? null;
+        card.addEventListener("mouseenter", () => {
+          if (item) this.setHoveredSuggestion(item);
+        });
+        card.addEventListener("mouseleave", () => {
+          if (this.state.hoveredSuggestionId === id) {
+            this.setHoveredSuggestion(null);
+          }
+        });
+        card.addEventListener("focusin", () => {
+          if (item) this.setHoveredSuggestion(item);
+        });
+        card.addEventListener("focusout", (ev) => {
+          const next = ev.relatedTarget as Node | null;
+          if (!next || !card.contains(next)) {
+            if (this.state.hoveredSuggestionId === id) {
+              this.setHoveredSuggestion(null);
+            }
+          }
+        });
+      });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLInputElement>("[data-select-sug-id]")
+      .forEach((chk) => {
+        chk.addEventListener("click", (ev) => ev.stopPropagation());
+        chk.addEventListener("change", () => {
+          const id = chk.dataset.selectSugId ?? "";
+          if (!id) return;
+          if (chk.checked) {
+            this.state.deselectedSuggestionIds.delete(id);
+          } else {
+            this.state.deselectedSuggestionIds.add(id);
+          }
+          this.renderSuggestionsInspector();
+        });
+      });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>("[data-dismiss-id]")
+      .forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const id = btn.dataset.dismissId ?? "";
+          if (id) this.dismissSuggestion(id);
+        });
+      });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>("[data-tighten-id]")
+      .forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const id = btn.dataset.tightenId ?? "";
+          const target = suggestionMap.get(id);
+          if (target) {
+            this.setHoveredSuggestion(null);
+            this.highlightAndTightenSuggestion(target);
+          }
+        });
+      });
   }
 
   private renderSuggestionsInspector(): void {
@@ -3535,6 +4126,21 @@ class ReadoutApp {
     }
 
     const allSuggestions = this.getAllSuggestions();
+    const dismissedCount = this.getDismissedSuggestionsCount();
+
+    const dismissedStripHtml =
+      dismissedCount > 0
+        ? `
+          <div class="dismissed-recovery-strip">
+            <span>${dismissedCount} dismissed</span>
+            <button type="button" class="dismissed-restore-btn" data-action="restore-dismissed">
+              ${ICONS.undo}
+              <span>Restore</span>
+            </button>
+          </div>
+        `
+        : "";
+
     if (this.state.inspectLoading && allSuggestions.length === 0) {
       this.inspectorScrollEl.innerHTML = `
         <div class="card" style="text-align:center;padding:24px 14px;">
@@ -3550,9 +4156,13 @@ class ReadoutApp {
     if (allSuggestions.length === 0) {
       this.inspectorScrollEl.innerHTML = `
         <div class="empty-selection-box">
-          <h3>No automated tightening flags</h3>
+          <h3>${dismissedCount > 0 ? "All suggestions dismissed" : "No automated tightening flags"}</h3>
           <p class="settings-note">
-            No long-sentence, wordiness, passive-voice, or AI-framing flags detected on this draft.
+            ${
+              dismissedCount > 0
+                ? "You dismissed all suggestions on this draft. Restore them below anytime or highlight any span manually to refine."
+                : "No long-sentence, wordiness, passive-voice, or AI-framing flags detected on this draft."
+            }
           </p>
           <p class="settings-note">
             You can still highlight any phrase, paragraph, or section on the left to adjust tone, voice, or depth with <strong>Refine</strong>.
@@ -3561,12 +4171,18 @@ class ReadoutApp {
             Open Refine Selection →
           </button>
         </div>
+        ${dismissedStripHtml}
       `;
       this.inspectorScrollEl
         .querySelector('[data-action="go-refine-tab"]')
         ?.addEventListener("click", () => {
           this.state.inspectorTab = "selection";
           this.renderInspector();
+        });
+      this.inspectorScrollEl
+        .querySelector('[data-action="restore-dismissed"]')
+        ?.addEventListener("click", () => {
+          this.restoreDismissedSuggestions();
         });
       return;
     }
@@ -3592,12 +4208,74 @@ class ReadoutApp {
         return SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
       });
 
+    const selectedFiltered = filteredSuggestions.filter(
+      (s) => !this.state.deselectedSuggestionIds.has(s.id),
+    );
+    const allSelected =
+      filteredSuggestions.length > 0 && selectedFiltered.length === filteredSuggestions.length;
+    const busy = this.state.applyingBatch || this.state.polishingDoc || this.state.polishingSelection;
+    const prog = this.state.batchProgress;
+    const batchMode = this.state.batchApplyMode;
+
+    const selectCountLabel = allSelected
+      ? `All ${filteredSuggestions.length} selected`
+      : `${selectedFiltered.length} of ${filteredSuggestions.length} selected`;
+
+    const applyActionButtonsHtml = this.state.applyingBatch
+      ? `
+        <button type="button" class="btn btn-primary btn-sm batch-apply-primary" disabled>
+          <span class="spinner"></span>
+          <span>Applying ${prog ? `${prog.done} of ${prog.total}` : "suggestions"} (${adapterLabel(batchMode)})…</span>
+        </button>
+      `
+      : allSelected
+        ? `
+          <button type="button" class="btn btn-primary btn-sm batch-apply-primary" data-action="apply-all-suggestions" ${busy ? "disabled" : ""}>
+            ${ICONS.doneAll}
+            <span>Apply All (${filteredSuggestions.length})</span>
+          </button>
+        `
+        : `
+          <button type="button" class="btn btn-primary btn-sm batch-apply-primary" data-action="apply-selected-suggestions" ${selectedFiltered.length === 0 || busy ? "disabled" : ""}>
+            ${ICONS.doneAll}
+            <span>${selectedFiltered.length > 0 ? `Apply Selected (${selectedFiltered.length})` : "Select suggestions to apply"}</span>
+          </button>
+          <button type="button" class="btn btn-subtle-primary btn-sm" data-action="apply-all-suggestions" ${busy ? "disabled" : ""}>
+            <span>Apply All (${filteredSuggestions.length})</span>
+          </button>
+        `;
+
+    const batchBarHtml = `
+      <section class="batch-apply-bar" aria-label="Batch apply suggestions">
+        <div class="batch-apply-top">
+          <label class="batch-select-all">
+            <input type="checkbox" id="batch-select-all-chk" class="suggestion-checkbox" ${allSelected ? "checked" : ""} ${busy ? "disabled" : ""} />
+            <span>Select all</span>
+            <span class="batch-select-count">${escapeHtml(selectCountLabel)}</span>
+          </label>
+          <div class="batch-mode-toggle" role="group" aria-label="Batch rewrite mode">
+            <button type="button" class="batch-mode-btn mode-full ${batchMode === "ai_deslop" ? "active" : ""}" data-batch-mode="ai_deslop" aria-pressed="${batchMode === "ai_deslop"}" ${busy ? "disabled" : ""}>Full Rewrite</button>
+            <button type="button" class="batch-mode-btn mode-light ${batchMode === "v3_champion" ? "active" : ""}" data-batch-mode="v3_champion" aria-pressed="${batchMode === "v3_champion"}" ${busy ? "disabled" : ""}>Light Edit</button>
+          </div>
+        </div>
+
+        <div class="batch-apply-actions">
+          ${applyActionButtonsHtml}
+        </div>
+
+        <p class="batch-apply-trust">
+          ${ICONS.shield}
+          <span>Preserves code blocks, tables &amp; facts · 1-click Undo</span>
+        </p>
+      </section>
+    `;
+
     const cardsHtml = filteredSuggestions
       .map((item, idx) => {
         const flash =
           this.state.flashedSuggestionSecIdx !== null &&
           item.sec_idx === this.state.flashedSuggestionSecIdx;
-        return this.buildSuggestionCardHtml(item, flash, idx === 0);
+        return this.buildSuggestionCardHtml(item, flash, idx === 0, true);
       })
       .join("");
 
@@ -3623,15 +4301,64 @@ class ReadoutApp {
         <span class="coaching-count">${filteredSuggestions.length} of ${allSuggestions.length} shown</span>
       </div>
       ${filterPillsHtml}
+      ${batchBarHtml}
       <div class="suggestion-group">
         ${cardsHtml}
       </div>
+      ${dismissedStripHtml}
     `;
 
     const byId = new Map<string, EnrichedSuggestion>();
     for (const s of allSuggestions) {
       byId.set(s.id, s);
     }
+
+    const selectAllChk = this.inspectorScrollEl.querySelector<HTMLInputElement>(
+      "#batch-select-all-chk",
+    );
+    if (selectAllChk) {
+      selectAllChk.indeterminate =
+        selectedFiltered.length > 0 && selectedFiltered.length < filteredSuggestions.length;
+      selectAllChk.addEventListener("change", () => {
+        if (selectAllChk.checked) {
+          for (const s of filteredSuggestions) {
+            this.state.deselectedSuggestionIds.delete(s.id);
+          }
+        } else {
+          for (const s of filteredSuggestions) {
+            this.state.deselectedSuggestionIds.add(s.id);
+          }
+        }
+        this.renderSuggestionsInspector();
+      });
+    }
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>("[data-batch-mode]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = btn.dataset.batchMode as AdapterId;
+          if (mode && mode !== this.state.batchApplyMode) {
+            this.state.batchApplyMode = mode;
+            this.renderSuggestionsInspector();
+          }
+        });
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="apply-selected-suggestions"]')
+      ?.addEventListener("click", () => {
+        void this.runApplySuggestionsBatch(selectedFiltered);
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="apply-all-suggestions"]')
+      ?.addEventListener("click", () => {
+        for (const s of filteredSuggestions) {
+          this.state.deselectedSuggestionIds.delete(s.id);
+        }
+        void this.runApplySuggestionsBatch(filteredSuggestions);
+      });
 
     this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-sug-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3643,15 +4370,13 @@ class ReadoutApp {
       });
     });
 
-    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-tighten-id]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.tightenId ?? "";
-        const target = byId.get(id);
-        if (target) {
-          this.highlightAndTightenSuggestion(target);
-        }
+    this.inspectorScrollEl
+      .querySelector('[data-action="restore-dismissed"]')
+      ?.addEventListener("click", () => {
+        this.restoreDismissedSuggestions();
       });
-    });
+
+    this.bindSuggestionCardEvents(byId);
   }
 
   // ========================================================================
@@ -3677,7 +4402,7 @@ class ReadoutApp {
           <span><strong>${allSuggestions.length}</strong> tightening opportunit${allSuggestions.length === 1 ? "y" : "ies"} found</span>
           <button type="button" class="btn btn-sm" data-action="view-all-suggestions">View all →</button>
         </div>
-        ${topTwo.map((s) => this.buildSuggestionCardHtml(s, false)).join("")}
+        ${topTwo.map((s) => this.buildSuggestionCardHtml(s, false, false, false)).join("")}
       `;
     }
 
@@ -4048,12 +4773,7 @@ class ReadoutApp {
         this.renderInspector();
       });
 
-    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-tighten-id]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const s = suggestionMap.get(btn.dataset.tightenId ?? "");
-        if (s) this.highlightAndTightenSuggestion(s);
-      });
-    });
+    this.bindSuggestionCardEvents(suggestionMap);
 
     this.inspectorScrollEl
       .querySelector('[data-action="clear-selection"]')

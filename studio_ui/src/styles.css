@@ -2853,6 +2853,185 @@ mark.readout-highlight {
   gap: 10px;
 }
 
+/* Batch-Apply Bar ("Apply Selected" / "Apply All") */
+
+.batch-apply-bar {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.batch-apply-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batch-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.batch-select-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-primary);
+}
+
+.batch-mode-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--ease-state), color var(--ease-state);
+}
+
+.batch-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.batch-mode-btn.active.mode-full {
+  background: var(--accent-crisp-soft);
+  color: var(--accent-crisp-ink);
+}
+
+.batch-mode-btn.active.mode-light {
+  background: var(--accent-brand-soft);
+  color: var(--accent-brand-ink);
+}
+
+.batch-apply-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-apply-primary {
+  flex: 1;
+}
+
+.batch-apply-trust {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.batch-apply-trust .icon-svg {
+  color: var(--accent-tertiary);
+}
+
+/* Hover-to-Document Spotlight (Left Canvas) */
+
+.md-block.is-hover-spotlight {
+  background: rgba(99, 102, 241, 0.08);
+  border: 1px solid rgba(53, 37, 205, 0.42);
+  border-left: 4px solid var(--accent-brand);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin: 4px -14px 12px -14px;
+  max-width: calc(100% + 28px);
+  box-shadow: var(--shadow-sm);
+  transition: background var(--ease-state), border-color var(--ease-state);
+}
+
+:root[data-theme="dark"] .md-block.is-hover-spotlight {
+  background: rgba(195, 192, 255, 0.1);
+  border-color: rgba(195, 192, 255, 0.35);
+  border-left-color: var(--accent-brand);
+}
+
+.md-block.is-hover-spotlight-child {
+  background: rgba(99, 102, 241, 0.05);
+  box-shadow: inset 3px 0 0 var(--accent-brand);
+}
+
+.suggestion-spotlight-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  font-family: var(--font-ui);
+}
+
+.spotlight-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-brand-soft);
+  color: var(--accent-brand-ink);
+  border: 1px solid rgba(53, 37, 205, 0.22);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.spotlight-meta {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent-brand);
+  font-variant-numeric: tabular-nums;
+}
+
+mark.readout-hover-mark {
+  background: rgba(255, 218, 214, 0.82);
+  color: inherit;
+  border-radius: 3px;
+  padding: 1px 3px;
+  border-bottom: 2px solid var(--text-danger);
+}
+
+:root[data-theme="dark"] mark.readout-hover-mark {
+  background: rgba(147, 0, 10, 0.56);
+  border-bottom-color: var(--text-danger);
+}
+
+.suggestion-checkbox {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent-brand);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
 .suggestion-card {
   background: var(--bg-elevated);
   border: 1px solid var(--border-primary);
@@ -2860,16 +3039,33 @@ mark.readout-highlight {
   padding: 13px 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  transition: border-color var(--ease-state), box-shadow var(--ease-state);
+  gap: 7px;
+  transition: border-color var(--ease-state), box-shadow var(--ease-state), background var(--ease-state);
 }
 
 :root[data-theme="dark"] .suggestion-card {
   background: var(--bg-secondary);
 }
 
-.suggestion-card:hover {
+.suggestion-card:hover,
+.suggestion-card.is-hovered {
   border-color: var(--accent-brand);
+  box-shadow: 0 0 0 1px var(--accent-brand), var(--shadow-sm);
+  background: rgba(99, 102, 241, 0.05);
+}
+
+:root[data-theme="dark"] .suggestion-card:hover,
+:root[data-theme="dark"] .suggestion-card.is-hovered {
+  background: rgba(195, 192, 255, 0.08);
+}
+
+.suggestion-card.is-unchecked {
+  opacity: 0.78;
+}
+
+.suggestion-card.is-unchecked:hover,
+.suggestion-card.is-unchecked.is-hovered {
+  opacity: 1;
 }
 
 .suggestion-card.is-flash {
@@ -2887,9 +3083,16 @@ mark.readout-highlight {
 .suggestion-card-meta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
   flex-wrap: wrap;
+}
+
+.suggestion-card-body {
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .suggestion-sev-text {
@@ -2916,7 +3119,13 @@ mark.readout-highlight {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 190px;
+  max-width: 175px;
+}
+
+.suggestion-card:hover .suggestion-sec-tag,
+.suggestion-card.is-hovered .suggestion-sec-tag {
+  color: var(--accent-brand);
+  font-weight: 600;
 }
 
 .suggestion-title {
@@ -2951,8 +3160,82 @@ mark.readout-highlight {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding-top: 4px;
+  padding-left: 22px;
+}
+
+.suggestion-spotlight-hint {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-brand);
+  white-space: nowrap;
+}
+
+.suggestion-card:hover .suggestion-spotlight-hint,
+.suggestion-card.is-hovered .suggestion-spotlight-hint {
+  display: inline-flex;
+}
+
+.suggestion-card:hover .suggestion-note-preview,
+.suggestion-card.is-hovered .suggestion-note-preview {
+  display: none;
+}
+
+.suggestion-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.btn-dismiss {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  padding: 5px 8px;
+}
+
+.btn-dismiss:hover:not(:disabled) {
+  background: var(--bg-danger);
+  border-color: transparent;
+  color: var(--text-danger);
+}
+
+.dismissed-recovery-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.dismissed-restore-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent-brand);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.dismissed-restore-btn:hover {
+  text-decoration: underline;
 }
 
 .suggestion-note-preview {

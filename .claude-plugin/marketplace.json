@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "readout",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Readout — interactive Markdown highlighter, Full Rewrite vs Light Edit writing workbench, audience-calibrated defaults, voice.md memory, and Slop, Voice & Clarity Scorecards.",
   "owner": {
     "name": "Pranav Chaudhary",
@@ -11,7 +11,7 @@
     {
       "name": "readout",
       "description": "Sharpen technical docs, RFCs, academic papers, student essays, and clinical notes with Full Rewrite + Light Edit, interactive MCP App highlighter, Where to Tighten coaching, voice.md memory, and Scorecards.",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "source": "./"
     }
   ]

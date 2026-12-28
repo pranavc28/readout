@@ -3,7 +3,7 @@
   "name": "io.github.pranavc28/readout",
   "title": "Readout",
   "description": "Markdown highlighter & polishing MCP App (Full Rewrite + Light Edit) with voice.md & scorecards.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "repository": {
     "url": "https://github.com/pranavc28/readout",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "readout",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

@@ -181,7 +181,7 @@ def create_app(
     app = FastAPI(
         title="Readout — Document Polishing & MCP Server",
         description="Readout document polishing web app, REST API, and Streamable HTTP MCP server powered by Full Rewrite and Light Edit.",
-        version="1.1.0",
+        version="1.2.0",
         lifespan=lifespan,
     )
 
