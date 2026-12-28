@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from serving.registry import (
     DraftStore,
     get_draft_store,
     get_registry_status,
+    is_multi_tenant,
     load_app_html,
 )
 from serving.router import inspect_document
@@ -192,6 +194,9 @@ def _format_audiences_summary(
 def create_mcp_server(
     engine: ReadoutEngine | None = None,
     draft_store: DraftStore | None = None,
+    *,
+    allow_local_files: bool = True,
+    rate_limit_check: Callable[[], None] | None = None,
 ) -> MCPServer:
     """Instantiate and wire all Readout MCP tools and MCP App UI resources."""
     srv = MCPServer(
@@ -212,6 +217,10 @@ def create_mcp_server(
 
     def _drafts() -> DraftStore:
         return draft_store if draft_store is not None else get_draft_store()
+
+    def _check_rate_limit() -> None:
+        if rate_limit_check is not None:
+            rate_limit_check()
 
     # ------------------------------------------------------------------
     # Resources
@@ -268,6 +277,7 @@ def create_mcp_server(
         remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
+            _check_rate_limit()
             result = _engine().polish_document(
                 markdown,
                 origin=origin,
@@ -310,6 +320,7 @@ def create_mcp_server(
         remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
+            _check_rate_limit()
             result = _engine().polish_selection(
                 selection,
                 surrounding_before=surrounding_before,
@@ -372,18 +383,22 @@ def create_mcp_server(
             resolved_title = (title or "Untitled Draft").strip() or "Untitled Draft"
             resolved_path = (file_path or "").strip()
             loaded_from_file = False
+            remote_file_blocked = False
 
             if not doc_md and resolved_path:
-                p = Path(resolved_path).expanduser()
-                if p.is_file():
-                    doc_md = p.read_text(encoding="utf8")
-                    loaded_from_file = True
-                    if resolved_title == "Untitled Draft":
-                        h1 = next(
-                            (ln.lstrip("#").strip() for ln in doc_md.splitlines() if ln.strip().startswith("# ")),
-                            p.stem,
-                        )
-                        resolved_title = h1 or p.stem
+                if allow_local_files and not is_multi_tenant():
+                    p = Path(resolved_path).expanduser()
+                    if p.is_file():
+                        doc_md = p.read_text(encoding="utf8")
+                        loaded_from_file = True
+                        if resolved_title == "Untitled Draft":
+                            h1 = next(
+                                (ln.lstrip("#").strip() for ln in doc_md.splitlines() if ln.strip().startswith("# ")),
+                                p.stem,
+                            )
+                            resolved_title = h1 or p.stem
+                else:
+                    remote_file_blocked = True
             elif doc_md and resolved_title == "Untitled Draft":
                 h1 = next(
                     (ln.lstrip("#").strip() for ln in doc_md.splitlines() if ln.strip().startswith("# ")),
@@ -450,6 +465,11 @@ def create_mcp_server(
                     f"Opened Readout with an empty workspace ('{resolved_title}', "
                     f"audience={resolved_audience['label']})."
                 )
+                if remote_file_blocked:
+                    summary += (
+                        " Note: this Readout MCP server runs remotely and cannot read local filesystem paths; "
+                        "read the file locally and pass its contents directly via the `markdown` argument."
+                    )
             return _tool_result(summary, payload)
         except Exception as exc:
             logger.exception("open_readout failed")
@@ -636,6 +656,7 @@ def create_mcp_server(
         remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
+            _check_rate_limit()
             result = _engine().polish_selection(
                 selection,
                 surrounding_before=surrounding_before,
@@ -673,6 +694,7 @@ def create_mcp_server(
         remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
+            _check_rate_limit()
             result = _engine().polish_document(
                 markdown,
                 origin=origin,

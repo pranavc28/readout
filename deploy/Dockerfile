@@ -3,6 +3,7 @@
 # Stage 1: Build single-file Readout UI bundle
 FROM node:22-alpine AS ui-builder
 WORKDIR /build/studio_ui
+ENV NODE_OPTIONS="--max-old-space-size=1536"
 COPY studio_ui/package.json studio_ui/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 COPY studio_ui/ ./

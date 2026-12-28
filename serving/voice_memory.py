@@ -8,6 +8,8 @@ from typing import Any
 
 from serving.audiences import resolve_audience
 from serving.prompts import TASTE_PRESETS
+from serving.registry import is_multi_tenant
+from serving.request_context import get_request_voice_scope
 
 DEFAULT_AUDIENCE = "peer software engineers"
 
@@ -122,6 +124,17 @@ def resolve_voice_path(
         os.environ.get("READOUT_DATA_DIR", "").strip()
         or os.environ.get("DOC_POLISH_DATA_DIR", "").strip()
     )
+
+    if is_multi_tenant():
+        base_dir = Path(data_dir).expanduser() if data_dir else Path("/tmp/readout-data")
+        scope = get_request_voice_scope() or "anonymous"
+        primary_path = base_dir / "profiles" / scope / "voice.md"
+        return {
+            "path": str(primary_path),
+            "platform": "remote",
+            "exists": primary_path.is_file(),
+            "repo_override_path": None,
+        }
 
     if explicit_voice:
         primary_path = Path(explicit_voice).expanduser()

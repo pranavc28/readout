@@ -1099,6 +1099,146 @@ class TestWebAppAndMountedMCP(unittest.TestCase):
             self.assertIn("| Voice Directness |", call_data["result"]["content"][0]["text"])
             self.assertEqual(call_data["result"]["structuredContent"]["headline"]["slop_reduction_pct"], 100.0)
 
+    def test_remote_mcp_security_rate_limit_byok_and_multi_tenant_voice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_file = Path(tmp) / "secret.txt"
+            secret_file.write_text("TOP_SECRET_SHOULD_NOT_LEAK", encoding="utf8")
+            missing_cred = Path(tmp) / "no_creds.json"
+            env = {
+                "TINKER_API_KEY": "",
+                "TINKER_CREDENTIALS_PATH": str(missing_cred),
+                "READOUT_MULTI_TENANT": "1",
+                "READOUT_DATA_DIR": str(Path(tmp) / "data"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                app = self._build_test_app(rpm=1)
+                with TestClient(app, follow_redirects=False) as client:
+                    base_headers = {"Accept": "application/json, text/event-stream"}
+
+                    # 1. Remote MCP blocks server filesystem reads via open_readout(file_path=...)
+                    r_open = client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 10,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "open_readout",
+                                "arguments": {"file_path": str(secret_file)},
+                            },
+                        },
+                        headers=base_headers,
+                    )
+                    self.assertEqual(r_open.status_code, 200, r_open.text)
+                    self.assertNotIn("TOP_SECRET_SHOULD_NOT_LEAK", r_open.text)
+                    self.assertEqual(r_open.json()["result"]["structuredContent"]["markdown"], "")
+
+                    # 2. Remote MCP forwards X-Tinker-API-Key header & enforces RPM on inference tools
+                    r_pol1 = client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 11,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "polish_selection",
+                                "arguments": {"selection": "It's worth noting this is slow.", "mode": "ai_deslop"},
+                            },
+                        },
+                        headers={**base_headers, "X-Tinker-API-Key": "byok-xyz", "X-Forwarded-For": "198.51.100.1"},
+                    )
+                    self.assertEqual(r_pol1.status_code, 200, r_pol1.text)
+                    self.assertFalse(r_pol1.json()["result"]["isError"])
+                    self.assertIn("auth=True", r_pol1.text)
+
+                    # Second inference call from same IP hits RPM=1
+                    r_pol2 = client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 12,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "polish_selection",
+                                "arguments": {"selection": "Another sentence.", "mode": "ai_deslop"},
+                            },
+                        },
+                        headers={**base_headers, "X-Tinker-API-Key": "byok-xyz", "X-Forwarded-For": "198.51.100.1"},
+                    )
+                    self.assertEqual(r_pol2.status_code, 200, r_pol2.text)
+                    self.assertTrue(r_pol2.json()["result"]["isError"])
+                    self.assertIn("Rate limit exceeded", r_pol2.text)
+
+                    # Offline tools remain unaffected by inference RPM
+                    r_off = client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 13,
+                            "method": "tools/call",
+                            "params": {"name": "list_audiences", "arguments": {}},
+                        },
+                        headers={**base_headers, "X-Forwarded-For": "198.51.100.1"},
+                    )
+                    self.assertEqual(r_off.status_code, 200)
+                    self.assertFalse(r_off.json()["result"]["isError"])
+
+                    # 3. Multi-tenant voice.md isolates User A from User B
+                    r_va_set = client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 14,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "update_voice_profile",
+                                "arguments": {"note": "Prefer terse kernel-style RFC prose."},
+                            },
+                        },
+                        headers={**base_headers, "X-Readout-User": "alice-123"},
+                    )
+                    self.assertEqual(r_va_set.status_code, 200)
+                    self.assertEqual(r_va_set.json()["result"]["structuredContent"]["platform"], "remote")
+
+                    r_vb_get = client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 15,
+                            "method": "tools/call",
+                            "params": {"name": "get_voice_profile", "arguments": {}},
+                        },
+                        headers={**base_headers, "X-Readout-User": "bob-456"},
+                    )
+                    self.assertEqual(r_vb_get.status_code, 200)
+                    self.assertEqual(r_vb_get.json()["result"]["structuredContent"]["preferences"], [])
+                    self.assertNotIn("kernel-style", r_vb_get.text)
+
+                    # 4. CORS preflight + actual POST response exposes Mcp-Session-Id
+                    r_opt = client.options(
+                        "/mcp",
+                        headers={
+                            "Origin": "https://example.com",
+                            "Access-Control-Request-Method": "POST",
+                        },
+                    )
+                    self.assertEqual(r_opt.status_code, 200)
+                    r_cors = client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 16,
+                            "method": "tools/call",
+                            "params": {"name": "list_audiences", "arguments": {}},
+                        },
+                        headers={**base_headers, "Origin": "https://example.com"},
+                    )
+                    self.assertEqual(r_cors.status_code, 200)
+                    self.assertIn(
+                        "mcp-session-id",
+                        r_cors.headers.get("access-control-expose-headers", "").lower(),
+                    )
+
 
 class TestMCPServerMetadataAndTools(unittest.TestCase):
     def test_mcp_tool_registrations_ui_resources_scorecard_and_no_studio(self) -> None:

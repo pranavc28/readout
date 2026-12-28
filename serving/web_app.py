@@ -27,6 +27,12 @@ from serving.registry import (
     load_app_html,
     load_sample_document,
 )
+from serving.request_context import (
+    derive_voice_scope,
+    get_request_client_ip,
+    reset_request_context,
+    set_request_context,
+)
 from serving.router import inspect_document
 from serving.scorecard import compute_scorecard
 from serving.voice_memory import (
@@ -143,6 +149,70 @@ def _client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _extract_request_api_key_from_headers(headers: dict[str, str]) -> str | None:
+    explicit = headers.get("x-tinker-api-key", "").strip()
+    if explicit:
+        return explicit
+    auth = headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if token:
+            return token
+    return None
+
+
+def _client_ip_from_scope(scope: dict[str, Any], headers: dict[str, str]) -> str:
+    forwarded = headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    client = scope.get("client")
+    if client and len(client) >= 1 and client[0]:
+        return str(client[0])
+    return "unknown"
+
+
+class RequestContextMiddleware:
+    """Pure ASGI middleware binding per-request BYOK key, client IP, and voice scope."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = scope.get("headers") or []
+        headers: dict[str, str] = {}
+        for k, v in raw_headers:
+            try:
+                headers[k.decode("latin1").lower()] = v.decode("latin1")
+            except Exception:
+                continue
+
+        client_ip = _client_ip_from_scope(scope, headers)
+        req_api_key = _extract_request_api_key_from_headers(headers)
+        user_hint = (
+            headers.get("x-readout-user", "").strip()
+            or headers.get("x-client-id", "").strip()
+            or headers.get("mcp-session-id", "").strip()
+        )
+        voice_scope = derive_voice_scope(
+            user_id=user_hint or None,
+            api_key=req_api_key,
+            client_ip=client_ip,
+        )
+        tokens = set_request_context(
+            api_key=req_api_key,
+            client_ip=client_ip,
+            voice_scope=voice_scope,
+        )
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_request_context(tokens)
+
+
 def create_app(
     *,
     engine: ReadoutEngine | None = None,
@@ -154,7 +224,20 @@ def create_app(
     resolved_drafts = draft_store if draft_store is not None else get_draft_store()
     rate_limiter = SlidingWindowRateLimiter(rpm=rpm)
 
-    mcp_server = create_mcp_server(engine=resolved_engine, draft_store=resolved_drafts)
+    def _check_mcp_rate_limit() -> None:
+        client_key = get_request_client_ip() or "unknown"
+        allowed, retry_after = rate_limiter.check(client_key)
+        if not allowed:
+            raise RuntimeError(
+                f"Rate limit exceeded ({rate_limiter.rpm} requests/minute). Retry after {retry_after}s."
+            )
+
+    mcp_server = create_mcp_server(
+        engine=resolved_engine,
+        draft_store=resolved_drafts,
+        allow_local_files=False,
+        rate_limit_check=_check_mcp_rate_limit,
+    )
     mcp_http_app = mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
@@ -185,12 +268,14 @@ def create_app(
         lifespan=lifespan,
     )
 
+    app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Mcp-Session-Id"],
     )
 
     def _enforce_rate_limit(request: Request) -> None:

@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from serving.request_context import get_request_api_key
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 BASE_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
@@ -103,6 +105,11 @@ def is_dev_mode() -> bool:
     return _get_env("READOUT_DEV", "DOC_POLISH_DEV", "").lower() in ("1", "true", "yes")
 
 
+def is_multi_tenant() -> bool:
+    """Return True when running as a shared multi-user hosted server (e.g. Render)."""
+    return _get_env("READOUT_MULTI_TENANT", "DOC_POLISH_MULTI_TENANT", "").lower() in ("1", "true", "yes")
+
+
 def get_oai_base_url() -> str:
     """Return Tinker OpenAI-compatible base URL."""
     return os.environ.get("TINKER_OAI_BASE_URL", DEFAULT_OAI_BASE_URL).strip().rstrip("/")
@@ -183,9 +190,13 @@ def _read_tinker_credentials_store() -> tuple[str | None, str]:
 
 
 def resolve_api_key(api_key: str | None = None) -> tuple[str | None, str]:
-    """Resolve Tinker API key in priority order: explicit > TINKER_API_KEY > ~/.tinker/credentials.json."""
+    """Resolve Tinker API key: explicit > HTTP request header > TINKER_API_KEY > ~/.tinker/credentials.json."""
     if isinstance(api_key, str) and api_key.strip():
         return api_key.strip(), "explicit"
+
+    header_key = get_request_api_key()
+    if header_key:
+        return header_key, "header"
 
     env_key = os.environ.get("TINKER_API_KEY", "").strip()
     if env_key:
@@ -196,13 +207,17 @@ def resolve_api_key(api_key: str | None = None) -> tuple[str | None, str]:
 
 def get_registry_status(api_key: str | None = None) -> dict[str, Any]:
     """Return sanitized serving status suitable for /api/status and readout://status."""
-    server_key, server_source = resolve_api_key(None)
+    server_key, server_source = (
+        (os.environ.get("TINKER_API_KEY", "").strip(), "env")
+        if os.environ.get("TINKER_API_KEY", "").strip()
+        else _read_tinker_credentials_store()
+    )
     effective_key, effective_source = resolve_api_key(api_key)
     adapters = get_adapters()
     backend = get_backend()
     has_key = bool(effective_key)
     has_server_key = bool(server_key)
-    byok_active = effective_source == "explicit"
+    byok_active = effective_source in ("explicit", "header")
 
     return {
         "ok": True,
