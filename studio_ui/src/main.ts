@@ -3530,17 +3530,17 @@ class ReadoutApp {
 
   private renderMobileTabs(): void {
     const suggestionsCount = this.getAllSuggestions().length;
-    let inspectorLabel = "Refine";
+    let inspectorLabel = "Suggestions";
     if (this.state.inspectorTab === "voice") {
       inspectorLabel = "My Voice";
     } else if (this.state.inspectorTab === "document") {
       inspectorLabel = "All Sections";
     } else if (this.state.selection) {
-      inspectorLabel = `Refine · ${this.state.selection.granularity}`;
+      inspectorLabel = `Passage · ${this.state.selection.granularity}`;
     } else if (suggestionsCount > 0) {
-      inspectorLabel = `Refine (${suggestionsCount})`;
+      inspectorLabel = `Suggestions (${suggestionsCount})`;
     } else {
-      inspectorLabel = "Refine";
+      inspectorLabel = "Suggestions";
     }
 
     this.mobileTabsEl.innerHTML = `
@@ -3954,7 +3954,7 @@ class ReadoutApp {
 
     this.inspectorTabsEl.innerHTML = `
       <button class="inspector-tab ${this.state.inspectorTab === "refine" ? "active" : ""}" data-tab="refine">
-        Refine
+        Suggestions
         ${refineBadgeHtml}
       </button>
       <button class="inspector-tab ${this.state.inspectorTab === "document" ? "active" : ""}" data-tab="document">
