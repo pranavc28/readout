@@ -2915,73 +2915,214 @@ mark.readout-highlight {
   color: var(--accent-tertiary);
 }
 
-/* Hover-to-Document Spotlight (Left Canvas) */
+/* Zero-layout-shift Hover Highlight & Always-On Inline Cue Marks (Left Canvas) */
 
 .md-block.is-hover-spotlight {
-  background: rgba(99, 102, 241, 0.08);
-  border: 1px solid rgba(53, 37, 205, 0.42);
-  border-left: 4px solid var(--accent-brand);
-  border-radius: var(--radius-md);
-  padding: 12px 14px;
-  margin: 4px -14px 12px -14px;
-  max-width: calc(100% + 28px);
-  box-shadow: var(--shadow-sm);
-  transition: background var(--ease-state), border-color var(--ease-state);
+  background: rgba(99, 102, 241, 0.06);
+  border-radius: var(--radius-sm);
+  box-shadow: -3px 0 0 0 var(--accent-brand);
+  transition: background var(--ease-state), box-shadow var(--ease-state);
 }
 
 :root[data-theme="dark"] .md-block.is-hover-spotlight {
-  background: rgba(195, 192, 255, 0.1);
-  border-color: rgba(195, 192, 255, 0.35);
-  border-left-color: var(--accent-brand);
+  background: rgba(195, 192, 255, 0.08);
+  box-shadow: -3px 0 0 0 var(--accent-brand);
 }
 
 .md-block.is-hover-spotlight-child {
-  background: rgba(99, 102, 241, 0.05);
-  box-shadow: inset 3px 0 0 var(--accent-brand);
+  background: rgba(99, 102, 241, 0.04);
+  box-shadow: -2px 0 0 0 rgba(99, 102, 241, 0.5);
 }
 
-.suggestion-spotlight-banner {
+mark.readout-cue-mark {
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+  transition: background var(--ease-state), box-shadow var(--ease-state);
+}
+
+mark.readout-cue-mark.sev-high {
+  background: rgba(239, 68, 68, 0.11);
+  border-bottom: 2px solid rgba(220, 38, 38, 0.65);
+}
+
+mark.readout-cue-mark.sev-medium {
+  background: rgba(245, 158, 11, 0.13);
+  border-bottom: 2px solid rgba(217, 119, 6, 0.62);
+}
+
+mark.readout-cue-mark.sev-low {
+  background: rgba(99, 102, 241, 0.08);
+  border-bottom: 1.5px dotted rgba(79, 70, 229, 0.55);
+}
+
+mark.readout-cue-mark:hover,
+mark.readout-cue-mark.is-active-cue {
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.18);
+}
+
+mark.readout-cue-mark.sev-high.is-active-cue,
+mark.readout-cue-mark.sev-high:hover {
+  background: rgba(239, 68, 68, 0.22);
+  border-bottom-color: var(--text-danger);
+}
+
+mark.readout-cue-mark.sev-medium.is-active-cue,
+mark.readout-cue-mark.sev-medium:hover {
+  background: rgba(245, 158, 11, 0.24);
+  border-bottom-color: var(--brand-amber);
+}
+
+mark.readout-cue-mark.sev-low.is-active-cue,
+mark.readout-cue-mark.sev-low:hover {
+  background: rgba(99, 102, 241, 0.18);
+  border-bottom-style: solid;
+  border-bottom-color: var(--accent-brand);
+}
+
+:root[data-theme="dark"] mark.readout-cue-mark.sev-high {
+  background: rgba(248, 113, 113, 0.18);
+  border-bottom-color: rgba(248, 113, 113, 0.78);
+}
+
+:root[data-theme="dark"] mark.readout-cue-mark.sev-medium {
+  background: rgba(251, 191, 36, 0.16);
+  border-bottom-color: rgba(251, 191, 36, 0.72);
+}
+
+:root[data-theme="dark"] mark.readout-cue-mark.sev-low {
+  background: rgba(165, 180, 252, 0.14);
+  border-bottom-color: rgba(165, 180, 252, 0.65);
+}
+
+/* Live Inline Red/Green Diff Block inside the Document Canvas */
+
+.doc-inline-diff-frame {
+  margin: 12px -12px 16px -12px;
+  border: 1.5px solid var(--accent-brand);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.doc-inline-diff-frame.is-crisp {
+  border-color: var(--brand-amber);
+}
+
+.doc-inline-diff-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  padding: 7px 12px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-subtle);
   font-family: var(--font-ui);
 }
 
-.spotlight-pill {
+.doc-inline-diff-left,
+.doc-inline-diff-actions {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-brand-soft);
-  color: var(--accent-brand-ink);
-  border: 1px solid rgba(53, 37, 205, 0.22);
-  font-size: 11.5px;
-  font-weight: 600;
+  gap: 7px;
+  flex-wrap: wrap;
 }
 
-.spotlight-meta {
-  font-family: var(--font-mono);
+.inline-diff-sec-name,
+.inline-diff-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.inline-diff-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-primary);
+}
+
+.inline-diff-pill {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
   font-size: 11.5px;
-  font-weight: 500;
-  color: var(--accent-brand);
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--ease-state), color var(--ease-state);
+}
+
+.inline-diff-pill:hover {
+  color: var(--text-primary);
+}
+
+.inline-diff-pill.active {
+  background: var(--accent-brand-soft);
+  color: var(--accent-brand-ink);
+}
+
+.doc-inline-diff-delta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
-mark.readout-hover-mark {
-  background: rgba(255, 218, 214, 0.82);
-  color: inherit;
-  border-radius: 3px;
-  padding: 1px 3px;
-  border-bottom: 2px solid var(--text-danger);
+.doc-inline-diff-body {
+  padding: 14px 16px;
 }
 
-:root[data-theme="dark"] mark.readout-hover-mark {
-  background: rgba(147, 0, 10, 0.56);
-  border-bottom-color: var(--text-danger);
+.readout-inline-toggle {
+  appearance: none;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: background var(--ease-state), color var(--ease-state), border-color var(--ease-state);
+}
+
+.readout-inline-toggle.is-on {
+  background: var(--accent-brand-soft);
+  border-color: var(--accent-brand);
+  color: var(--accent-brand-ink);
+}
+
+.excerpt-toggle-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent-brand);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 0 0 0 6px;
+  cursor: pointer;
+}
+
+.excerpt-toggle-btn:hover {
+  text-decoration: underline;
+}
+
+.suggestion-card.is-section-linked {
+  border-color: var(--brand-amber);
+  box-shadow: 0 0 0 2px var(--accent-crisp-soft);
+  background: rgba(245, 158, 11, 0.06);
 }
 
 .suggestion-checkbox {
