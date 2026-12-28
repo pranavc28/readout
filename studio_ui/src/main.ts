@@ -35,6 +35,7 @@ import {
   type ScorecardMetric,
   type ScorecardResult,
   type SectionRace,
+  type SelectionGranularity,
   type SelectionPolishMode,
   type SessionStats,
   type SourceKind,
@@ -154,6 +155,13 @@ interface ReadoutState {
   flashedSuggestionSecIdx: number | null;
   flashedSuggestionHeading: string | null;
   flashedSuggestionId: string | null;
+  activeSuggestionCueTitle: string | null;
+  lastBatchSummary: {
+    appliedSuggestions: number;
+    editedPassages: number;
+    remainingAfter: number | null;
+    dismissed: boolean;
+  } | null;
   expandedExcerptIds: Set<string>;
   showDocInlineChanges: boolean;
   hasAutoFocusedSuggestions: boolean;
@@ -507,6 +515,8 @@ class ReadoutApp {
       flashedSuggestionSecIdx: null,
       flashedSuggestionHeading: null,
       flashedSuggestionId: null,
+      activeSuggestionCueTitle: null,
+      lastBatchSummary: null,
       expandedExcerptIds: new Set<string>(),
       showDocInlineChanges: true,
       hasAutoFocusedSuggestions: false,
@@ -1966,41 +1976,41 @@ class ReadoutApp {
     const md = this.state.markdown;
     if (!md.trim()) return;
 
-    // Group targets onto non-overlapping raw Markdown spans so overlapping suggestions merge cleanly
+    // Group targets onto non-overlapping surgical Markdown spans so overlapping suggestions merge cleanly
     interface BatchTarget {
       startOffset: number;
       endOffset: number;
       label: string;
+      granularity: SelectionGranularity;
       notes: string[];
       suggestionIds: string[];
+      needsStrongRewrite: boolean;
     }
+
+    const STRONG_REWRITE_KINDS = new Set([
+      "slop",
+      "long_sentences",
+      "dense_paragraphs",
+      "bullet_heavy",
+      "question_heading",
+      "agent",
+    ]);
 
     const rawTargets: BatchTarget[] = [];
     for (const s of targets) {
-      const loc = this.resolveSuggestionTarget(s);
-      let startOffset = -1;
-      let endOffset = -1;
-      let label = loc.sectionLabel;
-
-      if (loc.primaryBlock && loc.needles.length > 0 && loc.primaryBlock.type !== "code") {
-        startOffset = loc.primaryBlock.startOffset;
-        endOffset = loc.primaryBlock.endOffset;
-      } else if (loc.matchedSection) {
-        startOffset = loc.matchedSection.startOffset;
-        endOffset = loc.matchedSection.endOffset;
-      } else if (loc.primaryBlock) {
-        startOffset = loc.primaryBlock.startOffset;
-        endOffset = loc.primaryBlock.endOffset;
-      }
-
-      if (startOffset < 0 || endOffset <= startOffset) continue;
+      const surgical = this.findSurgicalSelectionForSuggestion(s);
+      if (!surgical) continue;
+      const { sel } = surgical;
       const note = (s.suggested_note || s.title).trim();
+      const needsStrong = s.severity === "high" || STRONG_REWRITE_KINDS.has(s.kind);
       rawTargets.push({
-        startOffset,
-        endOffset,
-        label,
+        startOffset: sel.startOffset,
+        endOffset: sel.endOffset,
+        label: sel.label,
+        granularity: sel.granularity,
         notes: note ? [note] : [],
         suggestionIds: [s.id],
+        needsStrongRewrite: needsStrong,
       });
     }
 
@@ -2019,6 +2029,7 @@ class ReadoutApp {
           if (!prev.notes.includes(n)) prev.notes.push(n);
         }
         prev.suggestionIds.push(...item.suggestionIds);
+        prev.needsStrongRewrite = prev.needsStrongRewrite || item.needsStrongRewrite;
       } else {
         merged.push({ ...item, notes: [...item.notes], suggestionIds: [...item.suggestionIds] });
       }
@@ -2048,7 +2059,7 @@ class ReadoutApp {
         await Promise.all(
           slice.map(async (item) => {
             const sel = createActiveSelection(md, item.startOffset, item.endOffset, {
-              granularity: "section",
+              granularity: item.granularity,
               label: item.label,
             });
             if (!sel) {
@@ -2061,6 +2072,7 @@ class ReadoutApp {
               return;
             }
             try {
+              const targetMode: SelectionPolishMode = item.needsStrongRewrite ? "ai_deslop" : "routed";
               const res = await this.bridge.polishSelection({
                 selection: sel.text,
                 surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
@@ -2069,7 +2081,7 @@ class ReadoutApp {
                 user_guidance: item.notes.join(" "),
                 taste_presets: Array.from(this.state.selectedPresets),
                 audience: this.state.audience,
-                mode: "routed",
+                mode: targetMode,
                 det_retry: true,
                 use_voice_profile: this.state.useVoiceProfile,
                 remember_preference: false,
@@ -2158,12 +2170,19 @@ class ReadoutApp {
         }
       }
 
+      this.state.lastBatchSummary = {
+        appliedSuggestions: appliedIds.size,
+        editedPassages: replacements.length,
+        remainingAfter: null,
+        dismissed: false,
+      };
+
       this.renderAll();
       void this.runInspectNow();
 
       const skipNote = failedCount > 0 ? ` (${failedCount} skipped)` : "";
       this.showToast(
-        `Applied ${appliedIds.size} suggestion${appliedIds.size === 1 ? "" : "s"}${skipNote} — ⌘Z to Undo`,
+        `Applied ${appliedIds.size} suggestion${appliedIds.size === 1 ? "" : "s"} across ${replacements.length} passage${replacements.length === 1 ? "" : "s"}${skipNote} — ⌘Z to Undo`,
       );
     } finally {
       this.state.applyingBatch = false;
@@ -2296,6 +2315,162 @@ class ReadoutApp {
     }, 2000);
   }
 
+  private findSpanInRawMarkdown(
+    rawText: string,
+    baseOffset: number,
+    excerpt: string,
+  ): { start: number; end: number } | null {
+    const clean = excerpt.trim().replace(/^["'“]+|["'”]+$/g, "").replace(/\.{3,}$/, "").trim();
+    if (clean.length < 6) return null;
+
+    // 1. Direct case-insensitive substring match
+    const lowRaw = rawText.toLowerCase();
+    const lowClean = clean.toLowerCase();
+    const directIdx = lowRaw.indexOf(lowClean);
+    if (directIdx !== -1) {
+      return { start: baseOffset + directIdx, end: baseOffset + directIdx + clean.length };
+    }
+
+    // 2. Whitespace-tolerant regex match (handles line wraps inside Markdown paragraphs)
+    const tokens = clean.split(/\s+/).filter(Boolean);
+    if (tokens.length >= 2) {
+      const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const pattern = tokens.map(esc).join("\\s+");
+      try {
+        const rx = new RegExp(pattern, "i");
+        const m = rx.exec(rawText);
+        if (m) {
+          return { start: baseOffset + m.index, end: baseOffset + m.index + m[0].length };
+        }
+      } catch {
+        // Fallback below if huge excerpt
+      }
+      // 3. Anchor first 5 words + last 4 words inside the same block
+      if (tokens.length >= 10) {
+        const headRx = new RegExp(tokens.slice(0, 5).map(esc).join("\\s+"), "i");
+        const tailRx = new RegExp(tokens.slice(-4).map(esc).join("\\s+"), "i");
+        const hm = headRx.exec(rawText);
+        if (hm) {
+          const rest = rawText.slice(hm.index);
+          const tm = tailRx.exec(rest);
+          if (tm) {
+            return {
+              start: baseOffset + hm.index,
+              end: baseOffset + hm.index + tm.index + tm[0].length,
+            };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  private findSurgicalSelectionForSuggestion(
+    s: TighteningSuggestion,
+  ): { sel: ActiveSelection; scrollBlockId?: number } | null {
+    const md = this.state.markdown;
+    if (!md.trim()) return null;
+
+    const enriched: EnrichedSuggestion = {
+      ...s,
+      isAgent: s.kind === "agent" || s.id.startsWith("agent_"),
+    };
+    const loc = this.resolveSuggestionTarget(enriched);
+    const matchedSection = loc.matchedSection;
+    const primaryBlock =
+      loc.primaryBlock &&
+      loc.primaryBlock.type !== "code" &&
+      !loc.primaryBlock.isMermaid &&
+      loc.primaryBlock.type !== "hr"
+        ? loc.primaryBlock
+        : null;
+
+    // 1. Surgical match: exact sentence/passage span inside the matched prose block (or section)
+    if (s.kind !== "bullet_heavy" && s.excerpt && s.excerpt.trim().length >= 6) {
+      if (primaryBlock) {
+        const span = this.findSpanInRawMarkdown(primaryBlock.raw, primaryBlock.startOffset, s.excerpt);
+        if (span && span.end > span.start) {
+          const blockLen = Math.max(1, primaryBlock.raw.trim().length);
+          const isWholeBlock = span.end - span.start >= blockLen * 0.85;
+          const gran: SelectionGranularity = isWholeBlock ? "paragraph" : "sentence";
+          const sel = createActiveSelection(md, span.start, span.end, {
+            granularity: gran,
+            label: s.heading || (gran === "sentence" ? "Sentence" : "Paragraph"),
+            secIdx: primaryBlock.secIdx,
+            blockId: primaryBlock.id,
+          });
+          if (sel) return { sel, scrollBlockId: primaryBlock.id };
+        }
+      }
+
+      // Try searching inside the matched section prose blocks (never crossing into Mermaid/code)
+      const scopeBlocks = matchedSection
+        ? this.parsed.blocks.filter(
+            (b) =>
+              b.startOffset >= matchedSection.startOffset &&
+              b.endOffset <= matchedSection.endOffset &&
+              b.type !== "code" &&
+              !b.isMermaid &&
+              b.type !== "hr",
+          )
+        : this.parsed.blocks.filter((b) => b.type !== "code" && !b.isMermaid && b.type !== "hr");
+
+      for (const blk of scopeBlocks) {
+        const span = this.findSpanInRawMarkdown(blk.raw, blk.startOffset, s.excerpt);
+        if (span && span.end > span.start) {
+          const blockLen = Math.max(1, blk.raw.trim().length);
+          const gran: SelectionGranularity =
+            span.end - span.start >= blockLen * 0.85 ? "paragraph" : "sentence";
+          const sel = createActiveSelection(md, span.start, span.end, {
+            granularity: gran,
+            label: s.heading || (gran === "sentence" ? "Sentence" : "Paragraph"),
+            secIdx: blk.secIdx,
+            blockId: blk.id,
+          });
+          if (sel) return { sel, scrollBlockId: blk.id };
+        }
+      }
+    }
+
+    // 2. Single containing prose paragraph block (NOT the whole 247-word section or Mermaid!)
+    if (s.kind !== "bullet_heavy" && primaryBlock && primaryBlock.type !== "heading") {
+      const sel = createActiveSelection(md, primaryBlock.startOffset, primaryBlock.endOffset, {
+        granularity: "paragraph",
+        label: s.heading || "Paragraph",
+        secIdx: primaryBlock.secIdx,
+        blockId: primaryBlock.id,
+      });
+      if (sel) return { sel, scrollBlockId: primaryBlock.id };
+    }
+
+    // 3. Whole section fallback (only for section-wide cues like bullet_heavy or no block match)
+    if (matchedSection) {
+      const sel = createActiveSelection(md, matchedSection.startOffset, matchedSection.endOffset, {
+        granularity: "section",
+        label: `Section: ${matchedSection.heading}`,
+        secIdx: matchedSection.secIdx,
+      });
+      if (sel) return { sel, scrollBlockId: matchedSection.headingBlockId };
+    }
+
+    // 4. Preamble / document fallback
+    if (this.parsed.sections.length > 0 && this.parsed.sections[0].startOffset > 20) {
+      const preambleEnd = this.parsed.sections[0].startOffset;
+      const preambleText = md.slice(0, preambleEnd).trimEnd();
+      const sel = createActiveSelection(md, 0, preambleText.length, {
+        granularity: "excerpt",
+        label: "Opening / Preamble",
+      });
+      if (sel) return { sel, scrollBlockId: this.parsed.blocks[0]?.id };
+    }
+
+    const fallbackSel = createActiveSelection(md, 0, md.length, {
+      granularity: this.parsed.sections.length === 1 ? "section" : "excerpt",
+      label: s.heading || this.state.title || "Document",
+    });
+    return fallbackSel ? { sel: fallbackSel, scrollBlockId: this.parsed.blocks[0]?.id } : null;
+  }
+
   private highlightAndTightenSuggestion(s: TighteningSuggestion): void {
     const md = this.state.markdown;
     if (!md.trim()) return;
@@ -2312,69 +2487,12 @@ class ReadoutApp {
       this.renderCanvasLayout();
     }
 
-    // 1. Try matching a ## section by normalized heading or sec_idx
-    let matchedSection: IndexedSection | undefined;
-    const normHeading = s.heading ? normalizeHeadingKey(s.heading) : "";
-    if (normHeading && normHeading !== "document" && normHeading !== "document-wide") {
-      matchedSection = this.parsed.sections.find((sec) => sec.normalizedHeading === normHeading);
-    }
-    if (!matchedSection && s.sec_idx !== null && s.sec_idx >= 0) {
-      matchedSection = this.parsed.sections.find((sec) => sec.secIdx === s.sec_idx);
-      if (!matchedSection && s.sec_idx < this.parsed.sections.length) {
-        matchedSection = this.parsed.sections[s.sec_idx];
-      }
-    }
-
-    let sel: ActiveSelection | null = null;
-    let scrollBlockId: number | undefined;
-
-    if (matchedSection) {
-      sel = createActiveSelection(md, matchedSection.startOffset, matchedSection.endOffset, {
-        granularity: "section",
-        label: `Section: ${matchedSection.heading}`,
-        secIdx: matchedSection.secIdx,
-      });
-      scrollBlockId = matchedSection.headingBlockId;
-    } else if (s.excerpt && s.excerpt.trim().length >= 8) {
-      // 2. Fallback for doc-level suggestion with excerpt: locate matching block/excerpt
-      const needle = s.excerpt.trim().replace(/\.{3,}$/, "").trim();
-      const idx = md.toLowerCase().indexOf(needle.toLowerCase().slice(0, 60));
-      if (idx !== -1) {
-        const block = this.parsed.blocks.find((b) => idx >= b.startOffset && idx <= b.endOffset);
-        if (block) {
-          sel = createActiveSelection(md, block.startOffset, block.endOffset, {
-            granularity: "paragraph",
-            label: s.heading || "Suggested passage",
-            secIdx: block.secIdx,
-            blockId: block.id,
-          });
-          scrollBlockId = block.id;
-        }
-      }
-    }
-
-    if (!sel) {
-      // 3. Fallback: preamble before first ## or entire document
-      if (this.parsed.sections.length > 0 && this.parsed.sections[0].startOffset > 20) {
-        const preambleEnd = this.parsed.sections[0].startOffset;
-        const preambleText = md.slice(0, preambleEnd).trimEnd();
-        sel = createActiveSelection(md, 0, preambleText.length, {
-          granularity: "excerpt",
-          label: "Opening / Preamble",
-        });
-        scrollBlockId = this.parsed.blocks[0]?.id;
-      } else {
-        sel = createActiveSelection(md, 0, md.length, {
-          granularity: this.parsed.sections.length === 1 ? "section" : "excerpt",
-          label: s.heading || this.state.title || "Document",
-        });
-        scrollBlockId = this.parsed.blocks[0]?.id;
-      }
-    }
-
-    if (!sel) return;
+    const surgical = this.findSurgicalSelectionForSuggestion(s);
+    if (!surgical) return;
+    const { sel, scrollBlockId } = surgical;
 
     this.state.userGuidance = (s.suggested_note || s.title).trim();
+    this.state.activeSuggestionCueTitle = s.title;
     this.state.saveNoteToVoice = false;
     this.state.selectionResult = null;
     this.state.errorBanner = null;
@@ -2392,20 +2510,17 @@ class ReadoutApp {
     this.renderMobileTabs();
 
     requestAnimationFrame(() => {
-      if (scrollBlockId !== undefined) {
-        const blockEl = this.renderedPaperEl.querySelector<HTMLElement>(
-          `[data-block-id="${scrollBlockId}"]`,
-        );
-        blockEl?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+      const targetEl =
+        this.renderedPaperEl.querySelector<HTMLElement>("[data-inline-diff-ui='true']") ??
+        (scrollBlockId !== undefined
+          ? this.renderedPaperEl.querySelector<HTMLElement>(`[data-block-id="${scrollBlockId}"]`)
+          : null);
+      targetEl?.scrollIntoView({ behavior: "smooth", block: "center" });
       this.inspectorScrollEl.scrollTop = 0;
-      const polishBtn = this.inspectorScrollEl.querySelector<HTMLButtonElement>(
-        '[data-action="run-polish-selection"]',
-      );
-      polishBtn?.focus();
     });
 
-    this.showToast("Section highlighted & note pre-filled — click Polish Highlight");
+    // 1-click Tighten: immediately generate Full Rewrite & Light Edit inline diff!
+    void this.runPolishSelection();
   }
 
   // ========================================================================
@@ -2615,6 +2730,12 @@ class ReadoutApp {
       const result = await this.bridge.inspectDocument(this.state.markdown);
       if (reqId !== this.inspectRequestSeq) return;
       this.state.inspection = result;
+      if (this.state.lastBatchSummary && this.state.lastBatchSummary.remainingAfter === null) {
+        this.state.lastBatchSummary = {
+          ...this.state.lastBatchSummary,
+          remainingAfter: this.getAllSuggestions().length,
+        };
+      }
       this.maybeAutoFocusSuggestionsTab();
     } catch {
       if (reqId !== this.inspectRequestSeq) return;
@@ -2670,6 +2791,7 @@ class ReadoutApp {
     this.startElapsedTimer();
     this.renderMobileTabs();
     this.renderToolbar();
+    this.renderCanvasPaper();
     this.renderInspector();
 
     try {
@@ -3779,8 +3901,10 @@ class ReadoutApp {
 
     const sel = this.state.selection;
     const selRes = this.state.showDocInlineChanges && sel ? this.state.selectionResult : null;
+    const showSelInlineCard =
+      Boolean(sel && this.state.showDocInlineChanges && (selRes || this.state.polishingSelection));
     const docRes =
-      this.state.showDocInlineChanges && !selRes ? this.state.docResult : null;
+      this.state.showDocInlineChanges && !showSelInlineCard ? this.state.docResult : null;
     const matchedInspect = matchInspectSections(this.parsed.sections, this.state.inspection?.sections);
     const sectionByHeadingBlock = new Map<number, IndexedSection>();
     for (const sec of this.parsed.sections) {
@@ -3814,11 +3938,20 @@ class ReadoutApp {
         sel.startOffset < block.endOffset &&
         sel.endOffset > block.startOffset;
 
-      // 1. Live Inline Diff right inside the technical design doc for active single-passage rewrite
-      if (selRes && sel && (isFullyCovered || isPartiallyCovered)) {
+      // 1. Live Inline Diff (or live generating bar) right inside the technical design doc
+      if (showSelInlineCard && sel && (isFullyCovered || isPartiallyCovered)) {
         if (!renderedSelectionDiffFrame) {
           renderedSelectionDiffFrame = true;
-          const diffFrame = this.buildInlineSelectionDiffElement(sel, selRes);
+          const isSingleBlockSubspan =
+            sel.startOffset >= block.startOffset &&
+            sel.endOffset <= block.endOffset &&
+            block.type !== "code" &&
+            !block.isMermaid;
+          const diffFrame = this.buildInlineSelectionDiffElement(
+            sel,
+            selRes,
+            isSingleBlockSubspan ? block : null,
+          );
           if (diffFrame) {
             frag.appendChild(diffFrame);
             continue;
@@ -3996,8 +4129,68 @@ class ReadoutApp {
 
   private buildInlineSelectionDiffElement(
     sel: ActiveSelection,
-    res: PolishSelectionResult,
+    res: PolishSelectionResult | null,
+    enclosingBlock: IndexedBlock | null = null,
   ): HTMLElement | null {
+    const words = countWords(sel.text);
+    const granWord = sel.granularity === "section" ? "Section" : sel.granularity === "paragraph" ? "Paragraph" : "Sentence";
+
+    const scopeExpanderHtml = `
+      <div class="inline-diff-pills inline-scope-pills" role="group" aria-label="Adjust highlight scope">
+        <button type="button" class="inline-diff-pill ${sel.granularity === "sentence" || sel.granularity === "phrase" || sel.granularity === "excerpt" ? "active is-scope" : ""}" data-inline-scope="sentence">${sel.granularity === "sentence" || sel.granularity === "phrase" || sel.granularity === "excerpt" ? `${escapeHtml(granWord)} · ${words}w` : "Sentence"}</button>
+        <button type="button" class="inline-diff-pill ${sel.granularity === "paragraph" ? "active is-scope" : ""}" data-inline-scope="paragraph">${sel.granularity === "paragraph" ? `Paragraph · ${words}w` : "Paragraph"}</button>
+        <button type="button" class="inline-diff-pill ${sel.granularity === "section" ? "active is-scope" : ""}" data-inline-scope="section">${sel.granularity === "section" ? `Section · ${words}w` : "Section"}</button>
+      </div>
+    `;
+
+    // Helper to render inline text (single-sentence surgical focus inside its paragraph)
+    const renderSurgicalBody = (innerHtml: string, modeClass: string): string => {
+      if (enclosingBlock) {
+        const beforeRaw = enclosingBlock.raw.slice(0, Math.max(0, sel.startOffset - enclosingBlock.startOffset));
+        const afterRaw = enclosingBlock.raw.slice(Math.max(0, sel.endOffset - enclosingBlock.startOffset));
+        const hasContext = beforeRaw.trim().length > 0 || afterRaw.trim().length > 0;
+        if (hasContext) {
+          const beforeHtml = beforeRaw
+            ? `<span class="doc-diff-context">${escapeHtml(beforeRaw)}</span>`
+            : "";
+          const afterHtml = afterRaw
+            ? `<span class="doc-diff-context">${escapeHtml(afterRaw)}</span>`
+            : "";
+          return `
+            <div class="doc-surgical-paragraph">
+              ${beforeHtml}<span class="doc-inline-sentence-diff ${modeClass}">${innerHtml}</span>${afterHtml}
+            </div>
+          `;
+        }
+      }
+      return `<div class="doc-inline-diff-body ${modeClass}">${innerHtml}</div>`;
+    };
+
+    // Loading state while 1-click Tighten is generating Full Rewrite & Light Edit
+    if (!res) {
+      const frame = document.createElement("section");
+      frame.className = "doc-surgical-wrap is-loading";
+      frame.dataset.inlineDiffUi = "true";
+      frame.setAttribute("aria-label", "Generating inline rewrite");
+      frame.innerHTML = `
+        ${renderSurgicalBody(escapeHtml(sel.text), "is-generating")}
+        <div class="doc-inline-action-bar">
+          <div class="doc-inline-diff-left">
+            ${scopeExpanderHtml}
+            <span class="doc-inline-loading-note">
+              <span class="spinner spinner-dark"></span>
+              <span>Generating Full Rewrite &amp; Light Edit… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+            </span>
+          </div>
+          <div class="doc-inline-diff-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-inline-cancel>Cancel</button>
+          </div>
+        </div>
+      `;
+      this.bindInlineScopeAndCancelEvents(frame, false);
+      return frame;
+    }
+
     const entries = this.orderedCandidates(res.candidates);
     if (entries.length === 0) return null;
 
@@ -4008,11 +4201,7 @@ class ReadoutApp {
     const activeCand = res.candidates[activeId] ?? entries[0][1];
     const diff = computeWordDiff(sel.text, activeCand.markdown);
     const viewMode = this.state.selectionResultView;
-
-    const frame = document.createElement("section");
-    frame.className = `doc-inline-diff-frame ${activeId === "ai_deslop" ? "is-crisp" : "is-steady"}`;
-    frame.dataset.inlineDiffUi = "true";
-    frame.setAttribute("aria-label", "Inline rewrite preview");
+    const isCrisp = activeId === "ai_deslop";
 
     const takeSwitcherHtml =
       entries.length > 1
@@ -4021,35 +4210,60 @@ class ReadoutApp {
             ${entries
               .map(([id]) => {
                 const active = id === activeId;
-                return `<button type="button" class="inline-diff-pill ${active ? "active" : ""}" data-inline-take="${id}">${escapeHtml(adapterLabel(id))}</button>`;
+                return `<button type="button" class="inline-diff-pill ${active ? (id === "ai_deslop" ? "active is-crisp" : "active is-steady") : ""}" data-inline-take="${id}">${escapeHtml(adapterLabel(id))}</button>`;
               })
               .join("")}
           </div>
         `
         : `<span class="inline-diff-label">${escapeHtml(adapterLabel(activeId))}</span>`;
 
-    const bodyHtml =
-      viewMode === "diff"
-        ? `<div class="doc-inline-diff-body diff-surface">${diff.html}</div>`
-        : `<div class="doc-inline-diff-body clean-prose-surface">${renderInlineMarkdownHtml(activeCand.markdown, ICONS.lock)}</div>`;
+    const isSurgicalSubspan =
+      Boolean(enclosingBlock) &&
+      (sel.startOffset > (enclosingBlock?.startOffset ?? 0) ||
+        sel.endOffset < (enclosingBlock?.endOffset ?? 0));
 
-    frame.innerHTML = `
-      <div class="doc-inline-diff-bar">
+    const innerDiffHtml =
+      viewMode === "diff"
+        ? diff.html
+        : isSurgicalSubspan
+          ? `<ins class="diff-ins">${escapeHtml(activeCand.markdown)}</ins>`
+          : renderInlineMarkdownHtml(activeCand.markdown, ICONS.lock);
+
+    const frame = document.createElement("section");
+    frame.className = isSurgicalSubspan
+      ? `doc-surgical-wrap ${isCrisp ? "is-crisp" : "is-steady"}`
+      : `doc-inline-diff-frame ${isCrisp ? "is-crisp" : "is-steady"}`;
+    frame.dataset.inlineDiffUi = "true";
+    frame.setAttribute("aria-label", "Inline rewrite preview");
+
+    const actionBarHtml = `
+      <div class="${isSurgicalSubspan ? "doc-inline-action-bar" : "doc-inline-diff-bar"}">
         <div class="doc-inline-diff-left">
+          ${scopeExpanderHtml}
           ${takeSwitcherHtml}
-          <div class="inline-diff-pills" role="group" aria-label="Diff or clean preview">
-            <button type="button" class="inline-diff-pill ${viewMode === "diff" ? "active" : ""}" data-inline-view="diff">Changes</button>
+          <div class="inline-diff-pills" role="group" aria-label="Diff or preview">
+            <button type="button" class="inline-diff-pill ${viewMode === "diff" ? "active" : ""}" data-inline-view="diff">Diff</button>
             <button type="button" class="inline-diff-pill ${viewMode === "clean" ? "active" : ""}" data-inline-view="clean">Preview</button>
           </div>
           <span class="doc-inline-diff-delta">−${diff.stats.removedWords}w / +${diff.stats.addedWords}w</span>
         </div>
         <div class="doc-inline-diff-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-inline-accept="${activeId}">✓ Accept</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-inline-cancel title="Hide preview">✕</button>
+          <button type="button" class="btn btn-dismiss btn-sm" data-inline-cancel title="Dismiss preview">
+            ${ICONS.closeSm}
+            <span>Dismiss</span>
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" data-inline-accept="${activeId}">
+            ✓ Accept
+          </button>
         </div>
       </div>
-      ${bodyHtml}
     `;
+
+    frame.innerHTML = isSurgicalSubspan
+      ? `${renderSurgicalBody(innerDiffHtml, isCrisp ? "is-crisp" : "is-steady")}${actionBarHtml}`
+      : `${actionBarHtml}<div class="doc-inline-diff-body ${viewMode === "diff" ? "diff-surface" : "clean-prose-surface"}">${innerDiffHtml}</div>`;
+
+    this.bindInlineScopeAndCancelEvents(frame, true);
 
     frame.querySelectorAll<HTMLButtonElement>("[data-inline-take]").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
@@ -4080,15 +4294,33 @@ class ReadoutApp {
       this.acceptSelectionCandidate(activeId);
     });
 
+    return frame;
+  }
+
+  private bindInlineScopeAndCancelEvents(frame: HTMLElement, autoRepolishOnScopeChange: boolean): void {
+    frame.querySelectorAll<HTMLButtonElement>("[data-inline-scope]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const nextScope = btn.dataset.inlineScope as "sentence" | "paragraph" | "section";
+        if (!nextScope || this.state.polishingSelection) return;
+        const prevStart = this.state.selection?.startOffset;
+        const prevEnd = this.state.selection?.endOffset;
+        this.expandSelectionTo(nextScope);
+        const changed =
+          this.state.selection?.startOffset !== prevStart ||
+          this.state.selection?.endOffset !== prevEnd;
+        if (autoRepolishOnScopeChange && changed) {
+          void this.runPolishSelection();
+        }
+      });
+    });
+
     frame.querySelector<HTMLButtonElement>("[data-inline-cancel]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.state.selectionResult = null;
-      this.renderReadoutBar();
-      this.renderCanvasPaper();
-      this.renderInspector();
+      this.state.activeSuggestionCueTitle = null;
+      this.setActiveSelection(null, null);
     });
-
-    return frame;
   }
 
   private buildInlineDocSectionDiffElement(
@@ -4799,7 +5031,43 @@ class ReadoutApp {
         `
         : "";
 
+    const batchSummary = this.state.lastBatchSummary;
+    const batchSummaryBannerHtml =
+      batchSummary && !batchSummary.dismissed
+        ? `
+          <section class="post-batch-banner" aria-label="Batch apply summary">
+            <div class="post-batch-top">
+              <div class="post-batch-info">
+                <span class="post-batch-icon" aria-hidden="true">${ICONS.verified}</span>
+                <div class="post-batch-text">
+                  <div class="post-batch-title">Applied ${batchSummary.appliedSuggestions} suggestion${batchSummary.appliedSuggestions === 1 ? "" : "s"} across ${batchSummary.editedPassages} passage${batchSummary.editedPassages === 1 ? "" : "s"}</div>
+                  <div class="post-batch-sub">${
+                    batchSummary.remainingAfter === null
+                      ? "Re-scanning updated prose…"
+                      : batchSummary.remainingAfter === 0
+                        ? "All automated cues cleared."
+                        : `${batchSummary.remainingAfter} follow-up cue${batchSummary.remainingAfter === 1 ? "" : "s"} left after re-scan`
+                  }</div>
+                </div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm post-batch-dismiss" data-action="dismiss-batch-summary" aria-label="Dismiss summary">
+                ${ICONS.closeSm}
+              </button>
+            </div>
+            <div class="post-batch-actions">
+              <button type="button" class="btn btn-sm" data-action="undo-last-batch" ${this.state.undoStack.length === 0 ? "disabled" : ""}>
+                ↺ Undo batch
+              </button>
+              <button type="button" class="readout-link-btn" data-action="batch-view-scorecard">
+                View Scorecard →
+              </button>
+            </div>
+          </section>
+        `
+        : "";
+
     this.inspectorScrollEl.innerHTML = `
+      ${batchSummaryBannerHtml}
       <div class="coaching-head">
         <h2 class="coaching-title">Where to Tighten</h2>
         <span class="coaching-count">${filteredSuggestions.length} of ${allSuggestions.length} shown</span>
@@ -4890,6 +5158,28 @@ class ReadoutApp {
     });
 
     this.inspectorScrollEl
+      .querySelector('[data-action="dismiss-batch-summary"]')
+      ?.addEventListener("click", () => {
+        if (this.state.lastBatchSummary) {
+          this.state.lastBatchSummary = { ...this.state.lastBatchSummary, dismissed: true };
+          this.renderSuggestionsInspector();
+        }
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="undo-last-batch"]')
+      ?.addEventListener("click", () => {
+        this.state.lastBatchSummary = null;
+        this.performUndo();
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="batch-view-scorecard"]')
+      ?.addEventListener("click", () => {
+        void this.openScorecardModal();
+      });
+
+    this.inspectorScrollEl
       .querySelector('[data-action="restore-dismissed"]')
       ?.addEventListener("click", () => {
         this.restoreDismissedSuggestions();
@@ -4910,31 +5200,42 @@ class ReadoutApp {
     const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
     const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
 
-    // Unified Refine tab breadcrumb back to Suggestions list
+    // Unified Suggestions passage breadcrumb + active cue tag
+    const cueTagHtml = this.state.activeSuggestionCueTitle
+      ? `<span class="refine-cue-tag" title="${escapeHtml(this.state.activeSuggestionCueTitle)}">${escapeHtml(this.state.activeSuggestionCueTitle)}</span>`
+      : "";
     const topCoachingHtml =
-      allSuggestions.length > 0
+      allSuggestions.length > 0 || this.state.activeSuggestionCueTitle
         ? `
           <div class="refine-back-bar ${hasHighSuggestions ? "has-high" : ""}">
             <button type="button" class="btn btn-ghost btn-sm" data-action="view-all-suggestions">
               ← Back to suggestions (${allSuggestions.length})
             </button>
+            ${cueTagHtml}
           </div>
         `
         : "";
 
-    // 1. Active Selection Card (or quick-start guide)
+    // 1. Compact Active Selection Card with Scope Switcher (Sentence | Paragraph | Section)
+    const selWords = sel ? countWords(sel.text) : 0;
     const selectionCardHtml = sel
       ? `
-        <div class="card">
+        <div class="card card-compact-sel">
           <div class="card-header">
             <span class="card-title">
-              Active Highlight
-              <span class="pill-badge info">${escapeHtml(sel.granularity)}</span>
-              <span class="pill-badge neutral">${countWords(sel.text)}w</span>
+              Active ${escapeHtml(sel.granularity === "section" ? "section" : sel.granularity === "paragraph" ? "paragraph" : "sentence")}
+              <span class="pill-badge neutral">${selWords}w</span>
             </span>
-            <button class="btn btn-ghost btn-sm" data-action="clear-selection">Clear</button>
+            <div style="display:inline-flex;align-items:center;gap:6px;">
+              <div class="segmented" role="group" aria-label="Change highlight scope">
+                <button type="button" class="segmented-btn ${sel.granularity === "sentence" || sel.granularity === "phrase" || sel.granularity === "excerpt" ? "active" : ""}" data-panel-scope="sentence" ${busy ? "disabled" : ""}>Sentence</button>
+                <button type="button" class="segmented-btn ${sel.granularity === "paragraph" ? "active" : ""}" data-panel-scope="paragraph" ${busy ? "disabled" : ""}>Paragraph</button>
+                <button type="button" class="segmented-btn ${sel.granularity === "section" ? "active" : ""}" data-panel-scope="section" ${busy ? "disabled" : ""}>Section</button>
+              </div>
+              <button class="btn btn-ghost btn-sm" data-action="clear-selection">Clear</button>
+            </div>
           </div>
-          <div class="selection-preview">${escapeHtml(sel.text)}</div>
+          <div class="selection-preview is-compact">${escapeHtml(sel.text)}</div>
         </div>
       `
       : `
@@ -5059,7 +5360,7 @@ class ReadoutApp {
             ${
               this.state.polishingSelection
                 ? `<span class="spinner"></span><span>Generating rewrites… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
-                : `<span>✦ Polish Highlight</span>`
+                : `<span>${this.state.selectionResult ? "✦ Re-run Rewrite" : "✦ Polish Highlight"}</span>`
             }
           </button>
           ${hostActionsHtml}
@@ -5080,12 +5381,38 @@ class ReadoutApp {
       `
       : "";
 
-    // 4. Candidate Comparison Panel
+    // 4. Candidate Comparison Panel (or inline generating state)
     const resultsHtml = this.state.selectionResult
       ? this.buildSelectionResultsHtml(this.state.selectionResult)
-      : "";
+      : this.state.polishingSelection
+        ? `
+          <div class="card" style="text-align:center;padding:22px 14px;">
+            <div style="display:inline-flex;align-items:center;gap:8px;font-weight:600;color:var(--text-primary);">
+              <span class="spinner spinner-dark"></span>
+              <span>Generating Full Rewrite &amp; Light Edit… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+            </div>
+            <p class="settings-note" style="margin-top:6px;">Inline diff will appear directly on this passage in the document.</p>
+          </div>
+        `
+        : "";
 
-    this.inspectorScrollEl.innerHTML = `${topCoachingHtml}${selectionCardHtml}${composerHtml}${errorHtml}${resultsHtml}`;
+    // When results exist (or are generating), put Synced Takes FIRST above a collapsible Taste & Notes drawer
+    const hasActiveResultsOrLoading = Boolean(this.state.selectionResult || this.state.polishingSelection);
+    const wrappedComposerHtml = hasActiveResultsOrLoading
+      ? `
+        <details class="taste-notes-drawer">
+          <summary>
+            <span>Taste &amp; Notes · Style Guide</span>
+            <span class="taste-drawer-meta">${escapeHtml(findAudiencePreset(this.state.audience, resolvedAudiences)?.label ?? this.state.audience)} ▾</span>
+          </summary>
+          <div class="taste-notes-drawer-body">${composerHtml}</div>
+        </details>
+      `
+      : composerHtml;
+
+    this.inspectorScrollEl.innerHTML = hasActiveResultsOrLoading
+      ? `${topCoachingHtml}${selectionCardHtml}${errorHtml}${resultsHtml}${wrappedComposerHtml}`
+      : `${topCoachingHtml}${selectionCardHtml}${composerHtml}${errorHtml}${resultsHtml}`;
     this.bindSelectionInspectorEvents(allSuggestions);
   }
 
@@ -5286,7 +5613,27 @@ class ReadoutApp {
       .querySelector('[data-action="view-all-suggestions"]')
       ?.addEventListener("click", () => {
         this.state.addingCustomAudienceFor = null;
+        this.state.activeSuggestionCueTitle = null;
         this.setActiveSelection(null, null);
+      });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>("[data-panel-scope]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const nextScope = btn.dataset.panelScope as "sentence" | "paragraph" | "section";
+          if (!nextScope || this.state.polishingSelection) return;
+          const hadResult = Boolean(this.state.selectionResult);
+          const prevStart = this.state.selection?.startOffset;
+          const prevEnd = this.state.selection?.endOffset;
+          this.expandSelectionTo(nextScope);
+          const changed =
+            this.state.selection?.startOffset !== prevStart ||
+            this.state.selection?.endOffset !== prevEnd;
+          if (hadResult && changed) {
+            void this.runPolishSelection();
+          }
+        });
       });
 
     this.bindSuggestionCardEvents(suggestionMap);
@@ -5486,6 +5833,10 @@ class ReadoutApp {
       .querySelectorAll<HTMLButtonElement>('[data-action="refine-again"]')
       .forEach((btn) => {
         btn.addEventListener("click", () => {
+          const drawer = this.inspectorScrollEl.querySelector<HTMLDetailsElement>(
+            "details.taste-notes-drawer",
+          );
+          if (drawer) drawer.open = true;
           const ta = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>(
             "#taste-guidance-input",
           );
