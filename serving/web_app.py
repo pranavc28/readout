@@ -1,0 +1,299 @@
+"""FastAPI web server + REST API + mounted Streamable HTTP MCP endpoint for Readout."""
+from __future__ import annotations
+
+import collections
+import contextlib
+import threading
+import time
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import BaseModel, Field
+from starlette.routing import Route
+
+from mcp_server.server import create_mcp_server
+from serving.engine import ReadoutEngine, get_default_engine
+from serving.fidelity import check_pair
+from serving.registry import (
+    DraftStore,
+    get_draft_store,
+    get_registry_status,
+    get_rpm,
+    is_dev_mode,
+    load_app_html,
+    load_sample_document,
+)
+from serving.router import inspect_document
+from serving.scorecard import compute_scorecard
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory per-IP sliding-window rate limiter."""
+
+    def __init__(self, rpm: int | None = None) -> None:
+        self._explicit_rpm = rpm
+        self._lock = threading.Lock()
+        self._buckets: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
+
+    @property
+    def rpm(self) -> int:
+        if self._explicit_rpm is not None:
+            return self._explicit_rpm
+        return get_rpm(default=30)
+
+    def check(self, client_key: str) -> tuple[bool, int]:
+        """Return ``(allowed, retry_after_seconds)``."""
+        limit = self.rpm
+        if limit <= 0:
+            return True, 0
+
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            q = self._buckets[client_key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(60.0 - (now - q[0])) + 1)
+                return False, retry_after
+            q.append(now)
+            return True, 0
+
+
+class InspectRequest(BaseModel):
+    markdown: str
+    origin: str = "unknown"
+
+
+class CheckFidelityRequest(BaseModel):
+    source_markdown: str
+    candidate_markdown: str
+    doc_id: str = ""
+
+
+class ScorecardRequest(BaseModel):
+    before_markdown: str
+    after_markdown: str
+    edits_accepted: int = 0
+    crisp_picks: int = 0
+    steady_picks: int = 0
+
+
+class PolishSelectionRequest(BaseModel):
+    selection: str = Field(..., min_length=1)
+    surrounding_before: str = ""
+    surrounding_after: str = ""
+    doc_title: str = ""
+    user_guidance: str = ""
+    taste_presets: list[str] | None = None
+    audience: str = "peer software engineers"
+    mode: str = "best_of_2"
+    det_retry: bool = True
+    tiebreak_threshold: float = 0.96
+
+
+class PolishDocumentRequest(BaseModel):
+    markdown: str = Field(..., min_length=1)
+    origin: str = "unknown"
+    mode: str = "best_of_2"
+    user_guidance: str = ""
+    taste_presets: list[str] | None = None
+    audience: str = "peer software engineers"
+    det_retry: bool = True
+    tiebreak_threshold: float = 0.96
+
+
+class SaveDraftRequest(BaseModel):
+    markdown: str
+    title: str = "Untitled Draft"
+    draft_id: str = ""
+    metadata: dict[str, Any] | None = None
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def create_app(
+    *,
+    engine: ReadoutEngine | None = None,
+    draft_store: DraftStore | None = None,
+    rpm: int | None = None,
+) -> FastAPI:
+    """Build the FastAPI application serving Readout UI, REST APIs, and Streamable HTTP MCP."""
+    resolved_engine = engine if engine is not None else get_default_engine()
+    resolved_drafts = draft_store if draft_store is not None else get_draft_store()
+    rate_limiter = SlidingWindowRateLimiter(rpm=rpm)
+
+    mcp_server = create_mcp_server(engine=resolved_engine, draft_store=resolved_drafts)
+    mcp_http_app = mcp_server.streamable_http_app(
+        streamable_http_path="/mcp",
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+
+    cached_html: dict[str, str | None] = {"value": None}
+
+    def _get_app_html() -> str:
+        dev_mode = is_dev_mode()
+        if dev_mode or cached_html["value"] is None or "has not been built yet" in (cached_html["value"] or ""):
+            html = load_app_html()
+            if not dev_mode:
+                cached_html["value"] = html
+            return html
+        return cached_html["value"] or load_app_html()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async with mcp_server.session_manager.run():
+            yield
+
+    app = FastAPI(
+        title="Readout — Document Polishing & MCP Server",
+        description="Readout document polishing web app, REST API, and Streamable HTTP MCP server powered by Crisp Rewrite and Steady Edit.",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _enforce_rate_limit(request: Request) -> None:
+        allowed, retry_after = rate_limiter.check(_client_ip(request))
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded ({rate_limiter.rpm} requests/minute). Retry after {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    @app.get("/", response_class=HTMLResponse)
+    def serve_app() -> HTMLResponse:
+        return HTMLResponse(content=_get_app_html())
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/api/status")
+    def api_status(
+        x_tinker_api_key: str | None = Header(default=None, alias="X-Tinker-API-Key"),
+    ) -> dict[str, Any]:
+        return get_registry_status(api_key=x_tinker_api_key)
+
+    @app.get("/api/sample")
+    def api_sample() -> dict[str, Any]:
+        return load_sample_document()
+
+    @app.post("/api/inspect")
+    def api_inspect(req: InspectRequest) -> dict[str, Any]:
+        return inspect_document(req.markdown, origin=req.origin)
+
+    @app.post("/api/check-fidelity")
+    def api_check_fidelity(req: CheckFidelityRequest) -> dict[str, Any]:
+        return check_pair(req.source_markdown, req.candidate_markdown, doc_id=req.doc_id)
+
+    @app.post("/api/scorecard")
+    def api_scorecard(req: ScorecardRequest) -> dict[str, Any]:
+        return compute_scorecard(
+            req.before_markdown,
+            req.after_markdown,
+            edits_accepted=req.edits_accepted,
+            crisp_picks=req.crisp_picks,
+            steady_picks=req.steady_picks,
+        )
+
+    @app.post("/api/polish-selection")
+    def api_polish_selection(
+        req: PolishSelectionRequest,
+        request: Request,
+        x_tinker_api_key: str | None = Header(default=None, alias="X-Tinker-API-Key"),
+    ) -> dict[str, Any]:
+        _enforce_rate_limit(request)
+        try:
+            return resolved_engine.polish_selection(
+                req.selection,
+                surrounding_before=req.surrounding_before,
+                surrounding_after=req.surrounding_after,
+                doc_title=req.doc_title,
+                user_guidance=req.user_guidance,
+                taste_presets=req.taste_presets,
+                audience=req.audience,
+                mode=req.mode,
+                det_retry=req.det_retry,
+                tiebreak_threshold=req.tiebreak_threshold,
+                api_key=x_tinker_api_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            msg = str(exc)
+            code = 401 if "Missing Tinker API key" in msg else 502
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    @app.post("/api/polish-document")
+    def api_polish_document(
+        req: PolishDocumentRequest,
+        request: Request,
+        x_tinker_api_key: str | None = Header(default=None, alias="X-Tinker-API-Key"),
+    ) -> dict[str, Any]:
+        _enforce_rate_limit(request)
+        try:
+            return resolved_engine.polish_document(
+                req.markdown,
+                origin=req.origin,
+                mode=req.mode,
+                user_guidance=req.user_guidance,
+                taste_presets=req.taste_presets,
+                audience=req.audience,
+                det_retry=req.det_retry,
+                tiebreak_threshold=req.tiebreak_threshold,
+                api_key=x_tinker_api_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            msg = str(exc)
+            code = 401 if "Missing Tinker API key" in msg else 502
+            raise HTTPException(status_code=code, detail=msg) from exc
+
+    @app.post("/api/draft")
+    def api_save_draft(req: SaveDraftRequest) -> dict[str, Any]:
+        return resolved_drafts.save(
+            req.markdown,
+            title=req.title,
+            draft_id=req.draft_id,
+            metadata=req.metadata,
+        )
+
+    @app.get("/api/draft/{draft_id}")
+    def api_get_draft(draft_id: str) -> dict[str, Any]:
+        rec = resolved_drafts.get(draft_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Draft {draft_id!r} not found")
+        return rec
+
+    # Attach Streamable HTTP MCP routes directly at /mcp and /mcp/ without 307 redirect
+    for route in mcp_http_app.routes:
+        app.router.routes.append(route)
+        if getattr(route, "path", "") == "/mcp" and hasattr(route, "endpoint"):
+            app.router.routes.append(Route("/mcp/", endpoint=route.endpoint, name="StreamableHTTPASGIAppSlash"))
+
+    return app
+
+
+app = create_app()

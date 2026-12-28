@@ -1,0 +1,24 @@
+# Render Blueprint for Readout + Streamable HTTP MCP server
+# Repository: https://github.com/pranavc28/readout
+# Connect repo in Render Dashboard -> New -> Blueprint -> select deploy/render.yaml
+services:
+  - type: web
+    name: readout
+    runtime: docker
+    dockerfilePath: ./deploy/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: READOUT_BACKEND
+        value: "oai"
+      - key: READOUT_RPM
+        value: "30"
+      - key: READOUT_APP_HTML
+        value: "/app/studio_ui/dist/readout.html"
+      - key: READOUT_DATA_DIR
+        value: "/tmp/readout-data"
+      - key: TINKER_API_KEY
+        sync: false

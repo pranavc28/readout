@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-tests:
+    name: Python Unit Tests & Plugin Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Readout package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Run serving & MCP unit tests
+        run: python -m unittest tests/test_serving.py
+
+      - name: Validate Readout plugin bundle
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          plugin_dir = Path("plugins/readout")
+          manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+          allowed = {
+              "name", "displayName", "version", "description", "logo",
+              "suggestedPrompts", "author", "homepage", "repository",
+          }
+          unknown = set(manifest) - allowed
+          assert not unknown, f"Unknown plugin.json keys: {unknown}"
+          assert manifest["name"] == "readout"
+          assert manifest["displayName"] == "Readout"
+
+          mcp_cfg = json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
+          assert "app" in mcp_cfg.get("mcpServers", {}), "mcp_config.json must define mcpServers.app"
+
+          ET.parse(plugin_dir / "assets/logo.svg")
+
+          skill = (plugin_dir / "skills/readout/SKILL.md").read_text(encoding="utf-8")
+          assert skill.startswith("---\n"), "SKILL.md must start with YAML frontmatter"
+          assert "\n---\n" in skill[4:], "SKILL.md frontmatter must be closed"
+
+          rules = (plugin_dir / "rules/AGENTS.md").read_text(encoding="utf-8")
+          assert not rules.startswith("---"), "AGENTS.md must be plain markdown without YAML frontmatter"
+          print("Plugin validation passed.")
+          PY
+          bash -n plugins/readout/bin/readout-mcp
+          test -x plugins/readout/bin/readout-mcp
+
+  frontend-build:
+    name: Frontend Typecheck & Single-File Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: studio_ui/package-lock.json
+
+      - name: Install, typecheck, and build Readout bundle
+        run: cd studio_ui && npm ci && npx tsc --noEmit && npm run build

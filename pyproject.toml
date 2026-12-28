@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "readout"
+version = "1.0.0"
+description = "Readout technical document polishing engine (Crisp Rewrite & Steady Edit), MCP server + MCP App, and web server."
+readme = "deploy/README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "httpx>=0.27",
+    "pydantic>=2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/pranavc28/readout"
+Repository = "https://github.com/pranavc28/readout"
+
+[project.optional-dependencies]
+sdk = [
+    "tinker",
+    "tml-renderers",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+readout = "serving.cli:main"
+readout-mcp = "mcp_server.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["serving", "mcp_server"]

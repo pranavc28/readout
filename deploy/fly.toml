@@ -1,0 +1,43 @@
+# Fly.io deployment configuration for Readout & Streamable HTTP MCP server
+# Repository: https://github.com/pranavc28/readout
+# Deploy from repository root:
+#   fly launch --config deploy/fly.toml --dockerfile deploy/Dockerfile --no-deploy
+#   fly secrets set TINKER_API_KEY="tml-..."
+#   fly deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile
+
+app = "readout"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "deploy/Dockerfile"
+
+[env]
+  PORT = "8080"
+  READOUT_BACKEND = "oai"
+  READOUT_RPM = "30"
+  READOUT_APP_HTML = "/app/studio_ui/dist/readout.html"
+  READOUT_DATA_DIR = "/tmp/readout-data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 40
+    hard_limit = 80
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

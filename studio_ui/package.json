@@ -1,0 +1,21 @@
+{
+  "name": "readout",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Readout — Interactive Markdown Highlighter & Editorial Writing Workbench",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build && cp dist/index.html dist/readout.html && rm -f dist/studio.html"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "marked": "^15.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

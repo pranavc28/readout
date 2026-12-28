@@ -1,0 +1,566 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostFonts,
+  applyHostStyleVariables,
+  type McpUiHostContext,
+} from "@modelcontextprotocol/ext-apps";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { FALLBACK_SAMPLE_RFC } from "./sample";
+import type {
+  HostCapabilities,
+  InspectResult,
+  OpenReadoutPayload,
+  PolishDocumentRequest,
+  PolishDocumentResult,
+  PolishSelectionRequest,
+  PolishSelectionResult,
+  SampleResult,
+  SaveDraftRequest,
+  SaveDraftResult,
+  ScorecardResult,
+  ScorecardSessionInput,
+  StatusResult,
+  ThemeMode,
+  TransportMode,
+} from "./types";
+
+const MEMORY_STORAGE = new Map<string, string>();
+const KEY_TINKER_API = "readout_tinker_api_key";
+const KEY_API_BASE = "readout_api_base";
+const KEY_THEME = "readout_theme";
+
+function safeSessionGet(key: string): string | null {
+  try {
+    const val = window.sessionStorage.getItem(key);
+    if (val !== null) return val;
+  } catch {
+    // Opaque iframe origin (e.g. Antigravity sandbox) — fall back to memory
+  }
+  return MEMORY_STORAGE.get(key) ?? null;
+}
+
+function safeSessionSet(key: string, value: string): void {
+  if (value) {
+    MEMORY_STORAGE.set(key, value);
+  } else {
+    MEMORY_STORAGE.delete(key);
+  }
+  try {
+    if (value) {
+      window.sessionStorage.setItem(key, value);
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors in sandboxed iframes
+  }
+}
+
+function stripUndefined<T extends object>(obj: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (item && typeof item === "object" && "type" in item && item.type === "text" && "text" in item) {
+      parts.push(String((item as { text: unknown }).text));
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function parseToolResult<T>(result: CallToolResult, toolName: string): T {
+  if (result.isError) {
+    const msg = extractTextFromContent(result.content) || `Tool ${toolName} returned an error.`;
+    throw new Error(msg);
+  }
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent as unknown as T;
+  }
+  const text = extractTextFromContent(result.content);
+  if (text) {
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error(`Tool ${toolName} returned non-JSON response: ${text.slice(0, 180)}`);
+    }
+  }
+  throw new Error(`Tool ${toolName} returned an empty response.`);
+}
+
+export interface BridgeCallbacks {
+  onOpenPayload?: (payload: OpenReadoutPayload) => void;
+  onToolInput?: (args: Record<string, unknown>) => void;
+  onThemeChanged?: (theme: ThemeMode) => void;
+}
+
+export class ReadoutBridge {
+  private app: App | null = null;
+  private mode: TransportMode = "web";
+  private capabilities: HostCapabilities = {
+    canUpdateModelContext: false,
+    canSendMessage: false,
+  };
+  private canDownloadViaHost = false;
+  private cachedMcpStatus: StatusResult | null = null;
+  private callbacks: BridgeCallbacks;
+  private connectTimeoutMs: number;
+
+  constructor(callbacks: BridgeCallbacks = {}, connectTimeoutMs = 1500) {
+    this.callbacks = callbacks;
+    this.connectTimeoutMs = connectTimeoutMs;
+  }
+
+  getMode(): TransportMode {
+    return this.mode;
+  }
+
+  getHostCapabilities(): HostCapabilities {
+    return { ...this.capabilities };
+  }
+
+  getByokKey(): string {
+    return safeSessionGet(KEY_TINKER_API) ?? "";
+  }
+
+  setByokKey(key: string): void {
+    safeSessionSet(KEY_TINKER_API, key.trim());
+  }
+
+  getApiBaseUrl(): string {
+    return safeSessionGet(KEY_API_BASE) ?? "";
+  }
+
+  setApiBaseUrl(url: string): void {
+    const cleaned = url.trim().replace(/\/+$/, "");
+    safeSessionSet(KEY_API_BASE, cleaned);
+  }
+
+  getSavedTheme(): ThemeMode {
+    const saved = safeSessionGet(KEY_THEME);
+    if (saved === "dark" || saved === "light") return saved;
+    try {
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        return "dark";
+      }
+    } catch {
+      // Ignore
+    }
+    return "light";
+  }
+
+  setTheme(theme: ThemeMode): void {
+    applyDocumentTheme(theme);
+    safeSessionSet(KEY_THEME, theme);
+    this.callbacks.onThemeChanged?.(theme);
+  }
+
+  private applyHostContext(ctx: McpUiHostContext | undefined): void {
+    if (!ctx) return;
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      applyDocumentTheme(ctx.theme);
+      this.callbacks.onThemeChanged?.(ctx.theme);
+    }
+    if (ctx.styles?.variables) {
+      applyHostStyleVariables(ctx.styles.variables);
+    }
+    if (ctx.styles?.css?.fonts) {
+      applyHostFonts(ctx.styles.css.fonts);
+    }
+  }
+
+  async init(): Promise<TransportMode> {
+    const inIframe = (() => {
+      try {
+        return window.parent !== window;
+      } catch {
+        return true;
+      }
+    })();
+
+    if (inIframe) {
+      const app = new App(
+        { name: "Readout", version: "1.0.0" },
+        {},
+        { autoResize: true },
+      );
+
+      // CRITICAL: Register all notification handlers BEFORE calling app.connect()
+      app.ontoolinput = (params) => {
+        if (params.arguments && typeof params.arguments === "object") {
+          this.callbacks.onToolInput?.(params.arguments);
+        }
+      };
+
+      app.ontoolresult = (params) => {
+        try {
+          let payload: OpenReadoutPayload | null = null;
+          if (params.structuredContent && typeof params.structuredContent === "object") {
+            payload = params.structuredContent as unknown as OpenReadoutPayload;
+          } else {
+            const text = extractTextFromContent(params.content);
+            if (text && text.startsWith("{")) {
+              payload = JSON.parse(text) as OpenReadoutPayload;
+            }
+          }
+          if (payload) {
+            if (payload.status) {
+              this.cachedMcpStatus = payload.status;
+            }
+            this.callbacks.onOpenPayload?.(payload);
+          }
+        } catch {
+          // Non-JSON tool result — ignore safely
+        }
+      };
+
+      app.onhostcontextchanged = (ctx) => {
+        this.applyHostContext(ctx);
+      };
+
+      try {
+        await this.connectWithTimeout(app, this.connectTimeoutMs);
+        this.app = app;
+        this.mode = "mcp";
+
+        const ctx = app.getHostContext();
+        this.applyHostContext(ctx);
+
+        const hostCaps = app.getHostCapabilities();
+        this.capabilities = {
+          canUpdateModelContext: Boolean(hostCaps?.updateModelContext),
+          canSendMessage: Boolean(hostCaps?.message),
+        };
+        this.canDownloadViaHost = Boolean(hostCaps?.downloadFile);
+        return "mcp";
+      } catch {
+        try {
+          await app.close();
+        } catch {
+          // Ignore cleanup errors
+        }
+        this.app = null;
+      }
+    }
+
+    // Fallback to Standalone Web mode
+    this.mode = "web";
+    this.capabilities = { canUpdateModelContext: false, canSendMessage: false };
+    this.canDownloadViaHost = false;
+    applyDocumentTheme(this.getSavedTheme());
+    return "web";
+  }
+
+  private async connectWithTimeout(app: App, timeoutMs: number): Promise<void> {
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        app.connect(undefined, { timeout: timeoutMs }),
+        new Promise<never>((_, reject) => {
+          timerId = setTimeout(() => reject(new Error("MCP App handshake timed out")), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
+    }
+  }
+
+  private resolveWebUrl(path: string): string {
+    const customBase = this.getApiBaseUrl();
+    if (customBase) return `${customBase}${path}`;
+    try {
+      if (window.location.origin && window.location.origin !== "null") {
+        return `${window.location.origin}${path}`;
+      }
+    } catch {
+      // Ignore
+    }
+    return path;
+  }
+
+  private async webFetchJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers ?? {});
+    if (init.body && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    const byok = this.getByokKey();
+    if (byok) {
+      headers.set("X-Tinker-API-Key", byok);
+    }
+
+    const res = await fetch(this.resolveWebUrl(path), {
+      ...init,
+      headers,
+    });
+
+    const rawText = await res.text();
+    let parsed: unknown = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        if (typeof obj.detail === "string") detail = obj.detail;
+        else if (typeof obj.error === "string") detail = obj.error;
+        else if (typeof obj.message === "string") detail = obj.message;
+      } else if (rawText) {
+        detail = rawText.slice(0, 220);
+      }
+      throw new Error(detail);
+    }
+
+    if (parsed === null) {
+      throw new Error(`Invalid JSON response from ${path}`);
+    }
+    return parsed as T;
+  }
+
+  async getStatus(): Promise<StatusResult> {
+    if (this.mode === "mcp" && this.app) {
+      if (this.cachedMcpStatus) return this.cachedMcpStatus;
+      for (const uri of ["readout://status", "doc-polish://status"]) {
+        try {
+          const res = await this.app.readServerResource({ uri });
+          const first = res.contents[0];
+          if (first && "text" in first && typeof first.text === "string") {
+            const parsed = JSON.parse(first.text) as StatusResult;
+            this.cachedMcpStatus = parsed;
+            return parsed;
+          }
+        } catch {
+          // Try next status URI or fall back
+        }
+      }
+      return {
+        ready: true,
+        tinker_ready: true,
+        mode: "mcp",
+        status: "Readout Connected",
+      };
+    }
+
+    return await this.webFetchJson<StatusResult>("/api/status", { method: "GET" });
+  }
+
+  async getSample(): Promise<SampleResult> {
+    if (this.mode === "web") {
+      try {
+        const res = await this.webFetchJson<SampleResult>("/api/sample", { method: "GET" });
+        if (res && typeof res.markdown === "string" && res.markdown.trim()) {
+          return res;
+        }
+      } catch {
+        // Fall back gracefully to bundled sample RFC
+      }
+    }
+    return { ...FALLBACK_SAMPLE_RFC };
+  }
+
+  async inspectDocument(markdown: string, origin?: string): Promise<InspectResult> {
+    const payload = origin ? { markdown, origin } : { markdown };
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool({
+        name: "app_inspect_document",
+        arguments: payload,
+      });
+      return parseToolResult<InspectResult>(res, "app_inspect_document");
+    }
+    return await this.webFetchJson<InspectResult>("/api/inspect", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async polishSelection(req: PolishSelectionRequest): Promise<PolishSelectionResult> {
+    const cleanReq = stripUndefined(req);
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool(
+        {
+          name: "app_polish_selection",
+          arguments: cleanReq,
+        },
+        { timeout: 240_000 },
+      );
+      return parseToolResult<PolishSelectionResult>(res, "app_polish_selection");
+    }
+    return await this.webFetchJson<PolishSelectionResult>("/api/polish-selection", {
+      method: "POST",
+      body: JSON.stringify(cleanReq),
+    });
+  }
+
+  async polishDocument(req: PolishDocumentRequest): Promise<PolishDocumentResult> {
+    const cleanReq = stripUndefined(req);
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool(
+        {
+          name: "app_polish_document",
+          arguments: cleanReq,
+        },
+        { timeout: 300_000 },
+      );
+      return parseToolResult<PolishDocumentResult>(res, "app_polish_document");
+    }
+    return await this.webFetchJson<PolishDocumentResult>("/api/polish-document", {
+      method: "POST",
+      body: JSON.stringify(cleanReq),
+    });
+  }
+
+  async computeScorecard(
+    baselineMarkdown: string,
+    currentMarkdown: string,
+    stats: ScorecardSessionInput = {},
+  ): Promise<ScorecardResult> {
+    const payload = {
+      before_markdown: baselineMarkdown,
+      after_markdown: currentMarkdown,
+      edits_accepted: stats.edits_accepted ?? 0,
+      crisp_picks: stats.crisp_picks ?? 0,
+      steady_picks: stats.steady_picks ?? 0,
+    };
+
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool({
+        name: "app_scorecard",
+        arguments: payload,
+      });
+      return parseToolResult<ScorecardResult>(res, "app_scorecard");
+    }
+
+    return await this.webFetchJson<ScorecardResult>("/api/scorecard", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async saveDraft(req: SaveDraftRequest): Promise<SaveDraftResult> {
+    const cleanReq = stripUndefined(req);
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool({
+        name: "app_save_draft",
+        arguments: cleanReq,
+      });
+      return parseToolResult<SaveDraftResult>(res, "app_save_draft");
+    }
+    return await this.webFetchJson<SaveDraftResult>("/api/draft", {
+      method: "POST",
+      body: JSON.stringify(cleanReq),
+    });
+  }
+
+  async attachHighlightToChat(params: {
+    title: string;
+    selection: string;
+    granularity: string;
+    guidance: string;
+    presets: string[];
+    audience: string;
+    candidatesSummary?: string;
+  }): Promise<void> {
+    if (!this.app || !this.capabilities.canUpdateModelContext) {
+      throw new Error("Host does not support updateModelContext.");
+    }
+
+    const lines = [
+      `### Highlighted Excerpt (${params.granularity}) from "${params.title || "Untitled Document"}"`,
+      "",
+      "```markdown",
+      params.selection,
+      "```",
+    ];
+    if (params.guidance.trim()) {
+      lines.push("", `**Author Taste / Notes:** ${params.guidance.trim()}`);
+    }
+    if (params.presets.length > 0) {
+      lines.push(`**Taste Presets:** ${params.presets.join(", ")}`);
+    }
+    lines.push(`**Target Audience:** ${params.audience}`);
+    if (params.candidatesSummary) {
+      lines.push("", params.candidatesSummary);
+    }
+
+    // Pass Antigravity UI metadata alongside standard MCP updateModelContext payload
+    const requestPayload = {
+      content: [{ type: "text" as const, text: lines.join("\n") }],
+      structuredContent: {
+        title: params.title,
+        granularity: params.granularity,
+        selection: params.selection,
+        user_guidance: params.guidance,
+        taste_presets: params.presets,
+        audience: params.audience,
+      },
+      _meta: {
+        "com.google.antigravity/ui": {
+          label: "Highlighted excerpt + taste note",
+        },
+      },
+    };
+
+    await this.app.updateModelContext(
+      requestPayload as Parameters<App["updateModelContext"]>[0],
+    );
+  }
+
+  async sendToChat(messageText: string): Promise<void> {
+    if (!this.app || !this.capabilities.canSendMessage) {
+      throw new Error("Host does not support sendMessage.");
+    }
+    const result = await this.app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: messageText }],
+    });
+    if (result.isError) {
+      throw new Error("Host rejected sending message to chat.");
+    }
+  }
+
+  async exportMarkdownFile(filename: string, markdown: string): Promise<void> {
+    const safeName =
+      filename.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "readout-polished.md";
+    const finalName = safeName.endsWith(".md") ? safeName : `${safeName}.md`;
+
+    if (this.mode === "mcp" && this.app && this.canDownloadViaHost) {
+      const res = await this.app.downloadFile({
+        contents: [
+          {
+            type: "resource",
+            resource: {
+              uri: `file:///${finalName}`,
+              mimeType: "text/markdown",
+              text: markdown,
+            },
+          },
+        ],
+      });
+      if (!res.isError) return;
+    }
+
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = finalName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}

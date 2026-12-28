@@ -1,0 +1,18 @@
+{
+  "name": "readout",
+  "displayName": "Readout",
+  "version": "1.0.0",
+  "description": "De-slop and sharpen technical design docs, RFCs, and specs with Readout's dual-take Inkling engine, interactive inline highlighter, and before/after slop & voice scorecards.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Readout on my current design doc so I can highlight sections and steer the tone",
+    "Polish this draft with Readout and show me the slop and voice improvement scorecard",
+    "Inspect this RFC for AI framing patterns and tighten the weakest sections"
+  ],
+  "author": {
+    "name": "Pranav Chaudhary",
+    "url": "https://github.com/pranavc28"
+  },
+  "homepage": "https://github.com/pranavc28/readout",
+  "repository": "https://github.com/pranavc28/readout"
+}

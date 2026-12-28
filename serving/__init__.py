@@ -1,0 +1,75 @@
+"""Readout production serving core."""
+from serving.engine import DocPolishEngine, ReadoutEngine, get_default_engine
+from serving.fidelity import (
+    apply_det_verify_and_retry,
+    check_pair,
+    mask_structured_blocks,
+    normalize_h2_numbering,
+    restore_structured_blocks,
+)
+from serving.prompts import (
+    build_det_retry_prompt,
+    build_grounded_prompt,
+    build_selection_prompt,
+)
+from serving.registry import (
+    APP_NAME,
+    BASE_MODEL,
+    DEFAULT_ADAPTERS,
+    DEFAULT_REPO_URL,
+    DraftStore,
+    get_adapter,
+    get_adapters,
+    get_backend,
+    get_draft_store,
+    get_registry_status,
+    get_repo_url,
+    get_rpm,
+    get_status,
+    is_dev_mode,
+    load_app_html,
+    load_sample_document,
+    load_studio_html,
+    resolve_api_key,
+)
+from serving.router import inspect_document, recommend_section_adapter
+from serving.scorecard import compute_scorecard
+from serving.signals import compute_prose_slop, score_input_signals, split_document
+
+__all__ = [
+    "APP_NAME",
+    "BASE_MODEL",
+    "DEFAULT_ADAPTERS",
+    "DEFAULT_REPO_URL",
+    "DocPolishEngine",
+    "DraftStore",
+    "ReadoutEngine",
+    "apply_det_verify_and_retry",
+    "build_det_retry_prompt",
+    "build_grounded_prompt",
+    "build_selection_prompt",
+    "check_pair",
+    "compute_prose_slop",
+    "compute_scorecard",
+    "get_adapter",
+    "get_adapters",
+    "get_backend",
+    "get_default_engine",
+    "get_draft_store",
+    "get_registry_status",
+    "get_repo_url",
+    "get_rpm",
+    "get_status",
+    "inspect_document",
+    "is_dev_mode",
+    "load_app_html",
+    "load_sample_document",
+    "load_studio_html",
+    "mask_structured_blocks",
+    "normalize_h2_numbering",
+    "recommend_section_adapter",
+    "resolve_api_key",
+    "restore_structured_blocks",
+    "score_input_signals",
+    "split_document",
+]

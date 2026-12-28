@@ -1,0 +1,1266 @@
+"""Comprehensive offline unit tests for Readout serving core, scorecard, web API, CLI, and MCP server."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import re
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import httpx
+from fastapi.testclient import TestClient
+
+from mcp_server.server import READOUT_UI_URI, STATUS_RESOURCE_URI, create_mcp_server
+from serving.cli import main as cli_main
+from serving.engine import ReadoutEngine, compute_pair_similarity, strip_context_echo
+from serving.fidelity import (
+    apply_det_verify_and_retry,
+    check_pair,
+    extract_proposal_status,
+    mask_structured_blocks,
+    normalize_h2_numbering,
+    restore_structured_blocks,
+    strip_html_comments_outside_fences,
+)
+from serving.prompts import (
+    build_det_retry_prompt,
+    build_grounded_prompt,
+    build_selection_prompt,
+)
+from serving.registry import (
+    BASE_MODEL,
+    DEFAULT_REPO_URL,
+    DraftStore,
+    get_adapters,
+    get_backend,
+    get_registry_status,
+    get_repo_url,
+    get_rpm,
+    get_status,
+    is_dev_mode,
+    load_app_html,
+    resolve_api_key,
+)
+from serving.router import inspect_document
+from serving.scorecard import compute_scorecard
+from serving.signals import score_input_signals, split_document
+from serving.web_app import create_app
+
+
+class TestRegistryAndCredentials(unittest.TestCase):
+    def test_published_adapter_uris_and_human_labels(self) -> None:
+        adapters = get_adapters()
+        self.assertIn("ai_deslop", adapters)
+        self.assertIn("v3_champion", adapters)
+        self.assertEqual(
+            adapters["ai_deslop"]["uri"],
+            "tinker://2f7714a8-6223-5bf6-838e-303c35a6d4f5:train:0/sampler_weights/ai_deslop_rpo-final-sampler",
+        )
+        self.assertEqual(
+            adapters["v3_champion"]["uri"],
+            "tinker://76d23482-dc8f-52d8-bd0b-8501b84cf4d1:train:0/sampler_weights/v3_champion_rpo-final-sampler",
+        )
+        self.assertEqual(adapters["ai_deslop"]["base_model"], BASE_MODEL)
+        self.assertEqual(adapters["ai_deslop"]["display_label"], "Crisp Rewrite")
+        self.assertIn("direct voice", adapters["ai_deslop"]["short_description"])
+        self.assertEqual(adapters["v3_champion"]["display_label"], "Steady Edit")
+        self.assertIn("preserving your structure", adapters["v3_champion"]["short_description"])
+
+    def test_readout_env_vars_with_legacy_fallback(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "READOUT_BACKEND": "",
+                "DOC_POLISH_BACKEND": "sdk",
+                "READOUT_RPM": "",
+                "DOC_POLISH_RPM": "12",
+                "READOUT_DEV": "",
+                "DOC_POLISH_DEV": "1",
+                "READOUT_REPO": "",
+                "DOC_POLISH_REPO": "https://example.com/legacy",
+            },
+            clear=False,
+        ):
+            self.assertEqual(get_backend(), "sdk")
+            self.assertEqual(get_rpm(), 12)
+            self.assertTrue(is_dev_mode())
+            self.assertEqual(get_repo_url(), "https://example.com/legacy")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "READOUT_BACKEND": "oai",
+                "DOC_POLISH_BACKEND": "sdk",
+                "READOUT_RPM": "45",
+                "DOC_POLISH_RPM": "12",
+                "READOUT_DEV": "0",
+                "DOC_POLISH_DEV": "1",
+                "READOUT_REPO": "https://github.com/pranavc28/readout",
+                "DOC_POLISH_REPO": "https://example.com/legacy",
+            },
+            clear=False,
+        ):
+            self.assertEqual(get_backend(), "oai")
+            self.assertEqual(get_rpm(), 45)
+            self.assertFalse(is_dev_mode())
+            self.assertEqual(get_repo_url(), DEFAULT_REPO_URL)
+
+    def test_load_app_html_prefers_readout_env_over_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p_readout = Path(tmp) / "readout.html"
+            p_legacy = Path(tmp) / "legacy.html"
+            p_readout.write_text("<html><body>READOUT_NEW</body></html>", encoding="utf8")
+            p_legacy.write_text("<html><body>LEGACY_OLD</body></html>", encoding="utf8")
+
+            with mock.patch.dict(
+                os.environ,
+                {"READOUT_APP_HTML": str(p_readout), "DOC_POLISH_APP_HTML": str(p_legacy)},
+                clear=False,
+            ):
+                self.assertIn("READOUT_NEW", load_app_html())
+
+            with mock.patch.dict(
+                os.environ,
+                {"READOUT_APP_HTML": "", "DOC_POLISH_APP_HTML": str(p_legacy)},
+                clear=False,
+            ):
+                self.assertIn("LEGACY_OLD", load_app_html())
+
+    def test_api_key_resolution_priority_and_sandbox_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cred_file = Path(tmp) / "credentials.json"
+            cred_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "default": "k1",
+                        "keys": {"k1": {"type": "manual", "key": "file-secret-key", "name": "local"}},
+                    }
+                ),
+                encoding="utf8",
+            )
+            env_patch = {
+                "TINKER_API_KEY": "env-secret-key",
+                "TINKER_CREDENTIALS_PATH": str(cred_file),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                # 1. Explicit argument wins over env and file
+                key, src = resolve_api_key("explicit-byok-key")
+                self.assertEqual(key, "explicit-byok-key")
+                self.assertEqual(src, "explicit")
+
+                # 2. Env var wins over file
+                key, src = resolve_api_key(None)
+                self.assertEqual(key, "env-secret-key")
+                self.assertEqual(src, "env")
+
+            # 3. Local credentials file fallback when env unset
+            with mock.patch.dict(
+                os.environ,
+                {"TINKER_API_KEY": "", "TINKER_CREDENTIALS_PATH": str(cred_file)},
+                clear=False,
+            ):
+                key, src = resolve_api_key(None)
+                self.assertEqual(key, "file-secret-key")
+                self.assertIn("tinker_credentials", src)
+
+            # 4. Non-existent credentials file does not crash
+            missing = Path(tmp) / "does_not_exist.json"
+            with mock.patch.dict(
+                os.environ,
+                {"TINKER_API_KEY": "", "TINKER_CREDENTIALS_PATH": str(missing)},
+                clear=False,
+            ):
+                key, src = resolve_api_key(None)
+                self.assertIsNone(key)
+                self.assertEqual(src, "none")
+
+    def test_status_metadata_and_never_leaks_secret_key(self) -> None:
+        secret = "tml-super-secret-value-12345"
+        status = get_status(api_key=secret)
+        self.assertEqual(status, get_registry_status(api_key=secret))
+        serialized = json.dumps(status)
+        self.assertNotIn(secret, serialized)
+        self.assertTrue(status["ready"])
+        self.assertTrue(status["byok_active"])
+        self.assertEqual(status["app_name"], "Readout")
+        self.assertEqual(status["repo_url"], "https://github.com/pranavc28/readout")
+
+    def test_draft_store_persistence_and_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DraftStore(data_dir=tmp)
+            saved = store.save("# Title\n\nBody text.", title="My RFC", draft_id="../evil/id")
+            self.assertNotIn("/", saved["draft_id"])
+            self.assertNotIn("..", saved["draft_id"])
+
+            # Fresh DraftStore pointed at same directory should reload persisted JSON
+            store2 = DraftStore(data_dir=tmp)
+            loaded = store2.get(saved["draft_id"])
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["title"], "My RFC")
+            self.assertEqual(loaded["markdown"], "# Title\n\nBody text.")
+
+
+class TestFidelity(unittest.TestCase):
+    def test_inline_backtick_exclusion_for_icons_and_html_comments(self) -> None:
+        source = (
+            "# Spec\n\n"
+            "Do not put `✅` or `⚠️` icons in prose, and strip `<!-- toc -->` markers.\n"
+        )
+        candidate_ok = (
+            "# Spec\n\n"
+            "Avoid `✅` and `⚠️` icons in prose, and remove `<!-- toc -->` template markers.\n"
+        )
+        res_ok = check_pair(source, candidate_ok, doc_id="backtick_ok")
+        self.assertTrue(res_ok["pass"], res_ok["blockers"])
+
+        candidate_bad_icon = "# Spec\n\nEverything works ✅ now.\n"
+        res_icon = check_pair(source, candidate_bad_icon, doc_id="bare_icon")
+        self.assertFalse(res_icon["pass"])
+        self.assertTrue(any("inline_status_icons_in_prose" in b for b in res_icon["blockers"]))
+
+        candidate_bad_comment = "# Spec\n\n<!-- leftover template -->\nBody.\n"
+        res_comment = check_pair(source, candidate_bad_comment, doc_id="bare_comment")
+        self.assertFalse(res_comment["pass"])
+        self.assertTrue(any("leftover_html_comments" in b for b in res_comment["blockers"]))
+
+    def test_strip_html_comments_preserves_fences_and_inline_code(self) -> None:
+        text = (
+            "Intro <!-- remove me --> keeps `<!-- keep inline -->`.\n\n"
+            "```html\n<!-- keep inside fence -->\n<div>hi</div>\n```\n"
+        )
+        cleaned = strip_html_comments_outside_fences(text)
+        self.assertNotIn("remove me", cleaned)
+        self.assertIn("`<!-- keep inline -->`", cleaned)
+        self.assertIn("<!-- keep inside fence -->", cleaned)
+
+    def test_empty_retry_guard_never_overwrites_nonempty_output(self) -> None:
+        source = "# Proposal\n\n## Motivation\n\nFix scheduling latency.\n"
+        initial_cand = "# Proposal\n\n### Why fix it\n\nFix scheduling latency.\n"
+        retry_calls = 0
+
+        def empty_retry(_prompt: str) -> str:
+            nonlocal retry_calls
+            retry_calls += 1
+            return "   \n  "
+
+        final_md, final_det, meta = apply_det_verify_and_retry(
+            source_text=source,
+            candidate_md=initial_cand,
+            doc_id="empty_guard",
+            prompt_text="prompt",
+            retry_fn=empty_retry,
+        )
+        self.assertEqual(retry_calls, 1)
+        self.assertTrue(meta["det_retry_triggered"])
+        self.assertFalse(meta["det_retry_helped"])
+        self.assertEqual(final_md, initial_cand)
+        self.assertFalse(final_det["pass"])
+
+    def test_mechanical_html_comment_strip_avoids_model_retry(self) -> None:
+        source = "# Proposal\n\nClean body.\n"
+        initial_cand = "# Proposal\n\n<!-- stale comment -->\nClean body.\n"
+        retry_calls = 0
+
+        def should_not_run(_prompt: str) -> str:
+            nonlocal retry_calls
+            retry_calls += 1
+            return ""
+
+        final_md, final_det, meta = apply_det_verify_and_retry(
+            source_text=source,
+            candidate_md=initial_cand,
+            doc_id="html_fast",
+            prompt_text="prompt",
+            retry_fn=should_not_run,
+        )
+        self.assertEqual(retry_calls, 0)
+        self.assertTrue(final_det["pass"])
+        self.assertEqual(meta["det_retry_mode"], "mechanical_html_strip")
+        self.assertNotIn("stale comment", final_md)
+
+    def test_mask_and_restore_mermaid_and_pipe_tables(self) -> None:
+        doc = (
+            "# Architecture\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            '    A["Coding Agents\\n(Antigravity)"] --> B["MCP Server"]\n'
+            "```\n\n"
+            "| Adapter | Score |\n"
+            "|---|---:|\n"
+            "| `ai_deslop` | 0.407 |\n"
+            "| `v3_champion` | 31/40 |\n\n"
+            "```markdown\n"
+            "| Inside Code | Not Masked |\n"
+            "|---|---|\n"
+            "| a | b |\n"
+            "```\n"
+        )
+        masked, store = mask_structured_blocks(doc)
+        self.assertEqual(len(store), 2)
+        self.assertTrue(all(tok.startswith("__READOUT_BLOCK_") for tok in store))
+        self.assertNotIn("flowchart LR", masked)
+        self.assertNotIn("| `ai_deslop` |", masked)
+        self.assertIn("| Inside Code | Not Masked |", masked)
+
+        det = check_pair(masked, masked, doc_id="masked_check")
+        self.assertTrue(det["pass"], det["blockers"])
+
+        restored = restore_structured_blocks(masked, store)
+        self.assertEqual(restored, doc)
+
+    def test_pipe_table_separator_does_not_span_newlines(self) -> None:
+        non_table = (
+            "Line with | pipes | here.\n"
+            "\n"
+            "| --- |\n"
+            "Not a table.\n"
+        )
+        masked, store = mask_structured_blocks(non_table)
+        self.assertEqual(store, {})
+        self.assertEqual(masked, non_table)
+
+    def test_normalize_h2_numbering_digit_prefix_safe(self) -> None:
+        src1 = "## 1. Context & Problem Statement\n\nDetails here."
+        cand1 = "## Context and Problem\n\nDetails here."
+        self.assertEqual(
+            normalize_h2_numbering(src1, cand1),
+            "## 1. Context and Problem\n\nDetails here.",
+        )
+
+        src10 = "## 10.2) Rollout Plan\n\nSteps."
+        cand10 = "## 3. Rollout Strategy\n\nSteps."
+        self.assertEqual(
+            normalize_h2_numbering(src10, cand10),
+            "## 10.2) Rollout Strategy\n\nSteps.",
+        )
+
+        src_unnum = "## Motivation\n\nDetails."
+        cand_unnum = "## Motivation\n\nTighter details."
+        self.assertEqual(normalize_h2_numbering(src_unnum, cand_unnum), cand_unnum)
+
+    def test_extract_proposal_status(self) -> None:
+        swift_doc = "# SE-0300\n\n* Proposal: SE-0300\n* Status: **Implemented (Swift 5.4)**\n\n## Intro\nHi.\n"
+        info = extract_proposal_status(swift_doc)
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info["kind"], "implemented_version")
+        self.assertEqual(info["token"], "Swift 5.4")
+
+
+class TestSignalsAndRouter(unittest.TestCase):
+    def test_ai_draft_vs_human_rfc_and_spec_density(self) -> None:
+        ai_draft = (
+            "# RFC: Cache Layer\n\n"
+            "## Motivation\n\n"
+            "It's worth noting that this holistic proposal leverages a seamless and robust paradigm. "
+            "In order to ensure smooth and seamless performance, this approach ensures stability.\n\n"
+            "- **Speed:** Fast responses.\n"
+            "- **Reliability:** Better uptime.\n"
+            "- **Scalability:** Handles load.\n"
+            "- **Observability:** Full metrics.\n\n"
+            "## Key Takeaways\n\n"
+            "This thoughtfully designed architecture streamlines operations.\n"
+        )
+        sig_ai = score_input_signals(ai_draft)
+        self.assertGreater(sig_ai["S_ai"], 1.5)
+        self.assertGreaterEqual(sig_ai["lex_hits"], 2)
+        self.assertGreater(sig_ai["standalone_slop_score"], 1.0)
+        self.assertTrue(any("generic_recap_heading" == f for f in sig_ai["flags"]))
+
+        human_rfc = (
+            "# KEP-1234: Pod Scheduling Gate\n\n"
+            "<!-- toc -->\n\n"
+            "## Release Signoff Checklist\n\n"
+            "Confirmed by SIG Scheduling.\n\n"
+            "## Motivation\n\n"
+            "Schedulers currently retry unschedulable pods too eagerly when external controllers "
+            "have not finished binding storage volumes.\n"
+        )
+        sig_rfc = score_input_signals(human_rfc)
+        self.assertGreaterEqual(sig_rfc["S_rfc"], 0.9)
+        self.assertEqual(sig_rfc["S_ai"], 0.0)
+        insp_rfc = inspect_document(human_rfc)
+        self.assertEqual(insp_rfc["recommended_mode"], "v3_champion")
+
+        spec_section = (
+            "## 6. MCP Server API Specification\n\n"
+            "Expose `POST /api/polish-selection` with `selection: str`, `mode: Literal['best_of_2']`, "
+            "`--det-retry`, `user_guidance: str`, `taste_presets: list[str]`, and `api_key: str`.\n\n"
+            "```json\n{\"mode\": \"best_of_2\"}\n```\n\n"
+            "```python\ndef polish(selection: str) -> dict:\n    return {}\n```\n"
+        )
+        sig_spec = score_input_signals(spec_section)
+        self.assertGreaterEqual(sig_spec["S_spec"], 0.85)
+        self.assertIn("high_spec_density", sig_spec["flags"])
+
+    def test_split_document_preserves_inline_code_and_ignores_fenced_h2(self) -> None:
+        doc = (
+            "# My `CoreEngine` Design\n\n"
+            "Status: Implemented (Swift 5.8)\n\n"
+            "Short preamble note.\n\n"
+            "## 1. Handling `##` Headings\n\n"
+            "Example markdown:\n\n"
+            "```markdown\n"
+            "## Not A Real Section Split\n"
+            "Body inside fence.\n"
+            "```\n\n"
+            "## 2. Rollout with `--dry-run`\n\n"
+            "Second section body.\n"
+        )
+        title, preamble, status, sections = split_document(doc)
+        self.assertEqual(title, "# My `CoreEngine` Design")
+        self.assertEqual(status, "Status: Implemented (Swift 5.8)")
+        self.assertIn("Short preamble note.", preamble)
+        self.assertEqual(len(sections), 2)
+        self.assertEqual(sections[0][0], "1. Handling `##` Headings")
+        self.assertIn("## Not A Real Section Split", sections[0][1])
+        self.assertEqual(sections[1][0], "2. Rollout with `--dry-run`")
+
+    def test_inspect_document_schema_and_mixed_sections(self) -> None:
+        hybrid = (
+            "# Hybrid Design Doc\n\n"
+            "## 1. Motivation\n\n"
+            "It's worth noting that this holistic proposal leverages seamless synergy to empower teams.\n\n"
+            "**Primary Pain:** Latency spikes happen during cold starts.\n\n"
+            "## 2. API Specification & Parameters\n\n"
+            "Call `POST /v1/jobs` with `job_id: str`, `timeout_ms: int`, and `--strict-mode`.\n\n"
+            "```json\n{\"job_id\": \"abc\", \"timeout_ms\": 500}\n```\n\n"
+            "```yaml\nretries: 2\n```\n"
+        )
+        report = inspect_document(hybrid, origin="ai_human_edited")
+        for key in ("total_words", "overall_slop", "S_ai", "S_rfc", "S_ai_adj", "recommended_mode", "sections"):
+            self.assertIn(key, report)
+        self.assertEqual(len(report["sections"]), 2)
+        sec0, sec1 = report["sections"]
+        for sk in ("sec_idx", "heading", "words", "S_ai", "S_spec", "prose_slop", "flags", "recommended_adapter"):
+            self.assertIn(sk, sec0)
+        self.assertEqual(sec0["recommended_adapter"], "ai_deslop")
+        self.assertEqual(sec1["recommended_adapter"], "v3_champion")
+        self.assertIn(report["recommended_mode"], ("routed", "best_of_2"))
+
+
+class TestScorecard(unittest.TestCase):
+    def test_scorecard_eliminates_slop_and_preserves_structured_blocks(self) -> None:
+        before = (
+            "# RFC: Adaptive Edge Cache\n\n"
+            "## Why Change Caching\n\n"
+            "It's worth noting that delivering a seamless and robust paradigm at scale matters. "
+            "This approach ensures teams leverage synergy cleanly.\n\n"
+            "**Core Constraint:** Static 300s TTLs cause stale reads.\n\n"
+            "- **Stale Reads:** Edge nodes serve stale routing policies.\n"
+            "- **Cold Purge:** Clearing namespaces hits origin DBs.\n"
+            "- **Debugging:** Operators lack version headers.\n"
+            "- **Failover:** Partitions need predictable fallback.\n\n"
+            "| Mode | Trigger |\n"
+            "|---|---|\n"
+            "| Broker outage | `lag > 20s` |\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "    A --> B\n"
+            "```\n\n"
+            "```yaml\n"
+            "fallback_ttl_seconds: 300\n"
+            "```\n\n"
+            "## Key Takeaways\n\n"
+            "This thoughtfully designed proposal streamlines operations.\n"
+        )
+        after = (
+            "# RFC: Adaptive Edge Cache\n\n"
+            "## Motivation\n\n"
+            "Static 300-second TTLs create stale routing reads across regions, trigger origin spikes on cold "
+            "namespace purges, and hide version mismatches during incidents. Emit monotonic `config_version` "
+            "events per region and fall back to the 300s TTL during broker partitions.\n\n"
+            "| Mode | Trigger |\n"
+            "|---|---|\n"
+            "| Broker outage | `lag > 20s` |\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "    A --> B\n"
+            "```\n\n"
+            "```yaml\n"
+            "fallback_ttl_seconds: 300\n"
+            "```\n"
+        )
+        sc = compute_scorecard(before, after, edits_accepted=3, crisp_picks=2, steady_picks=1)
+
+        # Verify no cryptic internal router signals leak into user-facing scorecard
+        serialized = json.dumps(sc)
+        for forbidden in ("S_ai", "S_rfc", "S_adj", "ai_signal"):
+            self.assertNotIn(forbidden, serialized)
+
+        # Verify exact 10 human-meaningful metrics
+        metric_ids = [m["id"] for m in sc["metrics"]]
+        self.assertEqual(
+            metric_ids,
+            [
+                "voice_directness",
+                "prose_slop_score",
+                "bold_bullets",
+                "bold_pseudo_headings",
+                "subtle_hedges",
+                "buzzwords",
+                "question_headings",
+                "generic_recaps",
+                "word_count",
+                "fidelity_gate",
+            ],
+        )
+        by_id = {m["id"]: m for m in sc["metrics"]}
+
+        # Voice directness improved sharply to 100.0
+        self.assertLess(by_id["voice_directness"]["before"], 60.0)
+        self.assertEqual(by_id["voice_directness"]["after"], 100.0)
+        self.assertEqual(by_id["voice_directness"]["status"], "improved")
+        self.assertIn("pts)", by_id["voice_directness"]["display_boost"])
+
+        # All slop dimensions eliminated
+        for mid in (
+            "prose_slop_score",
+            "bold_bullets",
+            "bold_pseudo_headings",
+            "subtle_hedges",
+            "buzzwords",
+            "question_headings",
+            "generic_recaps",
+        ):
+            self.assertGreater(by_id[mid]["before"], 0, mid)
+            self.assertEqual(by_id[mid]["after"], 0, mid)
+            self.assertEqual(by_id[mid]["improvement_pct"], 100.0, mid)
+            self.assertEqual(by_id[mid]["display_boost"], "-100% (eliminated)", mid)
+            self.assertEqual(by_id[mid]["status"], "improved", mid)
+
+        # Word count informational delta
+        self.assertEqual(by_id["word_count"]["status"], "info")
+        self.assertIsNone(by_id["word_count"]["improvement_pct"])
+        self.assertTrue(by_id["word_count"]["display_boost"].endswith("%"))
+
+        # Fidelity gate passed and preserved all 3 structured blocks (pipe table + mermaid + yaml)
+        self.assertTrue(sc["fidelity"]["pass"])
+        self.assertEqual(sc["headline"]["structured_blocks_preserved"], "3/3")
+        self.assertEqual(by_id["fidelity_gate"]["after"], "PASS")
+        self.assertEqual(by_id["fidelity_gate"]["status"], "clean")
+        self.assertEqual(sc["headline"]["edits_accepted"], 3)
+        self.assertEqual(sc["headline"]["crisp_picks"], 2)
+        self.assertEqual(sc["headline"]["steady_picks"], 1)
+
+        # Markdown GFM table has exact header & 10 rows
+        table_lines = sc["markdown_table"].splitlines()
+        self.assertEqual(table_lines[0], "| Metric | Category | Before | After | Improvement |")
+        self.assertEqual(len(table_lines), 12)
+
+    def test_scorecard_clean_document_and_table_masking(self) -> None:
+        clean_with_table = (
+            "# Architecture\n\n"
+            "The worker drains pending events in bounded batches.\n\n"
+            "| Parameter | Default |\n"
+            "|---|---|\n"
+            "| `batch_size` | 128 |\n"
+        )
+        sc = compute_scorecard(clean_with_table, clean_with_table)
+        by_id = {m["id"]: m for m in sc["metrics"]}
+
+        # Table is masked, so clean prose stays at 100.0 voice directness and 0.0 prose slop!
+        self.assertEqual(by_id["voice_directness"]["before"], 100.0)
+        self.assertEqual(by_id["voice_directness"]["after"], 100.0)
+        self.assertEqual(by_id["voice_directness"]["display_boost"], "0.0% (unchanged)")
+        self.assertEqual(by_id["prose_slop_score"]["before"], 0.0)
+        self.assertEqual(by_id["prose_slop_score"]["display_boost"], "Already clean (0)")
+        self.assertEqual(by_id["prose_slop_score"]["status"], "clean")
+        self.assertEqual(sc["headline"]["structured_blocks_preserved"], "1/1")
+        self.assertTrue(sc["headline"]["fidelity_pass"])
+
+    def test_scorecard_detects_regressions_and_dropped_blocks(self) -> None:
+        before = (
+            "# Spec\n\n"
+            "Gateways enforce a 300s fallback TTL.\n\n"
+            "```yaml\n"
+            "fallback_ttl_seconds: 300\n"
+            "```\n"
+        )
+        # Regresses by dropping code block and adding buzzwords + hedge + question heading
+        after = (
+            "# Spec\n\n"
+            "## Why Use Fallbacks\n\n"
+            "It's worth noting that this seamless paradigm leverages synergy.\n"
+        )
+        sc = compute_scorecard(before, after)
+        by_id = {m["id"]: m for m in sc["metrics"]}
+
+        self.assertEqual(by_id["voice_directness"]["status"], "regressed")
+        self.assertLess(by_id["voice_directness"]["improvement_pct"], 0.0)
+        self.assertEqual(by_id["buzzwords"]["status"], "regressed")
+        self.assertIn("(added)", by_id["buzzwords"]["display_boost"])
+        self.assertEqual(by_id["question_headings"]["status"], "regressed")
+        self.assertFalse(sc["headline"]["fidelity_pass"])
+        self.assertEqual(sc["headline"]["structured_blocks_preserved"], "0/1")
+        self.assertEqual(by_id["fidelity_gate"]["after"], "FAIL")
+        self.assertEqual(by_id["fidelity_gate"]["status"], "regressed")
+
+
+class TestPrompts(unittest.TestCase):
+    def test_grounded_prompt_concise_and_surgical_and_taste(self) -> None:
+        base = build_grounded_prompt("# Title\n\n## Sec\n\nText.", slice_name="kep_full")
+        self.assertIn("## Source Proposal", base)
+        self.assertNotIn("standalone section-level rewrite", base)
+        self.assertNotIn("## Author Taste & Revision Instructions", base)
+
+        surg = build_grounded_prompt(
+            "# Title\n\n## Sec\n\nText.",
+            slice_name="kep_surgical",
+            user_guidance="Keep numbers exact and cut filler.",
+            taste_presets=["crisp_rfc"],
+        )
+        self.assertTrue(surg.startswith("This is a standalone section-level rewrite."))
+        self.assertIn("## Author Taste & Revision Instructions", surg)
+        self.assertIn("Keep numbers exact and cut filler.", surg)
+        self.assertIn("Keep sentences tight and direct", surg)
+
+    def test_selection_prompt_context_and_taste_injection(self) -> None:
+        prompt = build_selection_prompt(
+            "It's worth noting that this seamless cache improves p99 latency.",
+            surrounding_before="Gateways currently use static 300s TTLs.",
+            surrounding_after="Fallback behavior is covered in Section 4.",
+            doc_title="Edge Cache RFC",
+            user_guidance="Keep under 18 words.",
+            taste_presets=["less_hedgy", "Custom crisp voice"],
+        )
+        self.assertIn("Document Title: Edge Cache RFC", prompt)
+        self.assertIn("## Surrounding Context (Read-Only — Do Not Repeat)", prompt)
+        self.assertIn("Gateways currently use static 300s TTLs.", prompt)
+        self.assertIn("Fallback behavior is covered in Section 4.", prompt)
+        self.assertIn("## Author Taste & Revision Instructions", prompt)
+        self.assertIn("Keep under 18 words.", prompt)
+        self.assertIn("Custom crisp voice", prompt)
+        self.assertIn("## Highlighted Selection to Rewrite", prompt)
+
+    def test_det_retry_prompt(self) -> None:
+        rp = build_det_retry_prompt("BASE PROMPT", ["question_clause_headings: ['### Why']"])
+        self.assertIn("IMPORTANT MECHANICAL FIXES REQUIRED ON THIS RETRY:", rp)
+        self.assertIn("question_clause_headings", rp)
+        self.assertTrue(rp.endswith("BASE PROMPT"))
+
+
+class TestEngineMockedHTTP(unittest.TestCase):
+    def _make_mock_engine(self, handler) -> ReadoutEngine:
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        return ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=client,
+        )
+
+    def test_polish_selection_best_of_2_racing_and_display_labels(self) -> None:
+        calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            self.assertEqual(request.headers.get("Authorization"), "Bearer test-byok-key")
+            body = json.loads(request.content.decode("utf8"))
+            calls.append(body)
+            self.assertEqual(body["reasoning_effort"], "low")
+            model = body["model"]
+            if "ai_deslop" in model:
+                text = "Event-driven invalidation cuts stale edge reads from 300s to under 1s."
+            else:
+                text = "Gateways subscribe to invalidation events so stale reads drop below one second while keeping origin load bounded."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        engine = self._make_mock_engine(handler)
+        res = engine.polish_selection(
+            "It's worth noting that this seamless approach reduces stale reads.",
+            surrounding_before="Static 300s TTLs cause stale reads.",
+            user_guidance="Be crisp.",
+            taste_presets=["crisp_rfc"],
+            mode="best_of_2",
+            api_key="test-byok-key",
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res["mode"], "best_of_2")
+        self.assertIn("ai_deslop", res["candidates"])
+        self.assertIn("v3_champion", res["candidates"])
+        self.assertEqual(res["candidates"]["ai_deslop"]["display_label"], "Crisp Rewrite")
+        self.assertEqual(res["candidates"]["v3_champion"]["display_label"], "Steady Edit")
+        self.assertTrue(res["candidates"]["ai_deslop"]["short_description"])
+        self.assertTrue(res["candidates"]["v3_champion"]["short_description"])
+        self.assertTrue(res["needs_tiebreak"])
+        self.assertLess(res["pair_similarity"], 0.96)
+        self.assertIn(res["auto_winner"], ("ai_deslop", "v3_champion"))
+
+    def test_polish_selection_convergent_auto_select_and_echo_strip(self) -> None:
+        before = "Previous context paragraph that should not be repeated."
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            text = f"{before}\n\nEvent-driven invalidation removes 300s TTL lag."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        engine = self._make_mock_engine(handler)
+        res = engine.polish_selection(
+            "This approach ensures seamless invalidation.",
+            surrounding_before=before,
+            mode="best_of_2",
+            api_key="k",
+        )
+        self.assertFalse(res["needs_tiebreak"])
+        self.assertGreaterEqual(res["pair_similarity"], 0.96)
+        out = res["candidates"]["ai_deslop"]["markdown"]
+        self.assertEqual(out, "Event-driven invalidation removes 300s TTL lag.")
+
+    def test_polish_selection_det_retry_recovers_from_blocker(self) -> None:
+        attempt = {"count": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf8"))
+            attempt["count"] += 1
+            if attempt["count"] == 1:
+                self.assertAlmostEqual(body["temperature"], 0.2)
+                text = "Run with --invented-flag to refresh cache entries."
+            else:
+                self.assertAlmostEqual(body["temperature"], 0.1)
+                self.assertIn("IMPORTANT MECHANICAL FIXES REQUIRED ON THIS RETRY:", body["messages"][0]["content"])
+                text = "Refresh cache entries on version mismatch."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        engine = self._make_mock_engine(handler)
+        res = engine.polish_selection(
+            "It's worth noting that cache entries refresh on version mismatch.",
+            mode="ai_deslop",
+            det_retry=True,
+            api_key="k",
+        )
+        self.assertEqual(attempt["count"], 2)
+        cand = res["candidates"]["ai_deslop"]
+        self.assertTrue(cand["retry_triggered"])
+        self.assertTrue(cand["det_pass"])
+        self.assertEqual(cand["markdown"], "Refresh cache entries on version mismatch.")
+
+    def test_polish_document_best_of_2_sections_masking_numbering_and_scorecard(self) -> None:
+        seen_prompts: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf8"))
+            model = body["model"]
+            prompt = body["messages"][0]["content"]
+            seen_prompts.append((model, prompt))
+            tokens = re.findall(r"```preserved\n__READOUT_BLOCK_[a-f0-9]+__\n```", prompt)
+            block_str = ("\n\n" + "\n\n".join(tokens)) if tokens else ""
+
+            if "Context" in prompt:
+                if "v3_champion" in model:
+                    text = f"# Design Doc\n\n## Context\n\nTwo checkpoints cover distinct writing regimes.{block_str}"
+                else:
+                    text = f"## Context\n\nTwo LoRA checkpoints handle AI drafts and human RFCs.{block_str}"
+            else:
+                if "v3_champion" in model:
+                    text = f"# Design Doc\n\n## Architecture\n\nThe serving core runs behind one MCP endpoint.{block_str}"
+                else:
+                    text = f"## Architecture\n\nOne serving core powers both the CLI and MCP server.{block_str}"
+
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        doc = (
+            "# Design Doc\n\n"
+            "Status: Draft\n\n"
+            "## 1. Context\n\n"
+            "It's worth noting that this holistic system leverages two checkpoints.\n\n"
+            "| Adapter | Role |\n"
+            "|---|---|\n"
+            "| `ai_deslop` | AI drafts |\n\n"
+            "## 2. Architecture\n\n"
+            "This approach ensures smooth and seamless execution.\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            '    A["Client\\nIDE"] --> B["Server"]\n'
+            "```\n"
+        )
+        engine = self._make_mock_engine(handler)
+        res = engine.polish_document(doc, mode="best_of_2", api_key="k")
+
+        self.assertEqual(len(seen_prompts), 4)
+        v3_prompts = [p for m, p in seen_prompts if "v3_champion" in m]
+        ai_prompts = [p for m, p in seen_prompts if "ai_deslop" in m]
+        self.assertTrue(all(p.startswith("This is a standalone section-level rewrite.") for p in v3_prompts))
+        self.assertTrue(all(not p.startswith("This is a standalone section-level rewrite.") for p in ai_prompts))
+
+        rewritten = res["rewritten_markdown"]
+        self.assertIn("# Design Doc", rewritten)
+        self.assertIn("## 1. Context", rewritten)
+        self.assertIn("## 2. Architecture", rewritten)
+        self.assertIn('A["Client\\nIDE"] --> B["Server"]', rewritten)
+        self.assertIn("| `ai_deslop` | AI drafts |", rewritten)
+        self.assertTrue(res["verification"]["masked_det_pass"], res["verification"]["blockers"])
+        self.assertGreater(res["verification"]["src_prose_slop"], res["verification"]["out_prose_slop"])
+        self.assertEqual(len(res["sections"]), 2)
+
+        # Verify human-friendly display labels on section candidates
+        sec0_cands = res["sections"][0]["candidates"]
+        self.assertEqual(sec0_cands["ai_deslop"]["display_label"], "Crisp Rewrite")
+        self.assertEqual(sec0_cands["v3_champion"]["display_label"], "Steady Edit")
+
+        # Verify scorecard attached to polish_document result
+        self.assertIn("scorecard", res)
+        sc = res["scorecard"]
+        self.assertTrue(sc["headline"]["fidelity_pass"])
+        self.assertEqual(sc["headline"]["structured_blocks_preserved"], "2/2")
+        self.assertGreater(sc["headline"]["voice_boost_pct"], 0.0)
+        self.assertEqual(sc["headline"]["slop_reduction_pct"], 100.0)
+        self.assertEqual(
+            sc["headline"]["crisp_picks"] + sc["headline"]["steady_picks"],
+            len(res["sections"]),
+        )
+        self.assertIn("| Voice Directness |", sc["markdown_table"])
+
+    def test_polish_document_routed_mode_1x_and_cross_adapter_fallback(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf8"))
+            model = body["model"]
+            calls.append(model)
+            if "ai_deslop" in model:
+                text = "### Why this matters\n\nBad question heading."
+            else:
+                text = "# Title\n\n## Motivation\n\nClean fallback prose."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        doc = (
+            "# Title\n\n"
+            "## Motivation\n\n"
+            "It's worth noting that this holistic proposal leverages seamless synergy.\n"
+        )
+        engine = self._make_mock_engine(handler)
+        res = engine.polish_document(doc, mode="routed", det_retry=True, api_key="k")
+        self.assertEqual(len(calls), 3)
+        sec0 = res["sections"][0]
+        self.assertEqual(sec0["winner"], "v3_champion")
+        self.assertTrue(sec0["candidates"]["v3_champion"]["det_pass"])
+
+    def test_polish_document_whole_doc_without_h2_preserves_status(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            text = "# SE-0999: Fast Indexing\n\nThis proposal speeds up lookups by 2x."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        doc = (
+            "# SE-0999: Fast Indexing\n\n"
+            "* Status: **Implemented (Swift 6.0)**\n\n"
+            "It's worth noting that this proposal speeds up lookups by 2x.\n"
+        )
+        engine = self._make_mock_engine(handler)
+        res = engine.polish_document(doc, mode="v3_champion", api_key="k")
+        self.assertEqual(len(res["sections"]), 1)
+        self.assertIn("Implemented (Swift 6.0)", res["rewritten_markdown"])
+        self.assertTrue(res["verification"]["masked_det_pass"], res["verification"]["blockers"])
+
+    def test_strip_context_echo_and_similarity_helpers(self) -> None:
+        self.assertEqual(compute_pair_similarity("hello world", "hello world"), 1.0)
+        self.assertLess(compute_pair_similarity("alpha beta gamma", "delta epsilon zeta"), 0.2)
+        cleaned = strip_context_echo(
+            "Leading read-only sentence.\n\nRewritten target.\n\nTrailing read-only sentence.",
+            surrounding_before="Leading read-only sentence.",
+            surrounding_after="Trailing read-only sentence.",
+            original_selection="Original target.",
+        )
+        self.assertEqual(cleaned, "Rewritten target.")
+
+
+class TestWebAppAndMountedMCP(unittest.TestCase):
+    def _build_test_app(self, rpm: int = 30):
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf8"))
+            auth = request.headers.get("Authorization", "")
+            model = body["model"]
+            tag = "ai" if "ai_deslop" in model else "v3"
+            text = f"Clean {tag} rewrite (auth={auth == 'Bearer byok-xyz'})."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        drafts = DraftStore()
+        return create_app(engine=engine, draft_store=drafts, rpm=rpm)
+
+    def test_rest_endpoints_scorecard_byok_and_drafts(self) -> None:
+        app = self._build_test_app()
+        self.assertEqual(app.title, "Readout — Document Polishing & MCP Server")
+        self.assertNotIn("studio", app.title.lower())
+
+        with TestClient(app, follow_redirects=False) as client:
+            r_root = client.get("/")
+            self.assertEqual(r_root.status_code, 200)
+            self.assertIn("text/html", r_root.headers["content-type"])
+
+            r_health = client.get("/healthz")
+            self.assertEqual(r_health.status_code, 200)
+            self.assertEqual(r_health.json(), {"ok": True})
+
+            r_status = client.get("/api/status", headers={"X-Tinker-API-Key": "byok-xyz"})
+            self.assertEqual(r_status.status_code, 200)
+            st = r_status.json()
+            self.assertTrue(st["ready"])
+            self.assertTrue(st["byok_active"])
+            self.assertEqual(st["app_name"], "Readout")
+            self.assertEqual(st["repo_url"], "https://github.com/pranavc28/readout")
+            self.assertNotIn("byok-xyz", r_status.text)
+
+            r_sample = client.get("/api/sample")
+            self.assertEqual(r_sample.status_code, 200)
+            sample = r_sample.json()
+            self.assertIn("markdown", sample)
+            self.assertGreater(len(sample["markdown"]), 100)
+
+            r_insp = client.post("/api/inspect", json={"markdown": sample["markdown"], "origin": "unknown"})
+            self.assertEqual(r_insp.status_code, 200)
+            insp = r_insp.json()
+            self.assertIn("recommended_mode", insp)
+            self.assertIn("sections", insp)
+
+            r_fid = client.post(
+                "/api/check-fidelity",
+                json={"source_markdown": "# A\n\nHi.", "candidate_markdown": "# A\n\nHi."},
+            )
+            self.assertEqual(r_fid.status_code, 200)
+            self.assertTrue(r_fid.json()["pass"])
+
+            r_sc = client.post(
+                "/api/scorecard",
+                json={
+                    "before_markdown": "# A\n\nIt's worth noting that this seamless cache leverages synergy.\n",
+                    "after_markdown": "# A\n\nThe cache reduces stale reads.\n",
+                    "edits_accepted": 2,
+                    "crisp_picks": 1,
+                    "steady_picks": 1,
+                },
+            )
+            self.assertEqual(r_sc.status_code, 200)
+            sc = r_sc.json()
+            self.assertIn("headline", sc)
+            self.assertIn("metrics", sc)
+            self.assertIn("markdown_table", sc)
+            self.assertEqual(sc["headline"]["edits_accepted"], 2)
+            self.assertEqual(sc["headline"]["crisp_picks"], 1)
+            self.assertEqual(sc["headline"]["steady_picks"], 1)
+            self.assertEqual(sc["headline"]["slop_reduction_pct"], 100.0)
+            self.assertNotIn("S_ai", json.dumps(sc))
+
+            r_sel = client.post(
+                "/api/polish-selection",
+                json={"selection": "It's worth noting that caching helps.", "mode": "best_of_2"},
+                headers={"X-Tinker-API-Key": "byok-xyz"},
+            )
+            self.assertEqual(r_sel.status_code, 200)
+            sel = r_sel.json()
+            self.assertIn("ai_deslop", sel["candidates"])
+            self.assertIn("v3_champion", sel["candidates"])
+            self.assertEqual(sel["candidates"]["ai_deslop"]["display_label"], "Crisp Rewrite")
+            self.assertEqual(sel["candidates"]["v3_champion"]["display_label"], "Steady Edit")
+            self.assertIn("auth=True", sel["candidates"]["ai_deslop"]["markdown"])
+
+            # Draft save + fetch + 404
+            r_save = client.post("/api/draft", json={"title": "Test Draft", "markdown": "# Test\n\nBody."})
+            self.assertEqual(r_save.status_code, 200)
+            draft_id = r_save.json()["draft_id"]
+            r_get = client.get(f"/api/draft/{draft_id}")
+            self.assertEqual(r_get.status_code, 200)
+            self.assertEqual(r_get.json()["title"], "Test Draft")
+            self.assertEqual(client.get("/api/draft/nonexistent-id").status_code, 404)
+
+            # Full document polish endpoint includes scorecard
+            r_doc = client.post(
+                "/api/polish-document",
+                json={
+                    "markdown": "# Doc\n\n## Motivation\n\nIt's worth noting that this is slow.\n",
+                    "mode": "best_of_2",
+                },
+                headers={"X-Tinker-API-Key": "byok-xyz"},
+            )
+            self.assertEqual(r_doc.status_code, 200)
+            doc_res = r_doc.json()
+            self.assertIn("rewritten_markdown", doc_res)
+            self.assertIn("scorecard", doc_res)
+            self.assertEqual(len(doc_res["sections"]), 1)
+
+    def test_missing_api_key_returns_401_and_dev_mode_reloads_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            html_path = Path(tmp) / "readout.html"
+            html_path.write_text("<html><body>v1</body></html>", encoding="utf8")
+            missing_cred = Path(tmp) / "no_creds.json"
+            env = {
+                "TINKER_API_KEY": "",
+                "TINKER_CREDENTIALS_PATH": str(missing_cred),
+                "READOUT_APP_HTML": str(html_path),
+                "READOUT_DEV": "1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                app = self._build_test_app()
+                with TestClient(app) as client:
+                    self.assertIn("v1", client.get("/").text)
+                    html_path.write_text("<html><body>v2</body></html>", encoding="utf8")
+                    self.assertIn("v2", client.get("/").text)
+
+                    r_unauth = client.post("/api/polish-selection", json={"selection": "Hello world."})
+                    self.assertEqual(r_unauth.status_code, 401)
+                    self.assertIn("Missing Tinker API key", r_unauth.json()["detail"])
+
+    def test_rate_limiter_enforces_rpm(self) -> None:
+        app = self._build_test_app(rpm=2)
+        with TestClient(app) as client:
+            payload = {"selection": "Simple text.", "mode": "ai_deslop"}
+            hdr = {"X-Tinker-API-Key": "byok-xyz"}
+            self.assertEqual(client.post("/api/polish-selection", json=payload, headers=hdr).status_code, 200)
+            self.assertEqual(client.post("/api/polish-selection", json=payload, headers=hdr).status_code, 200)
+            r3 = client.post("/api/polish-selection", json=payload, headers=hdr)
+            self.assertEqual(r3.status_code, 429)
+            self.assertIn("retry-after", {k.lower() for k in r3.headers})
+
+    def test_mounted_streamable_http_mcp_endpoint(self) -> None:
+        app = self._build_test_app()
+        with TestClient(app, follow_redirects=False) as client:
+            headers = {"Accept": "application/json, text/event-stream"}
+            r_init = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "unittest", "version": "1.0"},
+                    },
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_init.status_code, 200, r_init.text)
+            init_data = r_init.json()
+            self.assertEqual(init_data["result"]["serverInfo"]["name"], "readout")
+
+            r_call = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "compute_scorecard",
+                        "arguments": {
+                            "before_markdown": "# Doc\n\nIt's worth noting that this seamless cache helps.\n",
+                            "after_markdown": "# Doc\n\nThis cache helps.\n",
+                        },
+                    },
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_call.status_code, 200, r_call.text)
+            call_data = r_call.json()
+            self.assertFalse(call_data["result"]["isError"])
+            self.assertIn("| Voice Directness |", call_data["result"]["content"][0]["text"])
+            self.assertEqual(call_data["result"]["structuredContent"]["headline"]["slop_reduction_pct"], 100.0)
+
+
+class TestMCPServerMetadataAndTools(unittest.TestCase):
+    def test_mcp_tool_registrations_ui_resources_scorecard_and_no_studio(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Polished text."}}]})
+
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        srv = create_mcp_server(engine=engine, draft_store=DraftStore())
+
+        async def _verify() -> None:
+            self.assertEqual(READOUT_UI_URI, "ui://readout/app.html")
+            self.assertEqual(STATUS_RESOURCE_URI, "readout://status")
+
+            tools = {t.name: t for t in await srv.list_tools()}
+            expected_model_tools = {
+                "polish_document",
+                "polish_selection",
+                "open_readout",
+                "inspect_routing",
+                "check_fidelity",
+                "compute_scorecard",
+            }
+            expected_app_tools = {
+                "app_polish_selection",
+                "app_polish_document",
+                "app_inspect_document",
+                "app_save_draft",
+                "app_scorecard",
+            }
+            self.assertTrue(expected_model_tools.issubset(tools.keys()))
+            self.assertTrue(expected_app_tools.issubset(tools.keys()))
+            self.assertNotIn("open_polish_studio", tools)
+            self.assertNotIn("open_readout_studio", tools)
+
+            # Verify zero occurrences of "studio" in any MCP tool name/title/description/meta
+            for t in tools.values():
+                self.assertNotIn("studio", t.name.lower())
+                self.assertNotIn("studio", (t.title or "").lower())
+                self.assertNotIn("studio", (t.description or "").lower())
+                self.assertNotIn("studio", json.dumps(t.meta or {}).lower())
+
+            # Check open_readout metadata & optional schema
+            readout_tool = tools["open_readout"]
+            self.assertEqual(readout_tool.title, "Readout")
+            assert readout_tool.meta is not None
+            self.assertEqual(readout_tool.meta["ui"]["resourceUri"], "ui://readout/app.html")
+            entrypoints = readout_tool.meta["com.google.antigravity/ui"]["entrypoints"]
+            ep_types = {ep["type"]: ep for ep in entrypoints}
+            self.assertIn("aux_pane", ep_types)
+            self.assertEqual(ep_types["aux_pane"]["title"], "Readout")
+            self.assertTrue(ep_types["aux_pane"]["hideFloatingComposer"])
+            self.assertIn("global", ep_types)
+            self.assertEqual(ep_types["global"]["title"], "Readout")
+            self.assertFalse(readout_tool.input_schema.get("required"))
+
+            # Check app-only visibility metadata on all app_* tools
+            for app_name in expected_app_tools:
+                meta = tools[app_name].meta
+                assert meta is not None
+                self.assertEqual(meta["ui"]["visibility"], ["app"])
+
+            # Check UI and status resources & zero "studio" in resources
+            resources = {str(r.uri): r for r in await srv.list_resources()}
+            self.assertIn("ui://readout/app.html", resources)
+            self.assertIn("readout://status", resources)
+            for uri, res in resources.items():
+                self.assertNotIn("studio", uri.lower())
+                self.assertNotIn("studio", (res.name or "").lower())
+                self.assertNotIn("studio", (res.title or "").lower())
+                self.assertNotIn("studio", (res.description or "").lower())
+
+            ui_res = resources["ui://readout/app.html"]
+            self.assertEqual(ui_res.mime_type, "text/html;profile=mcp-app")
+            self.assertEqual(ui_res.meta, {"ui": {"prefersBorder": False}})
+
+            status_contents = await srv.read_resource("readout://status")
+            status_json = json.loads(status_contents[0].content)
+            self.assertIn("adapters", status_json)
+            self.assertEqual(status_json["app_name"], "Readout")
+            self.assertEqual(status_json["repo_url"], "https://github.com/pranavc28/readout")
+
+            # Call open_readout with empty {} -> returns default starter draft cleanly
+            open_res = await srv.call_tool("open_readout", {})
+            self.assertFalse(open_res.is_error)
+            self.assertIsNotNone(open_res.structured_content)
+            self.assertGreater(len(open_res.structured_content["markdown"]), 100)
+            self.assertIn("inspection", open_res.structured_content)
+            self.assertIn("draft_id", open_res.structured_content)
+
+            # Call compute_scorecard (model-facing)
+            sc_res = await srv.call_tool(
+                "compute_scorecard",
+                {
+                    "before_markdown": "# RFC\n\nIt's worth noting that this seamless paradigm leverages synergy.\n",
+                    "after_markdown": "# RFC\n\nUse event-driven invalidation.\n",
+                },
+            )
+            self.assertFalse(sc_res.is_error)
+            self.assertIn("| Metric | Category | Before | After | Improvement |", sc_res.content[0].text)
+            self.assertEqual(sc_res.structured_content["headline"]["slop_reduction_pct"], 100.0)
+            self.assertNotIn("S_ai", json.dumps(sc_res.structured_content))
+
+            # Call app_scorecard (app-only)
+            app_sc_res = await srv.call_tool(
+                "app_scorecard",
+                {
+                    "before_markdown": "# RFC\n\nIt's worth noting that this seamless paradigm leverages synergy.\n",
+                    "after_markdown": "# RFC\n\nUse event-driven invalidation.\n",
+                    "edits_accepted": 4,
+                    "crisp_picks": 3,
+                    "steady_picks": 1,
+                },
+            )
+            self.assertFalse(app_sc_res.is_error)
+            self.assertEqual(app_sc_res.structured_content["headline"]["edits_accepted"], 4)
+            self.assertEqual(app_sc_res.structured_content["headline"]["crisp_picks"], 3)
+            self.assertEqual(app_sc_res.structured_content["headline"]["steady_picks"], 1)
+
+            # Call app_save_draft and check structured_content
+            save_res = await srv.call_tool("app_save_draft", {"markdown": "# Hi\n\nTest.", "title": "Hi"})
+            self.assertFalse(save_res.is_error)
+            self.assertEqual(save_res.structured_content["title"], "Hi")
+
+            # Call app_polish_selection with mocked engine (env key patched)
+            with mock.patch.dict(os.environ, {"TINKER_API_KEY": "mock-key"}, clear=False):
+                pol_res = await srv.call_tool(
+                    "app_polish_selection",
+                    {"selection": "Rough text.", "mode": "ai_deslop"},
+                )
+            self.assertFalse(pol_res.is_error)
+            cand = pol_res.structured_content["candidates"]["ai_deslop"]
+            self.assertEqual(cand["markdown"], "Polished text.")
+            self.assertEqual(cand["display_label"], "Crisp Rewrite")
+
+        asyncio.run(_verify())
+
+
+class TestCLI(unittest.TestCase):
+    def test_cli_inspect_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            doc_path = Path(tmp) / "draft.md"
+            doc_path.write_text(
+                "# Proposal\n\n## Motivation\n\nIt's worth noting that this robust system leverages synergy.\n",
+                encoding="utf8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["inspect", str(doc_path), "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertIn("recommended_mode", data)
+            self.assertEqual(len(data["sections"]), 1)
+
+    def test_cli_scorecard_table_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            before_path = Path(tmp) / "before.md"
+            after_path = Path(tmp) / "after.md"
+            before_path.write_text(
+                "# Proposal\n\nIt's worth noting that this seamless approach leverages synergy.\n",
+                encoding="utf8",
+            )
+            after_path.write_text(
+                "# Proposal\n\nThis approach cuts latency by 40%.\n",
+                encoding="utf8",
+            )
+
+            buf_md = io.StringIO()
+            with redirect_stdout(buf_md):
+                rc1 = cli_main(["scorecard", str(before_path), str(after_path)])
+            self.assertEqual(rc1, 0)
+            out_md = buf_md.getvalue()
+            self.assertIn("| Metric | Category | Before | After | Improvement |", out_md)
+            self.assertIn("| Voice Directness |", out_md)
+
+            buf_json = io.StringIO()
+            with redirect_stdout(buf_json):
+                rc2 = cli_main([
+                    "scorecard",
+                    str(before_path),
+                    str(after_path),
+                    "--edits-accepted",
+                    "2",
+                    "--crisp-picks",
+                    "2",
+                    "--json",
+                ])
+            self.assertEqual(rc2, 0)
+            data = json.loads(buf_json.getvalue())
+            self.assertEqual(data["headline"]["edits_accepted"], 2)
+            self.assertEqual(data["headline"]["crisp_picks"], 2)
+            self.assertEqual(data["headline"]["slop_reduction_pct"], 100.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
