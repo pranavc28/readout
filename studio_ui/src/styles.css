@@ -1760,7 +1760,7 @@ mark.readout-highlight {
 }
 
 /* ==========================================================================
-   Right Editorial Inspector (Suggestions / Refine / Full Doc / My Voice)
+   Right Editorial Inspector (Refine / All Sections / My Voice)
    ========================================================================== */
 
 .inspector-pane {
@@ -2409,7 +2409,7 @@ mark.readout-highlight {
 }
 
 /* ==========================================================================
-   Full-Document Review Queue
+   All-Sections Review Queue
    ========================================================================== */
 
 .queue-summary {
@@ -3935,4 +3935,134 @@ mark.readout-hover-mark {
   .controls-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ==========================================================================
+   Protected Mermaid Diagrams, Severity Filters & Unified Refine Bar
+   ========================================================================== */
+
+.mermaid-slab .mermaid-bar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mermaid-toggle-btn {
+  appearance: none;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background var(--ease-state), color var(--ease-state), border-color var(--ease-state);
+}
+
+.mermaid-toggle-btn:hover {
+  border-color: var(--accent-brand);
+  color: var(--text-primary);
+}
+
+.mermaid-toggle-btn[aria-pressed="true"] {
+  background: var(--accent-brand-soft);
+  border-color: var(--accent-brand);
+  color: var(--accent-brand);
+}
+
+.mermaid-render-host {
+  padding: 16px 14px;
+  background: var(--bg-elevated);
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  user-select: none;
+  min-height: 72px;
+}
+
+:root[data-theme="dark"] .mermaid-render-host {
+  background: var(--bg-secondary);
+}
+
+.mermaid-render-host[hidden],
+.mermaid-source-wrap[hidden] {
+  display: none !important;
+}
+
+.mermaid-render-host svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+.mermaid-loading-placeholder {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.mermaid-error-note {
+  font-size: 12px;
+  color: var(--text-warning);
+  background: var(--bg-warning);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  width: 100%;
+}
+
+.mermaid-source-wrap pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.severity-filters {
+  gap: 6px;
+}
+
+.coaching-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.coaching-filter-pill:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.coaching-filter-pill.is-compact {
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.source-filters {
+  margin-top: -4px;
+}
+
+.refine-back-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+
+.refine-manual-hint {
+  margin: 4px 2px 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.refine-manual-hint code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
 }

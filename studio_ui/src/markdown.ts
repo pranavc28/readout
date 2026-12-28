@@ -11,6 +11,8 @@ export interface IndexedBlock {
   type: string;
   depth?: number;
   headingText?: string;
+  isMermaid?: boolean;
+  mermaidSource?: string;
   startOffset: number;
   endOffset: number;
   raw: string;
@@ -62,6 +64,46 @@ export function extractDocTitle(markdown: string): string {
   return "Untitled Document";
 }
 
+function escapeAttr(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function unescapeHtmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+export function buildMermaidProtectedSlabHtml(
+  mermaidSource: string,
+  codeBlockHtml: string,
+  lockIconHtml = "",
+): string {
+  const encoded = encodeURIComponent(mermaidSource.trim());
+  return `
+    <div class="md-protected-slab mermaid-slab" data-mermaid-slab="true" data-mermaid-view="diagram">
+      <div class="md-protected-bar">
+        <span class="mermaid-bar-left">
+          <span>mermaid</span>
+          <button type="button" class="mermaid-toggle-btn" data-mermaid-toggle="true" aria-pressed="false" title="Toggle between rendered diagram and raw Mermaid source">Source</button>
+        </span>
+        <span class="md-protected-badge">${lockIconHtml}<span>Protected · Verbatim</span></span>
+      </div>
+      <div class="mermaid-render-host" data-mermaid-source="${escapeAttr(encoded)}">
+        <div class="mermaid-loading-placeholder">Rendering Mermaid diagram…</div>
+      </div>
+      <div class="mermaid-source-wrap" hidden>${codeBlockHtml}</div>
+    </div>
+  `;
+}
+
 function sanitizeRenderedHtml(html: string): string {
   // Strip any raw <script> or inline event handlers from untrusted markdown HTML
   // and wrap <table> elements in a scrollable container so wide tables never clip.
@@ -71,9 +113,14 @@ function sanitizeRenderedHtml(html: string): string {
     .replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, (tableHtml) => `<div class="table-wrap">${tableHtml}</div>`);
 }
 
-export function renderInlineMarkdownHtml(markdown: string): string {
+export function renderInlineMarkdownHtml(markdown: string, lockIconHtml = ""): string {
   const html = marked.parse(normalizeNewlines(markdown), { async: false });
-  return sanitizeRenderedHtml(typeof html === "string" ? html : "");
+  const sanitized = sanitizeRenderedHtml(typeof html === "string" ? html : "");
+  return sanitized.replace(
+    /<pre><code class="language-mermaid">([\s\S]*?)<\/code><\/pre>/gi,
+    (fullMatch, codeInner: string) =>
+      buildMermaidProtectedSlabHtml(unescapeHtmlEntities(codeInner), fullMatch, lockIconHtml),
+  );
 }
 
 /**
@@ -148,6 +195,16 @@ export function parseMarkdownDocument(rawMarkdown: string): ParsedDocument {
       }
     }
 
+    let isMermaid: boolean | undefined;
+    let mermaidSource: string | undefined;
+    if (token.type === "code") {
+      const codeTok = token as Token & { lang?: string; text?: string };
+      if ((codeTok.lang ?? "").trim().toLowerCase() === "mermaid") {
+        isMermaid = true;
+        mermaidSource = codeTok.text ?? "";
+      }
+    }
+
     const htmlRaw = marked.parser([token]);
     const html = sanitizeRenderedHtml(htmlRaw);
 
@@ -156,6 +213,8 @@ export function parseMarkdownDocument(rawMarkdown: string): ParsedDocument {
       type: token.type,
       depth,
       headingText,
+      isMermaid,
+      mermaidSource,
       startOffset: trimmedStart,
       endOffset: trimmedEnd,
       raw: md.slice(trimmedStart, trimmedEnd),

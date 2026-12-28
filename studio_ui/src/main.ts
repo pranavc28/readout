@@ -4,6 +4,7 @@ import { computeWordDiff, escapeHtml } from "./diff";
 import { ICONS, readoutLogoSvg } from "./icons";
 import {
   applyInlineDomHighlight,
+  buildMermaidProtectedSlabHtml,
   countWords,
   createActiveSelection,
   extractDocTitle,
@@ -19,6 +20,7 @@ import {
   type IndexedSection,
   type ParsedDocument,
 } from "./markdown";
+import { hydrateMermaidDiagrams } from "./mermaidRenderer";
 import {
   DEFAULT_AUDIENCE_PRESETS,
   type ActiveSelection,
@@ -114,11 +116,12 @@ const SEVERITY_LABELS: Record<SuggestionSeverity, string> = {
 };
 
 type CandidateViewMode = "diff" | "clean";
-type InspectorTab = "suggestions" | "selection" | "document" | "voice";
+type InspectorTab = "refine" | "document" | "voice";
 type NarrowPane = "canvas" | "inspector";
 type SectionPick = AdapterId | "original";
 type VoiceEditorMode = "rules" | "raw";
 type SuggestionsFilter = "all" | "agent" | "clarity";
+type SeverityFilter = "all" | SuggestionSeverity;
 
 interface EnrichedSuggestion extends TighteningSuggestion {
   isAgent?: boolean;
@@ -142,6 +145,7 @@ interface ReadoutState {
   inspectLoading: boolean;
   agentSuggestions: TighteningSuggestion[];
   suggestionsFilter: SuggestionsFilter;
+  suggestionsSeverityFilter: SeverityFilter;
   hoveredSuggestionId: string | null;
   deselectedSuggestionIds: Set<string>;
   dismissedSuggestionIds: Set<string>;
@@ -500,7 +504,7 @@ class ReadoutApp {
       sourceKind: "empty",
       emptyCanvasActive: true,
       viewMode: "rendered",
-      inspectorTab: "suggestions",
+      inspectorTab: "refine",
       narrowPane: "canvas",
       theme: "light",
 
@@ -510,6 +514,7 @@ class ReadoutApp {
       inspectLoading: false,
       agentSuggestions: [],
       suggestionsFilter: "all",
+      suggestionsSeverityFilter: "all",
       hoveredSuggestionId: null,
       deselectedSuggestionIds: new Set<string>(),
       dismissedSuggestionIds: new Set<string>(),
@@ -589,6 +594,8 @@ class ReadoutApp {
       onThemeChanged: (theme) => {
         this.state.theme = theme;
         this.renderSettingsPopover();
+        hydrateMermaidDiagrams(this.renderedPaperEl, theme);
+        hydrateMermaidDiagrams(this.inspectorScrollEl, theme);
       },
     });
   }
@@ -1062,7 +1069,7 @@ class ReadoutApp {
 
       const lowerKey = ev.key.toLowerCase();
 
-      if (this.state.inspectorTab === "selection" && this.state.selectionResult) {
+      if (this.state.inspectorTab === "refine" && this.state.selectionResult) {
         const cands = this.state.selectionResult.candidates;
         if (lowerKey === "1" && cands.ai_deslop) {
           ev.preventDefault();
@@ -1448,7 +1455,7 @@ class ReadoutApp {
       } else if (this.state.audience) {
         this.state.audience = this.resolveAudienceValue(this.state.audience);
       }
-      if (changed && (this.state.inspectorTab === "selection" || this.state.inspectorTab === "voice")) {
+      if (changed && (this.state.inspectorTab === "refine" || this.state.inspectorTab === "voice")) {
         this.renderInspector();
       }
     } catch {
@@ -1525,7 +1532,7 @@ class ReadoutApp {
     } finally {
       this.state.voiceLoading = false;
       this.renderToolbar();
-      if (this.state.inspectorTab === "voice" || this.state.inspectorTab === "selection") {
+      if (this.state.inspectorTab === "voice" || this.state.inspectorTab === "refine") {
         this.renderInspector();
       }
     }
@@ -2169,17 +2176,24 @@ class ReadoutApp {
     }
     const suggestions = this.getAllSuggestions();
     if (suggestions.length > 0) {
-      this.state.inspectorTab = "suggestions";
+      this.state.inspectorTab = "refine";
       this.state.hasAutoFocusedSuggestions = true;
     }
   }
 
   private jumpToSectionSuggestions(secIdx: number): void {
-    this.state.inspectorTab = "suggestions";
+    this.state.selection = null;
+    this.state.selectionResult = null;
+    this.state.floatingPill = null;
+    this.state.suggestionsSeverityFilter = "all";
+    this.state.inspectorTab = "refine";
     this.state.narrowPane = "inspector";
     this.workspaceEl.dataset.activePane = "inspector";
     this.state.flashedSuggestionSecIdx = secIdx;
     this.updateWorkspaceWidthClass();
+    this.renderCanvasPaper();
+    this.renderNarrowSelectionBar();
+    this.renderFloatingPill();
     this.renderMobileTabs();
     this.renderInspector();
 
@@ -2283,7 +2297,7 @@ class ReadoutApp {
     this.state.errorBanner = null;
     this.state.selection = sel;
     this.state.floatingPill = null;
-    this.state.inspectorTab = "selection";
+    this.state.inspectorTab = "refine";
     this.state.narrowPane = "inspector";
     this.workspaceEl.dataset.activePane = "inspector";
     this.updateWorkspaceWidthClass();
@@ -2360,7 +2374,7 @@ class ReadoutApp {
       this.state.selectionResult = null;
     }
     if (selection) {
-      this.state.inspectorTab = "selection";
+      this.state.inspectorTab = "refine";
     }
     this.updateWorkspaceWidthClass();
     this.renderCanvasPaper();
@@ -2567,7 +2581,7 @@ class ReadoutApp {
     this.renderFloatingPill();
     this.state.errorBanner = null;
     this.state.polishingSelection = true;
-    this.state.inspectorTab = "selection";
+    this.state.inspectorTab = "refine";
     this.state.narrowPane = "inspector";
     this.workspaceEl.dataset.activePane = this.state.narrowPane;
     this.startElapsedTimer();
@@ -2672,8 +2686,8 @@ class ReadoutApp {
       }
       this.showToast(
         shouldRemember
-          ? `Full-doc polish ready in ${result.wall_latency_s.toFixed(1)}s · saved note to voice.md`
-          : `Full-doc polish ready in ${result.wall_latency_s.toFixed(1)}s`,
+          ? `All-sections pass ready in ${result.wall_latency_s.toFixed(1)}s · saved note to voice.md`
+          : `All-sections pass ready in ${result.wall_latency_s.toFixed(1)}s`,
       );
     } catch (err) {
       this.state.errorBanner = err instanceof Error ? err.message : String(err);
@@ -2735,7 +2749,7 @@ class ReadoutApp {
     const docRes = this.state.docResult;
     if (!docRes) return;
 
-    this.pushUndo("Applied Full-Doc polish");
+    this.pushUndo("Applied All Sections pass");
 
     let hasCustomOverride = false;
     let crispDelta = 0;
@@ -2780,11 +2794,11 @@ class ReadoutApp {
     this.state.selection = null;
     this.state.selectionResult = null;
     this.state.docResult = null;
-    this.state.inspectorTab = "suggestions";
+    this.state.inspectorTab = "refine";
     this.updateWorkspaceWidthClass();
 
     this.renderAll();
-    this.showToast("Applied full-document polish — click Finish & Scorecard to view impact");
+    this.showToast("Applied edits across all sections — click Scorecard to view impact");
     this.scheduleInspect(80);
     void this.saveDraftQuietly();
   }
@@ -3091,7 +3105,7 @@ class ReadoutApp {
     this.workspaceEl.classList.toggle("is-empty-launch", isEmptyLaunch);
     const hasSideBySide =
       !isEmptyLaunch &&
-      ((this.state.inspectorTab === "selection" && Boolean(this.state.selectionResult)) ||
+      ((this.state.inspectorTab === "refine" && Boolean(this.state.selectionResult)) ||
         (this.state.inspectorTab === "document" && Boolean(this.state.docResult)));
     this.workspaceEl.classList.toggle("wide-inspector", hasSideBySide);
   }
@@ -3225,7 +3239,7 @@ class ReadoutApp {
       `;
 
       this.toolbarEl.querySelector('[data-action="open-voice"]')?.addEventListener("click", () => {
-        this.state.inspectorTab = this.state.inspectorTab === "voice" ? "suggestions" : "voice";
+        this.state.inspectorTab = this.state.inspectorTab === "voice" ? "refine" : "voice";
         this.state.narrowPane = this.state.inspectorTab === "voice" ? "inspector" : "canvas";
         this.workspaceEl.dataset.activePane = this.state.narrowPane;
         this.updateWorkspaceWidthClass();
@@ -3275,7 +3289,7 @@ class ReadoutApp {
           ${
             this.state.polishingDoc
               ? `<span class="spinner"></span><span>Polishing… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
-              : `${ICONS.sparkle}<span>Polish Full Doc</span>`
+              : `${ICONS.sparkle}<span>Polish All</span>`
           }
         </button>
       `;
@@ -3292,7 +3306,7 @@ class ReadoutApp {
           </div>
 
           <button type="button" class="more-menu-item" role="menuitem" data-action="polish-doc" ${!hasDoc || busy ? "disabled" : ""}>
-            <span class="more-menu-item-left">${ICONS.sparkle}<span>${this.state.polishingDoc ? `Polishing… ${this.state.elapsedSeconds.toFixed(1)}s` : "Polish Full Doc"}</span></span>
+            <span class="more-menu-item-left">${ICONS.sparkle}<span>${this.state.polishingDoc ? `Polishing… ${this.state.elapsedSeconds.toFixed(1)}s` : "Polish All Sections"}</span></span>
             <kbd class="kbd-badge">⌘⇧P</kbd>
           </button>
 
@@ -3382,7 +3396,7 @@ class ReadoutApp {
             data-action="toggle-more-menu"
             aria-label="More document options"
             aria-expanded="${this.state.moreMenuOpen}"
-            title="Polish Full Doc, Undo, Export, Settings"
+            title="Polish All, Undo, Export, Settings"
           >
             ${ICONS.more}
           </button>
@@ -3401,7 +3415,7 @@ class ReadoutApp {
     );
     toolbarAudSelect?.addEventListener("change", () => {
       if (toolbarAudSelect.value === ADD_CUSTOM_AUDIENCE_VALUE) {
-        this.state.inspectorTab = "selection";
+        this.state.inspectorTab = "refine";
         this.state.addingCustomAudienceFor = "refine";
         this.state.customAudienceDraft = "";
         this.state.narrowPane = "inspector";
@@ -3514,15 +3528,15 @@ class ReadoutApp {
 
   private renderMobileTabs(): void {
     const suggestionsCount = this.getAllSuggestions().length;
-    let inspectorLabel = "Suggestions";
+    let inspectorLabel = "Refine";
     if (this.state.inspectorTab === "voice") {
       inspectorLabel = "My Voice";
+    } else if (this.state.inspectorTab === "document") {
+      inspectorLabel = "All Sections";
     } else if (this.state.selection) {
       inspectorLabel = `Refine · ${this.state.selection.granularity}`;
-    } else if (this.state.docResult) {
-      inspectorLabel = "Full Doc";
     } else if (suggestionsCount > 0) {
-      inspectorLabel = `Suggestions (${suggestionsCount})`;
+      inspectorLabel = `Refine (${suggestionsCount})`;
     } else {
       inspectorLabel = "Refine";
     }
@@ -3608,10 +3622,16 @@ class ReadoutApp {
     `;
 
     this.readoutBarEl.querySelector('[data-action="bar-suggestions"]')?.addEventListener("click", () => {
-      this.state.inspectorTab = "suggestions";
+      this.state.selection = null;
+      this.state.selectionResult = null;
+      this.state.floatingPill = null;
+      this.state.inspectorTab = "refine";
       this.state.narrowPane = "inspector";
       this.workspaceEl.dataset.activePane = "inspector";
       this.updateWorkspaceWidthClass();
+      this.renderCanvasPaper();
+      this.renderNarrowSelectionBar();
+      this.renderFloatingPill();
       this.renderToolbar();
       this.renderMobileTabs();
       this.renderInspector();
@@ -3741,7 +3761,7 @@ class ReadoutApp {
           this.highlightPartialBlock(contentDiv, block, sel);
         }
       } else {
-        if (block.type !== "hr") {
+        if (block.type !== "hr" && !block.isMermaid) {
           const gutterBtn = document.createElement("button");
           gutterBtn.type = "button";
           gutterBtn.className = "block-gutter-btn";
@@ -3756,7 +3776,14 @@ class ReadoutApp {
 
         const contentDiv = document.createElement("div");
         contentDiv.className = "md-block-content";
-        if (block.type === "code") {
+        if (block.isMermaid) {
+          wrapper.dataset.protectedBlock = "true";
+          contentDiv.innerHTML = buildMermaidProtectedSlabHtml(
+            block.mermaidSource ?? "",
+            block.html,
+            ICONS.lock,
+          );
+        } else if (block.type === "code") {
           const langMatch = block.raw.match(/^```([a-zA-Z0-9_+-]*)/);
           const langLabel = (langMatch?.[1] || "code").toLowerCase();
           contentDiv.innerHTML = `
@@ -3773,7 +3800,7 @@ class ReadoutApp {
         }
         wrapper.appendChild(contentDiv);
 
-        if (isPartiallyCovered && sel) {
+        if (isPartiallyCovered && sel && !block.isMermaid) {
           this.highlightPartialBlock(contentDiv, block, sel);
         }
       }
@@ -3783,6 +3810,7 @@ class ReadoutApp {
 
     this.renderedPaperEl.innerHTML = "";
     this.renderedPaperEl.appendChild(frag);
+    hydrateMermaidDiagrams(this.renderedPaperEl, this.state.theme);
   }
 
   private highlightPartialBlock(
@@ -3904,7 +3932,7 @@ class ReadoutApp {
   }
 
   // ========================================================================
-  // Right Refine Drawer (Suggestions / Refine / Full Doc / My Voice)
+  // Right Refine Drawer (Refine / All Sections / My Voice)
   // ========================================================================
 
   private renderInspector(): void {
@@ -3914,21 +3942,19 @@ class ReadoutApp {
     const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
     const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
 
+    const refineBadgeHtml = this.state.selection
+      ? `<span class="btn-badge">${countWords(this.state.selection.text)}w</span>`
+      : allSuggestions.length > 0
+        ? `<span class="btn-badge ${hasHighSuggestions ? "tab-badge-high" : "tab-badge-warn"}">${allSuggestions.length}</span>`
+        : "";
+
     this.inspectorTabsEl.innerHTML = `
-      <button class="inspector-tab ${this.state.inspectorTab === "suggestions" ? "active" : ""}" data-tab="suggestions">
-        Suggestions
-        ${
-          allSuggestions.length > 0
-            ? `<span class="btn-badge ${hasHighSuggestions ? "tab-badge-high" : "tab-badge-warn"}">${allSuggestions.length}</span>`
-            : ""
-        }
-      </button>
-      <button class="inspector-tab ${this.state.inspectorTab === "selection" ? "active" : ""}" data-tab="selection">
+      <button class="inspector-tab ${this.state.inspectorTab === "refine" ? "active" : ""}" data-tab="refine">
         Refine
-        ${this.state.selection ? `<span class="btn-badge">${countWords(this.state.selection.text)}w</span>` : ""}
+        ${refineBadgeHtml}
       </button>
       <button class="inspector-tab ${this.state.inspectorTab === "document" ? "active" : ""}" data-tab="document">
-        Full Doc
+        All Sections
         ${
           docRes
             ? `<span class="btn-badge">${tiebreakCount > 0 ? `${tiebreakCount} pick` : `${docRes.sections.length}`}</span>`
@@ -3944,7 +3970,13 @@ class ReadoutApp {
     this.inspectorTabsEl.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.setHoveredSuggestion(null);
-        this.state.inspectorTab = btn.dataset.tab as InspectorTab;
+        const nextTab = btn.dataset.tab as InspectorTab;
+        // Clicking the already-active Refine tab while a selection is open returns cleanly to Suggestions
+        if (nextTab === "refine" && this.state.inspectorTab === "refine" && this.state.selection) {
+          this.setActiveSelection(null, null);
+          return;
+        }
+        this.state.inspectorTab = nextTab;
         this.updateWorkspaceWidthClass();
         this.renderToolbar();
         this.renderInspector();
@@ -3954,15 +3986,17 @@ class ReadoutApp {
       });
     });
 
-    if (this.state.inspectorTab === "suggestions") {
-      this.renderSuggestionsInspector();
-    } else if (this.state.inspectorTab === "document") {
+    if (this.state.inspectorTab === "document") {
       this.renderDocumentQueueInspector();
     } else if (this.state.inspectorTab === "voice") {
       this.renderVoiceInspector();
-    } else {
+    } else if (this.state.selection || this.state.addingCustomAudienceFor === "refine") {
       this.renderSelectionInspector();
+    } else {
+      this.renderSuggestionsInspector();
     }
+
+    hydrateMermaidDiagrams(this.inspectorScrollEl, this.state.theme);
   }
 
   // ========================================================================
@@ -4164,21 +4198,14 @@ class ReadoutApp {
                 : "No long-sentence, wordiness, passive-voice, or AI-framing flags detected on this draft."
             }
           </p>
-          <p class="settings-note">
-            You can still highlight any phrase, paragraph, or section on the left to adjust tone, voice, or depth with <strong>Refine</strong>.
-          </p>
-          <button type="button" class="btn btn-sm" data-action="go-refine-tab" style="align-self:flex-start;">
-            Open Refine Selection →
-          </button>
+          <ol class="empty-selection-steps">
+            <li><strong>Drag-select</strong> any phrase or sentence in Rendered or Markdown view.</li>
+            <li><strong>Click <code>¶</code></strong> in the left margin to select a full paragraph or list.</li>
+            <li><strong>Click <code>Select section</code></strong> on any <code>##</code> heading to refine an entire section.</li>
+          </ol>
         </div>
         ${dismissedStripHtml}
       `;
-      this.inspectorScrollEl
-        .querySelector('[data-action="go-refine-tab"]')
-        ?.addEventListener("click", () => {
-          this.state.inspectorTab = "selection";
-          this.renderInspector();
-        });
       this.inspectorScrollEl
         .querySelector('[data-action="restore-dismissed"]')
         ?.addEventListener("click", () => {
@@ -4187,8 +4214,19 @@ class ReadoutApp {
       return;
     }
 
-    const agentCount = allSuggestions.filter((s) => s.isAgent).length;
-    const clarityCount = allSuggestions.length - agentCount;
+    const highCount = allSuggestions.filter((s) => s.severity === "high").length;
+    const mediumCount = allSuggestions.filter((s) => s.severity === "medium").length;
+    const lowCount = allSuggestions.filter((s) => s.severity === "low").length;
+
+    const activeSevFilter: SeverityFilter = this.state.suggestionsSeverityFilter;
+
+    const sevScoped =
+      activeSevFilter === "all"
+        ? allSuggestions
+        : allSuggestions.filter((s) => s.severity === activeSevFilter);
+
+    const agentCount = sevScoped.filter((s) => s.isAgent).length;
+    const clarityCount = sevScoped.length - agentCount;
 
     const activeFilter: SuggestionsFilter =
       this.state.suggestionsFilter === "agent" && agentCount === 0
@@ -4197,7 +4235,7 @@ class ReadoutApp {
           ? "all"
           : this.state.suggestionsFilter;
 
-    const filteredSuggestions = [...allSuggestions]
+    const filteredSuggestions = [...sevScoped]
       .filter((s) => {
         if (activeFilter === "agent") return Boolean(s.isAgent);
         if (activeFilter === "clarity") return !s.isAgent;
@@ -4279,32 +4317,58 @@ class ReadoutApp {
       })
       .join("");
 
-    const filterPillsHtml = `
-      <div class="coaching-filters" role="group" aria-label="Filter tightening suggestions">
-        <button type="button" class="coaching-filter-pill ${activeFilter === "all" ? "active" : ""}" data-sug-filter="all">All (${allSuggestions.length})</button>
-        ${
-          agentCount > 0
-            ? `<button type="button" class="coaching-filter-pill ${activeFilter === "agent" ? "active" : ""}" data-sug-filter="agent">Agent (${agentCount})</button>`
-            : ""
-        }
-        ${
-          clarityCount > 0
-            ? `<button type="button" class="coaching-filter-pill ${activeFilter === "clarity" ? "active" : ""}" data-sug-filter="clarity">Clarity Cues (${clarityCount})</button>`
-            : ""
-        }
+    const severityPillsHtml = `
+      <div class="coaching-filters severity-filters" role="group" aria-label="Filter suggestions by priority">
+        <button type="button" class="coaching-filter-pill ${activeSevFilter === "all" ? "active" : ""}" data-sev-filter="all">All (${allSuggestions.length})</button>
+        <button type="button" class="coaching-filter-pill sev-pill-high ${activeSevFilter === "high" ? "active" : ""}" data-sev-filter="high" ${highCount === 0 && activeSevFilter !== "high" ? "disabled" : ""}>
+          <span class="sev-dot sev-high" aria-hidden="true"></span><span>High (${highCount})</span>
+        </button>
+        <button type="button" class="coaching-filter-pill sev-pill-medium ${activeSevFilter === "medium" ? "active" : ""}" data-sev-filter="medium" ${mediumCount === 0 && activeSevFilter !== "medium" ? "disabled" : ""}>
+          <span class="sev-dot sev-medium" aria-hidden="true"></span><span>Medium (${mediumCount})</span>
+        </button>
+        <button type="button" class="coaching-filter-pill sev-pill-low ${activeSevFilter === "low" ? "active" : ""}" data-sev-filter="low" ${lowCount === 0 && activeSevFilter !== "low" ? "disabled" : ""}>
+          <span class="sev-dot sev-low" aria-hidden="true"></span><span>Low (${lowCount})</span>
+        </button>
       </div>
     `;
+
+    const sourcePillsHtml =
+      agentCount > 0 && clarityCount > 0
+        ? `
+          <div class="coaching-filters source-filters" role="group" aria-label="Filter suggestions by source">
+            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "all" ? "active" : ""}" data-sug-filter="all">All sources</button>
+            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "agent" ? "active" : ""}" data-sug-filter="agent">Agent (${agentCount})</button>
+            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "clarity" ? "active" : ""}" data-sug-filter="clarity">Clarity (${clarityCount})</button>
+          </div>
+        `
+        : "";
+
+    const emptyFilterHtml =
+      filteredSuggestions.length === 0
+        ? `
+          <div class="empty-selection-box">
+            <p class="settings-note">No <strong>${escapeHtml(activeSevFilter)}</strong>-priority suggestions in this draft.</p>
+            <button type="button" class="btn btn-sm" data-action="reset-sev-filter" style="align-self:flex-start;">Show all (${allSuggestions.length})</button>
+          </div>
+        `
+        : "";
 
     this.inspectorScrollEl.innerHTML = `
       <div class="coaching-head">
         <h2 class="coaching-title">Where to Tighten</h2>
         <span class="coaching-count">${filteredSuggestions.length} of ${allSuggestions.length} shown</span>
       </div>
-      ${filterPillsHtml}
-      ${batchBarHtml}
-      <div class="suggestion-group">
-        ${cardsHtml}
-      </div>
+      ${severityPillsHtml}
+      ${sourcePillsHtml}
+      ${filteredSuggestions.length > 0 ? batchBarHtml : ""}
+      ${
+        filteredSuggestions.length > 0
+          ? `<div class="suggestion-group">${cardsHtml}</div>`
+          : emptyFilterHtml
+      }
+      <p class="refine-manual-hint">
+        Or drag-select any sentence, click <code>¶</code>, or click <code>Select section</code> to refine any passage directly.
+      </p>
       ${dismissedStripHtml}
     `;
 
@@ -4360,6 +4424,24 @@ class ReadoutApp {
         void this.runApplySuggestionsBatch(filteredSuggestions);
       });
 
+    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-sev-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.sevFilter as SeverityFilter;
+        if (next) {
+          this.state.suggestionsSeverityFilter = next;
+          this.renderSuggestionsInspector();
+        }
+      });
+    });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="reset-sev-filter"]')
+      ?.addEventListener("click", () => {
+        this.state.suggestionsSeverityFilter = "all";
+        this.state.suggestionsFilter = "all";
+        this.renderSuggestionsInspector();
+      });
+
     this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-sug-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const next = btn.dataset.sugFilter as SuggestionsFilter;
@@ -4391,20 +4473,17 @@ class ReadoutApp {
     const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
     const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
 
-    // Compact coaching prompt at top of Refine when nothing is highlighted yet
-    let topCoachingHtml = "";
-    if (!sel && allSuggestions.length > 0) {
-      const topTwo = [...allSuggestions]
-        .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
-        .slice(0, 2);
-      topCoachingHtml = `
-        <div class="suggestion-banner-mini ${hasHighSuggestions ? "has-high" : ""}">
-          <span><strong>${allSuggestions.length}</strong> tightening opportunit${allSuggestions.length === 1 ? "y" : "ies"} found</span>
-          <button type="button" class="btn btn-sm" data-action="view-all-suggestions">View all →</button>
-        </div>
-        ${topTwo.map((s) => this.buildSuggestionCardHtml(s, false, false, false)).join("")}
-      `;
-    }
+    // Unified Refine tab breadcrumb back to Suggestions list
+    const topCoachingHtml =
+      allSuggestions.length > 0
+        ? `
+          <div class="refine-back-bar ${hasHighSuggestions ? "has-high" : ""}">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="view-all-suggestions">
+              ← Back to suggestions (${allSuggestions.length})
+            </button>
+          </div>
+        `
+        : "";
 
     // 1. Active Selection Card (or quick-start guide)
     const selectionCardHtml = sel
@@ -4698,7 +4777,7 @@ class ReadoutApp {
     const bodyHtml =
       viewMode === "diff"
         ? `<div class="diff-surface">${diff.html}</div>`
-        : `<div class="clean-prose-surface">${renderInlineMarkdownHtml(cand.markdown)}</div>`;
+        : `<div class="clean-prose-surface">${renderInlineMarkdownHtml(cand.markdown, ICONS.lock)}</div>`;
 
     const isCrisp = adapterId === "ai_deslop";
     const cardClasses = [
@@ -4769,8 +4848,8 @@ class ReadoutApp {
     this.inspectorScrollEl
       .querySelector('[data-action="view-all-suggestions"]')
       ?.addEventListener("click", () => {
-        this.state.inspectorTab = "suggestions";
-        this.renderInspector();
+        this.state.addingCustomAudienceFor = null;
+        this.setActiveSelection(null, null);
       });
 
     this.bindSuggestionCardEvents(suggestionMap);
@@ -5484,7 +5563,7 @@ class ReadoutApp {
   }
 
   // ========================================================================
-  // Full-Document Review Inspector
+  // All-Sections Pass Inspector
   // ========================================================================
 
   private renderDocumentQueueInspector(): void {
@@ -5493,7 +5572,7 @@ class ReadoutApp {
         <div class="card" style="text-align:center;padding:28px 16px;">
           <div style="display:inline-flex;align-items:center;gap:8px;font-weight:600;margin-bottom:8px;">
             <span class="spinner spinner-dark"></span>
-            <span>Polishing Full Document… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+            <span>Polishing All Sections… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
           </div>
           <p class="settings-note">
             Comparing <strong>Full Rewrite</strong> and <strong>Light Edit</strong> across every section while keeping code blocks, tables, and diagrams intact.
@@ -5507,7 +5586,7 @@ class ReadoutApp {
       ? `
         <div class="decision-banner error">
           <div class="decision-banner-head">
-            <span>Full-doc polish failed</span>
+            <span>All-sections polish failed</span>
             <button class="btn btn-ghost btn-sm" data-action="dismiss-error">✕</button>
           </div>
           <div class="decision-banner-reason">${escapeHtml(this.state.errorBanner)}</div>
@@ -5521,11 +5600,11 @@ class ReadoutApp {
       this.inspectorScrollEl.innerHTML = `
         ${errorHtml}
         <div class="empty-selection-box">
-          <h3>Full-Document Review</h3>
+          <h3>All-Sections Pass</h3>
           <p class="settings-note">
-            Run <strong>Polish Full Doc</strong> to compare <strong>Full Rewrite</strong> and <strong>Light Edit</strong> across every <code>##</code> section in parallel. Clear winners are pre-selected automatically, and any divergent sections queue up here for quick side-by-side selection.
+            Run <strong>Polish All Sections</strong> to compare <strong>Full Rewrite</strong> and <strong>Light Edit</strong> across every <code>##</code> section in parallel. Clear winners are pre-selected automatically, and any divergent sections queue up here for quick side-by-side selection.
           </p>
-          <button class="btn btn-primary" data-action="trigger-doc-polish" ${!hasDoc ? "disabled" : ""}>✦ Polish Full Doc</button>
+          <button class="btn btn-primary" data-action="trigger-doc-polish" ${!hasDoc ? "disabled" : ""}>✦ Polish All Sections</button>
         </div>
       `;
       this.inspectorScrollEl
@@ -5686,7 +5765,7 @@ class ReadoutApp {
       <div class="card">
         <div class="card-header">
           <span class="card-title">
-            Full-Doc Summary
+            All-Sections Summary
             <span class="pill-badge ${ver.masked_det_pass ? "clean" : "danger"}">${ver.masked_det_pass ? "Fidelity Pass" : "Check Fidelity"}</span>
           </span>
           <span class="pill-badge neutral">${docRes.wall_latency_s.toFixed(1)}s</span>
