@@ -6,7 +6,6 @@ import {
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { FALLBACK_SAMPLE_RFC } from "./sample";
 import type {
   HostCapabilities,
   InspectResult,
@@ -15,7 +14,6 @@ import type {
   PolishDocumentResult,
   PolishSelectionRequest,
   PolishSelectionResult,
-  SampleResult,
   SaveDraftRequest,
   SaveDraftResult,
   ScorecardResult,
@@ -23,6 +21,8 @@ import type {
   StatusResult,
   ThemeMode,
   TransportMode,
+  UpdateVoiceProfileRequest,
+  VoiceProfile,
 } from "./types";
 
 const MEMORY_STORAGE = new Map<string, string>();
@@ -358,18 +358,30 @@ export class ReadoutBridge {
     return await this.webFetchJson<StatusResult>("/api/status", { method: "GET" });
   }
 
-  async getSample(): Promise<SampleResult> {
-    if (this.mode === "web") {
-      try {
-        const res = await this.webFetchJson<SampleResult>("/api/sample", { method: "GET" });
-        if (res && typeof res.markdown === "string" && res.markdown.trim()) {
-          return res;
-        }
-      } catch {
-        // Fall back gracefully to bundled sample RFC
-      }
+  async getVoiceProfile(): Promise<VoiceProfile> {
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool({
+        name: "app_get_voice_profile",
+        arguments: {},
+      });
+      return parseToolResult<VoiceProfile>(res, "app_get_voice_profile");
     }
-    return { ...FALLBACK_SAMPLE_RFC };
+    return await this.webFetchJson<VoiceProfile>("/api/voice", { method: "GET" });
+  }
+
+  async updateVoiceProfile(req: UpdateVoiceProfileRequest): Promise<VoiceProfile> {
+    const cleanReq = stripUndefined(req);
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool({
+        name: "app_update_voice_profile",
+        arguments: cleanReq,
+      });
+      return parseToolResult<VoiceProfile>(res, "app_update_voice_profile");
+    }
+    return await this.webFetchJson<VoiceProfile>("/api/voice", {
+      method: "POST",
+      body: JSON.stringify(cleanReq),
+    });
   }
 
   async inspectDocument(markdown: string, origin?: string): Promise<InspectResult> {

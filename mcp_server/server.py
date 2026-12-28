@@ -17,10 +17,14 @@ from serving.registry import (
     get_draft_store,
     get_registry_status,
     load_app_html,
-    load_sample_document,
 )
 from serving.router import inspect_document
 from serving.scorecard import compute_scorecard
+from serving.voice_memory import (
+    get_voice_profile,
+    record_voice_preference,
+    save_voice_markdown,
+)
 
 # Log strictly to stderr so stdio JSON-RPC frames on stdout are never corrupted.
 logger = logging.getLogger("readout.mcp")
@@ -47,6 +51,34 @@ def _tool_result(
         structured_content=payload,
         is_error=is_error,
     )
+
+
+def _normalize_agent_suggestions(suggestions: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not suggestions:
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, raw in enumerate(suggestions):
+        if not isinstance(raw, dict):
+            continue
+        sev = str(raw.get("severity") or "medium").strip().lower()
+        if sev not in ("high", "medium", "low"):
+            sev = "medium"
+        sec_idx_raw = raw.get("sec_idx")
+        sec_idx = sec_idx_raw if isinstance(sec_idx_raw, int) and not isinstance(sec_idx_raw, bool) else None
+        out.append(
+            {
+                "id": str(raw.get("id") or f"agent_{idx}"),
+                "sec_idx": sec_idx,
+                "heading": str(raw.get("heading") or "Document"),
+                "severity": sev,
+                "kind": str(raw.get("kind") or "agent"),
+                "title": str(raw.get("title") or "Tighten passage"),
+                "detail": str(raw.get("detail") or ""),
+                "suggested_note": str(raw.get("suggested_note") or raw.get("note") or ""),
+                "excerpt": str(raw.get("excerpt") or ""),
+            }
+        )
+    return out
 
 
 def _format_doc_summary(result: dict[str, Any]) -> str:
@@ -91,6 +123,23 @@ def _format_selection_summary(result: dict[str, Any]) -> str:
     return "\n".join(lines).strip()
 
 
+def _format_voice_summary(profile: dict[str, Any]) -> str:
+    status_word = "loaded" if profile.get("exists") else "not created yet (template ready)"
+    prefs = profile.get("preferences") or []
+    avoid = profile.get("avoid") or []
+    preserve = profile.get("preserve") or []
+    stats = profile.get("take_stats") or {"crisp": 0, "steady": 0}
+    lines = [
+        f"Readout voice profile ({profile.get('platform', 'generic')}): {profile.get('path')} [{status_word}]",
+        f"Preferences: {len(prefs)} | Always Preserve: {len(preserve)} | Avoid: {len(avoid)} | "
+        f"Default audience: {profile.get('default_audience')} | "
+        f"Picks: crisp={stats.get('crisp', 0)}, steady={stats.get('steady', 0)}",
+    ]
+    if profile.get("repo_override_path"):
+        lines.append(f"Repo override active: {profile['repo_override_path']}")
+    return "\n".join(lines)
+
+
 def create_mcp_server(
     engine: ReadoutEngine | None = None,
     draft_store: DraftStore | None = None,
@@ -100,9 +149,11 @@ def create_mcp_server(
         "readout",
         title="Readout",
         instructions=(
-            "Use inspect_routing, check_fidelity, and compute_scorecard offline to analyze technical proposals; "
-            "use polish_document or polish_selection to refine RFCs and design docs with Readout's "
-            "Crisp Rewrite and Steady Edit modes; use open_readout to launch the interactive Readout app."
+            "Use inspect_routing, check_fidelity, and compute_scorecard offline to analyze technical proposals "
+            "and surface prose-tightening suggestions; use polish_document or polish_selection to refine RFCs "
+            "and design docs with Readout's Crisp Rewrite and Steady Edit modes; use get_voice_profile and "
+            "update_voice_profile to inspect or update persistent voice.md preferences; use open_readout to "
+            "launch the interactive Readout app."
         ),
     )
 
@@ -121,7 +172,7 @@ def create_mcp_server(
         title="Readout",
         description=(
             "Interactive Readout MCP App editor for highlighting passages, setting taste instructions, "
-            "comparing Crisp Rewrite vs Steady Edit, and reviewing the Slop & Voice Scorecard."
+            "comparing Crisp Rewrite vs Steady Edit, managing voice.md memory, and reviewing the Slop & Voice Scorecard."
         ),
         mime_type="text/html;profile=mcp-app",
         meta={"ui": {"prefersBorder": False}},
@@ -148,7 +199,7 @@ def create_mcp_server(
         description=(
             "Polish a technical design doc, RFC, KEP, or Swift proposal across ## sections with Readout using "
             "Best-of-2 (Crisp Rewrite + Steady Edit), routed 1x mode, or a specific mode (ai_deslop / v3_champion), "
-            "with Mermaid/table masking, deterministic fidelity retry, and a Slop & Voice Scorecard."
+            "with Mermaid/table masking, persistent voice.md preferences, deterministic fidelity retry, and a Slop & Voice Scorecard."
         ),
     )
     def polish_document_tool(
@@ -160,6 +211,8 @@ def create_mcp_server(
         audience: str = "peer software engineers",
         det_retry: bool = True,
         tiebreak_threshold: float = 0.96,
+        use_voice_profile: bool = True,
+        remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
             result = _engine().polish_document(
@@ -171,6 +224,8 @@ def create_mcp_server(
                 audience=audience,
                 det_retry=det_retry,
                 tiebreak_threshold=tiebreak_threshold,
+                use_voice_profile=use_voice_profile,
+                remember_preference=remember_preference,
             )
             return _tool_result(_format_doc_summary(result), result)
         except Exception as exc:
@@ -182,7 +237,8 @@ def create_mcp_server(
         title="Polish Selection",
         description=(
             "Polish a highlighted passage (phrase, sentence, paragraph, or section) with Readout using "
-            "Crisp Rewrite and/or Steady Edit, read-only surrounding context, taste presets, and custom revision guidance."
+            "Crisp Rewrite and/or Steady Edit, read-only surrounding context, persistent voice.md preferences, "
+            "taste presets, and custom revision guidance."
         ),
     )
     def polish_selection_tool(
@@ -195,6 +251,8 @@ def create_mcp_server(
         audience: str = "peer software engineers",
         mode: str = "best_of_2",
         det_retry: bool = True,
+        use_voice_profile: bool = True,
+        remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
             result = _engine().polish_selection(
@@ -207,6 +265,8 @@ def create_mcp_server(
                 audience=audience,
                 mode=mode,
                 det_retry=det_retry,
+                use_voice_profile=use_voice_profile,
+                remember_preference=remember_preference,
             )
             return _tool_result(_format_selection_summary(result), result)
         except Exception as exc:
@@ -217,9 +277,9 @@ def create_mcp_server(
         name="open_readout",
         title="Readout",
         description=(
-            "Launch the interactive Readout MCP App to inspect slop signals, highlight passages, "
-            "steer revision taste, compare Crisp Rewrite vs Steady Edit, and track your Slop & Voice Scorecard. "
-            "All arguments are optional."
+            "Launch the interactive Readout MCP App to inspect prose-tightening suggestions, highlight passages, "
+            "steer revision taste, compare Crisp Rewrite vs Steady Edit, edit voice.md preferences, and track your "
+            "Slop & Voice Scorecard. Opens an empty workspace when markdown and file_path are omitted."
         ),
         meta={
             "ui": {"resourceUri": READOUT_UI_URI},
@@ -242,6 +302,7 @@ def create_mcp_server(
         markdown: str = "",
         file_path: str = "",
         title: str = "Untitled Draft",
+        suggestions: list[dict[str, Any]] | None = None,
     ) -> types.CallToolResult:
         try:
             doc_md = (markdown or "").strip()
@@ -259,12 +320,6 @@ def create_mcp_server(
                         )
                         resolved_title = h1 or p.stem
 
-            if not doc_md:
-                sample = load_sample_document()
-                doc_md = sample["markdown"]
-                if resolved_title == "Untitled Draft":
-                    resolved_title = str(sample.get("title") or "Sample Design Proposal")
-
             inspection = inspect_document(doc_md)
             saved = _drafts().save(
                 doc_md,
@@ -272,6 +327,9 @@ def create_mcp_server(
                 metadata={"file_path": resolved_path} if resolved_path else {},
             )
             status = get_registry_status()
+            voice_profile = get_voice_profile()
+            agent_suggestions = _normalize_agent_suggestions(suggestions)
+
             payload: dict[str, Any] = {
                 "draft_id": saved["draft_id"],
                 "title": resolved_title,
@@ -279,12 +337,17 @@ def create_mcp_server(
                 "file_path": resolved_path,
                 "inspection": inspection,
                 "status": status,
+                "voice_profile": voice_profile,
+                "agent_suggestions": agent_suggestions,
             }
-            summary = (
-                f"Opened Readout with '{resolved_title}' "
-                f"({inspection['total_words']} words, prose_slop={inspection['prose_slop']:.2f}, "
-                f"recommended_mode={inspection['recommended_mode']})."
-            )
+            if doc_md:
+                summary = (
+                    f"Opened Readout with '{resolved_title}' "
+                    f"({inspection['total_words']} words, voice_directness={inspection['voice_directness']:.1f}/100, "
+                    f"suggestions={len(inspection['suggestions'])}, recommended_mode={inspection['recommended_mode']})."
+                )
+            else:
+                summary = f"Opened Readout with an empty workspace ('{resolved_title}')."
             return _tool_result(summary, payload)
         except Exception as exc:
             logger.exception("open_readout failed")
@@ -292,10 +355,11 @@ def create_mcp_server(
 
     @srv.tool(
         name="inspect_routing",
-        title="Inspect Routing & Slop Signals",
+        title="Inspect Routing & Tightening Diagnostics",
         description=(
             "Offline zero-cost (<5 ms) Readout document inspection computing routing signals, "
-            "prose slop, recommended mode, and per-section Crisp Rewrite vs Steady Edit routing."
+            "prose slop, Voice Directness, actionable 'Where to Tighten' suggestions, and per-section "
+            "Crisp Rewrite vs Steady Edit routing."
         ),
     )
     def inspect_routing_tool(
@@ -305,7 +369,10 @@ def create_mcp_server(
         try:
             report = inspect_document(markdown, origin=origin)
             summary = (
-                f"Readout inspection: {report['total_words']} words | prose_slop={report['prose_slop']:.2f} | "
+                f"Readout inspection: {report['total_words']} words | "
+                f"voice_directness={report['voice_directness']:.1f}/100 | "
+                f"prose_slop={report['prose_slop']:.2f} | "
+                f"suggestions={len(report['suggestions'])} | "
                 f"recommended_mode={report['recommended_mode']} ({len(report['sections'])} section(s))."
             )
             return _tool_result(summary, report)
@@ -343,8 +410,9 @@ def create_mcp_server(
         description=(
             "Offline zero-cost Readout scorecard comparing before_markdown and after_markdown across "
             "Voice Directness, Prose Slop Score, Bold-Leadin Bullet Soup, Bold Pseudo-Headings, "
-            "AI Hedge Phrases, Buzzwords, Question Headings, Generic Recap Headings, Word Count, "
-            "and the Deterministic Fidelity Gate."
+            "AI Hedge Phrases, Buzzwords, Passive Constructions, Long Sentences, Wordy Phrases, "
+            "Question Headings, Generic Recap Headings, Word Count, Deterministic Fidelity Gate, "
+            "and remaining tightening suggestions."
         ),
     )
     def compute_scorecard_tool(
@@ -357,6 +425,60 @@ def create_mcp_server(
         except Exception as exc:
             logger.exception("compute_scorecard failed")
             return _tool_result(f"compute_scorecard failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @srv.tool(
+        name="get_voice_profile",
+        title="Get Voice Profile",
+        description=(
+            "Read the author's persistent platform-aware voice.md memory file (reporting exact file path, "
+            "detected platform, parsed preferences, and distilled prompt summary)."
+        ),
+    )
+    def get_voice_profile_tool(
+        platform: str = "",
+    ) -> types.CallToolResult:
+        try:
+            profile = get_voice_profile(platform=platform or None)
+            return _tool_result(_format_voice_summary(profile), profile)
+        except Exception as exc:
+            logger.exception("get_voice_profile failed")
+            return _tool_result(f"get_voice_profile failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @srv.tool(
+        name="update_voice_profile",
+        title="Update Voice Profile",
+        description=(
+            "Append a deduplicated writing preference, avoid rule, preserve rule, taste note, audience, "
+            "or take pick to the persistent voice.md file—or save full edited raw_markdown directly. "
+            "Creates voice.md automatically if missing."
+        ),
+    )
+    def update_voice_profile_tool(
+        note: str = "",
+        category: str = "preference",
+        taste_presets: list[str] | None = None,
+        audience: str = "",
+        chosen_take: str = "",
+        raw_markdown: str = "",
+        platform: str = "",
+    ) -> types.CallToolResult:
+        try:
+            plat = platform or None
+            if (raw_markdown or "").strip():
+                profile = save_voice_markdown(raw_markdown, platform=plat)
+            else:
+                profile = record_voice_preference(
+                    note=note,
+                    category=category,
+                    taste_presets=taste_presets,
+                    audience=audience or None,
+                    chosen_take=chosen_take or None,
+                    platform=plat,
+                )
+            return _tool_result(_format_voice_summary(profile), profile)
+        except Exception as exc:
+            logger.exception("update_voice_profile failed")
+            return _tool_result(f"update_voice_profile failed: {exc}", {"error": str(exc)}, is_error=True)
 
     # ------------------------------------------------------------------
     # App-only tools (hidden from model; callable by the Readout MCP App)
@@ -377,6 +499,8 @@ def create_mcp_server(
         audience: str = "peer software engineers",
         mode: str = "best_of_2",
         det_retry: bool = True,
+        use_voice_profile: bool = True,
+        remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
             result = _engine().polish_selection(
@@ -389,6 +513,8 @@ def create_mcp_server(
                 audience=audience,
                 mode=mode,
                 det_retry=det_retry,
+                use_voice_profile=use_voice_profile,
+                remember_preference=remember_preference,
             )
             return _tool_result(json.dumps(result), result)
         except Exception as exc:
@@ -410,6 +536,8 @@ def create_mcp_server(
         audience: str = "peer software engineers",
         det_retry: bool = True,
         tiebreak_threshold: float = 0.96,
+        use_voice_profile: bool = True,
+        remember_preference: bool = False,
     ) -> types.CallToolResult:
         try:
             result = _engine().polish_document(
@@ -421,6 +549,8 @@ def create_mcp_server(
                 audience=audience,
                 det_retry=det_retry,
                 tiebreak_threshold=tiebreak_threshold,
+                use_voice_profile=use_voice_profile,
+                remember_preference=remember_preference,
             )
             return _tool_result(json.dumps(result), result)
         except Exception as exc:
@@ -430,7 +560,7 @@ def create_mcp_server(
     @srv.tool(
         name="app_inspect_document",
         title="App: Inspect Document",
-        description="App-only offline routing and slop signal inspection for Readout.",
+        description="App-only offline routing, prose-craft, and tightening suggestion inspection for Readout.",
         meta={"ui": {"visibility": ["app"]}},
     )
     def app_inspect_document_tool(
@@ -493,6 +623,50 @@ def create_mcp_server(
         except Exception as exc:
             logger.exception("app_scorecard failed")
             return _tool_result(f"app_scorecard failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @srv.tool(
+        name="app_get_voice_profile",
+        title="App: Get Voice Profile",
+        description="App-only reader for the persistent voice.md memory file.",
+        meta={"ui": {"visibility": ["app"]}},
+    )
+    def app_get_voice_profile_tool() -> types.CallToolResult:
+        try:
+            profile = get_voice_profile()
+            return _tool_result(json.dumps(profile), profile)
+        except Exception as exc:
+            logger.exception("app_get_voice_profile failed")
+            return _tool_result(f"app_get_voice_profile failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @srv.tool(
+        name="app_update_voice_profile",
+        title="App: Update Voice Profile",
+        description="App-only writer for updating or saving the persistent voice.md memory file.",
+        meta={"ui": {"visibility": ["app"]}},
+    )
+    def app_update_voice_profile_tool(
+        note: str = "",
+        category: str = "preference",
+        taste_presets: list[str] | None = None,
+        audience: str = "",
+        chosen_take: str = "",
+        raw_markdown: str = "",
+    ) -> types.CallToolResult:
+        try:
+            if (raw_markdown or "").strip():
+                profile = save_voice_markdown(raw_markdown)
+            else:
+                profile = record_voice_preference(
+                    note=note,
+                    category=category,
+                    taste_presets=taste_presets,
+                    audience=audience or None,
+                    chosen_take=chosen_take or None,
+                )
+            return _tool_result(json.dumps(profile), profile)
+        except Exception as exc:
+            logger.exception("app_update_voice_profile failed")
+            return _tool_result(f"app_update_voice_profile failed: {exc}", {"error": str(exc)}, is_error=True)
 
     return srv
 

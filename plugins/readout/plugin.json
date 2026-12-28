@@ -2,12 +2,13 @@
   "name": "readout",
   "displayName": "Readout",
   "version": "1.0.0",
-  "description": "De-slop and sharpen technical design docs, RFCs, and specs with Readout's dual-take Inkling engine, interactive inline highlighter, and before/after slop & voice scorecards.",
+  "description": "Sharpen technical design docs, RFCs, and specs with Readout's dual-take Inkling engine (Crisp Rewrite + Steady Edit), interactive inline highlighter, actionable Where to Tighten coaching, personalized voice.md memory, and Slop, Voice & Clarity Scorecards.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open Readout on my current design doc so I can highlight sections and steer the tone",
-    "Polish this draft with Readout and show me the slop and voice improvement scorecard",
-    "Inspect this RFC for AI framing patterns and tighten the weakest sections"
+    "Open Readout on my current design doc with targeted tightening suggestions so I can highlight sections and steer the tone",
+    "Polish this draft with Readout using my voice.md preferences and show me the Slop, Voice & Clarity Scorecard",
+    "Inspect this RFC for AI framing, long sentences, wordy phrases, and passive constructions, then tighten the weakest passages",
+    "Save my engineering writing preferences to Readout's voice.md so future drafts match my voice"
   ],
   "author": {
     "name": "Pranav Chaudhary",

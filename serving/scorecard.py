@@ -18,7 +18,12 @@ from serving.fidelity import (
     strip_fences,
     strip_inline_code,
 )
-from serving.signals import compute_prose_slop, score_input_signals
+from serving.signals import (
+    analyze_prose_craft,
+    build_tightening_suggestions,
+    compute_prose_slop,
+    compute_voice_directness,
+)
 
 _BUZZWORD_SET = frozenset(BANNED_BUZZWORDS)
 
@@ -29,9 +34,12 @@ def _measure_prose_signals(raw_text: str, masked_text: str) -> dict[str, Any]:
     prose_no_code = strip_inline_code(prose)
     words_tokens = re.findall(r"[a-z-]+", prose_no_code.lower())
 
-    masked_sig = score_input_signals(masked_text)
-    s_ai_masked = float(masked_sig["S_ai"])
-    voice_directness = round(100.0 / (1.0 + 0.55 * s_ai_masked), 1)
+    craft = analyze_prose_craft(raw_text)
+    voice_directness = compute_voice_directness(
+        raw_text,
+        masked_text=masked_text,
+        prose_craft=craft,
+    )
     prose_slop = compute_prose_slop(raw_text)
 
     bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
@@ -49,6 +57,9 @@ def _measure_prose_signals(raw_text: str, masked_text: str) -> dict[str, Any]:
         "bold_pseudo_headings": bold_pseudo,
         "subtle_hedges": subtle_hedges,
         "buzzwords": buzzwords,
+        "long_sentences": int(craft["long_sentences"]["count"]),
+        "wordy_phrases": int(craft["wordy_phrases"]["count"]),
+        "passive_voice": int(craft["passive_voice"]["count"]),
         "question_headings": question_headings,
         "generic_recaps": generic_recaps,
         "word_count": word_count,
@@ -304,6 +315,27 @@ def compute_scorecard(
         before=before_sig["buzzwords"],
         after=after_sig["buzzwords"],
     )
+    passive_voice_metric = _lower_is_better_metric(
+        metric_id="passive_voice",
+        category="Voice",
+        label="Passive Constructions",
+        before=before_sig["passive_voice"],
+        after=after_sig["passive_voice"],
+    )
+    long_sentences_metric = _lower_is_better_metric(
+        metric_id="long_sentences",
+        category="Clarity",
+        label="Long Sentences (>32w)",
+        before=before_sig["long_sentences"],
+        after=after_sig["long_sentences"],
+    )
+    wordy_phrases_metric = _lower_is_better_metric(
+        metric_id="wordy_phrases",
+        category="Clarity",
+        label="Wordy Phrases",
+        before=before_sig["wordy_phrases"],
+        after=after_sig["wordy_phrases"],
+    )
     question_headings_metric = _lower_is_better_metric(
         metric_id="question_headings",
         category="Structure",
@@ -336,11 +368,15 @@ def compute_scorecard(
         bold_pseudo_metric,
         hedges_metric,
         buzzwords_metric,
+        passive_voice_metric,
+        long_sentences_metric,
+        wordy_phrases_metric,
         question_headings_metric,
         recaps_metric,
         word_count_metric,
         fidelity_metric,
     ]
+    remaining_suggestions = build_tightening_suggestions(after_text)
 
     return {
         "headline": {
@@ -361,6 +397,7 @@ def compute_scorecard(
         },
         "metrics": metrics,
         "markdown_table": _render_markdown_table(metrics),
+        "remaining_suggestions": remaining_suggestions,
         "fidelity": {
             "pass": fidelity_pass,
             "blockers": list(det["blockers"]),

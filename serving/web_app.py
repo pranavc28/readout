@@ -28,6 +28,11 @@ from serving.registry import (
 )
 from serving.router import inspect_document
 from serving.scorecard import compute_scorecard
+from serving.voice_memory import (
+    get_voice_profile,
+    record_voice_preference,
+    save_voice_markdown,
+)
 
 
 class SlidingWindowRateLimiter:
@@ -93,6 +98,8 @@ class PolishSelectionRequest(BaseModel):
     mode: str = "best_of_2"
     det_retry: bool = True
     tiebreak_threshold: float = 0.96
+    use_voice_profile: bool = True
+    remember_preference: bool = False
 
 
 class PolishDocumentRequest(BaseModel):
@@ -104,6 +111,18 @@ class PolishDocumentRequest(BaseModel):
     audience: str = "peer software engineers"
     det_retry: bool = True
     tiebreak_threshold: float = 0.96
+    use_voice_profile: bool = True
+    remember_preference: bool = False
+
+
+class VoiceUpdateRequest(BaseModel):
+    note: str = ""
+    category: str = "preference"
+    taste_presets: list[str] | None = None
+    audience: str = ""
+    chosen_take: str = ""
+    raw_markdown: str = ""
+    platform: str = ""
 
 
 class SaveDraftRequest(BaseModel):
@@ -236,6 +255,8 @@ def create_app(
                 mode=req.mode,
                 det_retry=req.det_retry,
                 tiebreak_threshold=req.tiebreak_threshold,
+                use_voice_profile=req.use_voice_profile,
+                remember_preference=req.remember_preference,
                 api_key=x_tinker_api_key,
             )
         except ValueError as exc:
@@ -262,6 +283,8 @@ def create_app(
                 audience=req.audience,
                 det_retry=req.det_retry,
                 tiebreak_threshold=req.tiebreak_threshold,
+                use_voice_profile=req.use_voice_profile,
+                remember_preference=req.remember_preference,
                 api_key=x_tinker_api_key,
             )
         except ValueError as exc:
@@ -270,6 +293,24 @@ def create_app(
             msg = str(exc)
             code = 401 if "Missing Tinker API key" in msg else 502
             raise HTTPException(status_code=code, detail=msg) from exc
+
+    @app.get("/api/voice")
+    def api_get_voice(platform: str = "") -> dict[str, Any]:
+        return get_voice_profile(platform=platform or None)
+
+    @app.post("/api/voice")
+    def api_update_voice(req: VoiceUpdateRequest) -> dict[str, Any]:
+        plat = req.platform or None
+        if (req.raw_markdown or "").strip():
+            return save_voice_markdown(req.raw_markdown, platform=plat)
+        return record_voice_preference(
+            note=req.note,
+            category=req.category,
+            taste_presets=req.taste_presets,
+            audience=req.audience or None,
+            chosen_take=req.chosen_take or None,
+            platform=plat,
+        )
 
     @app.post("/api/draft")
     def api_save_draft(req: SaveDraftRequest) -> dict[str, Any]:

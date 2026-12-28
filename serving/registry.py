@@ -1,4 +1,4 @@
-"""Adapter registry, credential resolution, sample loader, and draft persistence."""
+"""Adapter registry, credential resolution, UI loader, and draft persistence."""
 from __future__ import annotations
 
 import copy
@@ -63,46 +63,6 @@ ROUTING_THRESHOLDS: dict[str, float] = {
     "section_spec_restraint": 0.85,
     "tiebreak_similarity": 0.96,
 }
-
-BUILTIN_SAMPLE_TITLE = "Adaptive Edge Cache Invalidation for Multi-Region API Gateways"
-BUILTIN_SAMPLE_MARKDOWN = """# RFC: Adaptive Edge Cache Invalidation for Multi-Region API Gateways
-
-Status: Draft
-
-## Overview
-
-In modern software engineering, delivering seamless and robust low-latency API experiences at global scale is a critical paradigm. It's worth noting that our current edge caching layer relies on static 300-second TTLs, which creates a significant tension between freshness and origin load. This proposal seeks to leverage an event-driven invalidation bus to empower engineering teams with predictable, developer-friendly cache coherence across all four serving regions.
-
-## Motivation
-
-- **Stale Reads After Writes:** When a tenant updates `routing_policy` via `PUT /v2/tenants/{id}/policy`, edge POPs in `eu-west-1` and `ap-northeast-1` can serve stale rules for up to 5 minutes unless callers pass `--bypass-cache`.
-- **Thundering Herd on Cold Purge:** Flushing an entire tenant namespace triggers synchronized origin spikes exceeding 14,000 QPS on `policy-db-primary`, elevating p99 latency from 18 ms to 640 ms.
-- **Opaque Debugging:** Operators currently lack deterministic version tags in response headers, making it hard to tell whether a mismatch came from edge caching or origin replication lag.
-
-## Proposed Design
-
-**Invalidation Envelope:** Each mutation emits a compact protobuf event onto `cache.invalidation.v1` containing `tenant_id`, `resource_key`, monotonic `config_version`, and `issued_at_ms`. Gateways subscribe per region and evict only affected keys when `event.config_version > entry.config_version`.
-
-```yaml
-invalidation:
-  topic: cache.invalidation.v1
-  max_batch_size: 256
-  debounce_window_ms: 150
-  fallback_ttl_seconds: 300
-  stale_while_revalidate_seconds: 30
-```
-
-It is important to note that this approach ensures smooth and seamless degradation when the event bus is partitioned: edge nodes fall back to `fallback_ttl_seconds` and emit `edge_invalidation_lag_seconds` metrics so alerting fires within 20 seconds.
-
-| Failure Mode | Detection Signal | Mitigation |
-|---|---|---|
-| Regional broker outage | `edge_invalidation_lag_seconds > 20` | Fall back to 300s TTL; page on-call |
-| Burst tenant purge (>5k keys) | `invalidation_queue_depth > 1000` | Switch tenant to epoch bump |
-
-## Key Takeaways
-
-Overall, this thoughtfully designed and holistic proposal streamlines cache coherence while preserving origin stability. By leveraging monotonic version tags and regional debouncing, teams can safely reduce stale reads without risking origin overload.
-"""
 
 
 def _get_env(readout_var: str, legacy_var: str, default: str = "") -> str:
@@ -278,31 +238,13 @@ get_status = get_registry_status
 
 
 def load_sample_document() -> dict[str, Any]:
-    """Load specs/routed_mcp_server.md if present, else return the built-in sample AI-draft RFC."""
-    spec_path = REPO_ROOT / "specs" / "routed_mcp_server.md"
-    if spec_path.is_file():
-        try:
-            text = spec_path.read_text(encoding="utf8")
-            first_h1 = next(
-                (ln.lstrip("#").strip() for ln in text.splitlines() if ln.strip().startswith("# ")),
-                "2-Adapter Routed Document Polishing System & MCP Server",
-            )
-            return {
-                "title": first_h1,
-                "markdown": text,
-                "source": "specs/routed_mcp_server.md",
-                "origin": "ai_human_edited",
-                "words": len(text.split()),
-            }
-        except Exception:
-            pass
-
+    """Return an empty starter workspace (Readout does not auto-load a sample RFC)."""
     return {
-        "title": BUILTIN_SAMPLE_TITLE,
-        "markdown": BUILTIN_SAMPLE_MARKDOWN,
-        "source": "builtin_sample",
-        "origin": "ai_raw",
-        "words": len(BUILTIN_SAMPLE_MARKDOWN.split()),
+        "title": "Untitled Draft",
+        "markdown": "",
+        "source": "empty",
+        "origin": "unknown",
+        "words": 0,
     }
 
 

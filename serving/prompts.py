@@ -85,6 +85,19 @@ def format_taste_and_guidance(
     )
 
 
+def format_voice_profile(voice_profile_text: str = "") -> str:
+    """Wrap distilled persistent ``voice.md`` memory in a concise grounded prompt section."""
+    cleaned = (voice_profile_text or "").strip()
+    if not cleaned:
+        return ""
+    return (
+        "## Author Voice Profile (Persistent Preferences)\n\n"
+        + cleaned
+        + "\n\nFollow these persistent author preferences whenever they do not conflict with "
+        "explicit per-section instructions or source technical facts."
+    )
+
+
 def build_grounded_prompt(
     source_text: str,
     *,
@@ -92,6 +105,7 @@ def build_grounded_prompt(
     audience: str = "peer software engineers",
     user_guidance: str = "",
     taste_presets: Iterable[str] | None = None,
+    voice_profile_text: str = "",
 ) -> str:
     """Build the concise grounded rewrite prompt matching Inkling's training contract."""
     if not isinstance(source_text, str) or not source_text.strip():
@@ -106,6 +120,10 @@ def build_grounded_prompt(
         AIM_BOTH,
         GROUNDING_RULE,
     ]
+
+    voice_block = format_voice_profile(voice_profile_text)
+    if voice_block:
+        parts.append(voice_block)
 
     taste_block = format_taste_and_guidance(user_guidance=user_guidance, taste_presets=taste_presets)
     if taste_block:
@@ -143,6 +161,7 @@ def build_selection_prompt(
     user_guidance: str = "",
     taste_presets: Iterable[str] | None = None,
     audience: str = "peer software engineers",
+    voice_profile_text: str = "",
 ) -> str:
     """Build a grounded selection-rewrite prompt with read-only context and taste controls."""
     if not isinstance(selection_text, str) or not selection_text.strip():
@@ -183,6 +202,10 @@ def build_selection_prompt(
         if after_clean:
             ctx_lines.extend(["", "### Following Text (Read-Only)", after_clean])
         parts.append("\n".join(ctx_lines))
+
+    voice_block = format_voice_profile(voice_profile_text)
+    if voice_block:
+        parts.append(voice_block)
 
     taste_block = format_taste_and_guidance(user_guidance=user_guidance, taste_presets=taste_presets)
     if taste_block:

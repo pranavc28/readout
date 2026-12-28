@@ -5,6 +5,47 @@ export type ViewMode = "rendered" | "markdown" | "split";
 export type SelectionGranularity = "phrase" | "sentence" | "paragraph" | "section" | "excerpt";
 export type ThemeMode = "light" | "dark";
 export type TransportMode = "mcp" | "web";
+export type SuggestionSeverity = "high" | "medium" | "low";
+
+export interface TighteningSuggestion {
+  id: string;
+  sec_idx: number | null;
+  heading: string;
+  severity: SuggestionSeverity;
+  kind: string;
+  title: string;
+  detail: string;
+  suggested_note: string;
+  excerpt?: string;
+}
+
+export interface VoiceProfile {
+  path: string;
+  platform: string;
+  exists: boolean;
+  repo_override_path?: string | null;
+  markdown: string;
+  preferences: string[];
+  avoid: string[];
+  preserve: string[];
+  taste_notes?: string[];
+  default_audience: string;
+  preferred_take?: string;
+  take_stats: { crisp: number; steady: number };
+  prompt_summary: string;
+}
+
+export type VoiceRuleCategory = "preference" | "avoid" | "preserve" | "taste_note";
+
+export interface UpdateVoiceProfileRequest {
+  raw_markdown?: string;
+  note?: string;
+  category?: VoiceRuleCategory;
+  taste_presets?: string[];
+  audience?: string;
+  chosen_take?: "crisp" | "steady";
+  platform?: string;
+}
 
 export interface CandidateResult {
   markdown: string;
@@ -27,6 +68,8 @@ export interface PolishSelectionRequest {
   audience?: string;
   mode?: SelectionPolishMode;
   det_retry?: boolean;
+  use_voice_profile?: boolean;
+  remember_preference?: boolean;
 }
 
 export interface PolishSelectionResult {
@@ -51,6 +94,8 @@ export interface PolishDocumentRequest {
   taste_presets?: string[];
   audience?: string;
   det_retry?: boolean;
+  use_voice_profile?: boolean;
+  remember_preference?: boolean;
 }
 
 export interface SectionRace {
@@ -94,6 +139,7 @@ export interface InspectSection {
   prose_slop: number;
   flags: string[];
   recommended_adapter: string;
+  suggestions?: TighteningSuggestion[];
 }
 
 export interface InspectResult {
@@ -106,6 +152,7 @@ export interface InspectResult {
   S_ai_adj: number;
   recommended_mode: string;
   sections: InspectSection[];
+  suggestions?: TighteningSuggestion[];
 }
 
 export interface SaveDraftRequest {
@@ -138,19 +185,14 @@ export interface StatusResult {
   message?: string;
 }
 
-export interface SampleResult {
-  title?: string;
-  markdown: string;
-  draft_id?: string;
-  origin?: string;
-}
-
 export interface OpenReadoutPayload {
   title?: string;
   markdown?: string;
   draft_id?: string;
   inspection?: InspectResult;
   status?: StatusResult;
+  voice_profile?: VoiceProfile;
+  agent_suggestions?: TighteningSuggestion[];
 }
 
 export interface ActiveSelection {
@@ -227,4 +269,5 @@ export interface ScorecardResult {
   metrics: ScorecardMetric[];
   markdown_table: string;
   fidelity: { pass: boolean; blockers: string[]; warnings: string[] };
+  remaining_suggestions?: TighteningSuggestion[];
 }

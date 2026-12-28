@@ -34,7 +34,21 @@ from serving.registry import (
 )
 from serving.router import inspect_document, recommend_section_adapter
 from serving.scorecard import compute_scorecard
-from serving.signals import compute_prose_slop, score_input_signals, split_document
+from serving.signals import (
+    analyze_prose_craft,
+    build_tightening_suggestions,
+    compute_prose_slop,
+    compute_voice_directness,
+    score_input_signals,
+    split_document,
+)
+from serving.voice_memory import (
+    extract_prompt_memory,
+    get_voice_profile,
+    record_voice_preference,
+    resolve_voice_path,
+    save_voice_markdown,
+)
 
 __all__ = [
     "APP_NAME",
@@ -44,13 +58,17 @@ __all__ = [
     "DocPolishEngine",
     "DraftStore",
     "ReadoutEngine",
+    "analyze_prose_craft",
     "apply_det_verify_and_retry",
     "build_det_retry_prompt",
     "build_grounded_prompt",
     "build_selection_prompt",
+    "build_tightening_suggestions",
     "check_pair",
     "compute_prose_slop",
     "compute_scorecard",
+    "compute_voice_directness",
+    "extract_prompt_memory",
     "get_adapter",
     "get_adapters",
     "get_backend",
@@ -60,6 +78,7 @@ __all__ = [
     "get_repo_url",
     "get_rpm",
     "get_status",
+    "get_voice_profile",
     "inspect_document",
     "is_dev_mode",
     "load_app_html",
@@ -68,8 +87,11 @@ __all__ = [
     "mask_structured_blocks",
     "normalize_h2_numbering",
     "recommend_section_adapter",
+    "record_voice_preference",
     "resolve_api_key",
+    "resolve_voice_path",
     "restore_structured_blocks",
+    "save_voice_markdown",
     "score_input_signals",
     "split_document",
 ]

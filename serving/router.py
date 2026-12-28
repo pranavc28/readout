@@ -4,7 +4,14 @@ from __future__ import annotations
 from typing import Any
 
 from serving.registry import ROUTING_THRESHOLDS
-from serving.signals import score_input_signals, split_document
+from serving.signals import (
+    _KIND_PRIORITY,
+    _SEVERITY_RANK,
+    build_unit_suggestions,
+    compute_voice_directness,
+    score_input_signals,
+    split_document,
+)
 
 ORIGIN_PRIORS: dict[str, float] = {
     "ai_raw": 0.25,
@@ -125,14 +132,15 @@ def _choose_document_mode(
 
 
 def inspect_document(markdown: str, origin: str = "unknown") -> dict[str, Any]:
-    """Perform zero-cost offline signal extraction and routing inspection for a document."""
+    """Perform zero-cost offline signal extraction, tightening diagnostics, and routing inspection."""
     doc_sig = score_input_signals(markdown)
     s_ai = float(doc_sig["S_ai"])
     s_rfc = float(doc_sig["S_rfc"])
     s_spec = float(doc_sig["S_spec"])
     s_ai_adj = compute_adjusted_ai_score(s_ai, s_rfc, origin=origin)
+    doc_voice_directness = compute_voice_directness(markdown, prose_craft=doc_sig["prose_craft"])
 
-    title_line, _preamble, _status_line, raw_sections = split_document(markdown)
+    title_line, preamble, _status_line, raw_sections = split_document(markdown)
     units: list[tuple[str, str]]
     if raw_sections:
         units = raw_sections
@@ -142,10 +150,30 @@ def inspect_document(markdown: str, origin: str = "unknown") -> dict[str, Any]:
     else:
         units = []
 
+    all_suggestions: list[dict[str, Any]] = []
+    if raw_sections and preamble and len(preamble.split()) >= 12:
+        all_suggestions.extend(
+            build_unit_suggestions(
+                preamble,
+                sec_idx=None,
+                heading=title_line.lstrip("#").strip() or "Document",
+                id_prefix="doc",
+            )
+        )
+
     section_reports: list[dict[str, Any]] = []
     for idx, (heading, sec_text) in enumerate(units):
         sec_sig = score_input_signals(sec_text)
         rec_adapter = recommend_section_adapter(sec_sig, origin=origin)
+        sec_suggestions = build_unit_suggestions(
+            sec_text,
+            sec_idx=idx,
+            heading=heading,
+            id_prefix=f"sec_{idx}",
+            prose_craft=sec_sig["prose_craft"],
+            prose_slop=float(sec_sig["prose_slop"]),
+        )
+        all_suggestions.extend(sec_suggestions)
         section_reports.append(
             {
                 "sec_idx": idx,
@@ -154,10 +182,21 @@ def inspect_document(markdown: str, origin: str = "unknown") -> dict[str, Any]:
                 "S_ai": float(sec_sig["S_ai"]),
                 "S_spec": float(sec_sig["S_spec"]),
                 "prose_slop": float(sec_sig["prose_slop"]),
+                "voice_directness": compute_voice_directness(sec_text, prose_craft=sec_sig["prose_craft"]),
                 "flags": list(sec_sig["flags"]),
+                "prose_craft": sec_sig["prose_craft"],
+                "suggestions": sec_suggestions,
                 "recommended_adapter": rec_adapter,
             }
         )
+
+    all_suggestions.sort(
+        key=lambda item: (
+            _SEVERITY_RANK.get(item["severity"], 9),
+            _KIND_PRIORITY.get(item["kind"], 99),
+            item["sec_idx"] if item["sec_idx"] is not None else -1,
+        )
+    )
 
     recommended_mode, recommended_adapter, reason = _choose_document_mode(
         doc_sig,
@@ -170,12 +209,15 @@ def inspect_document(markdown: str, origin: str = "unknown") -> dict[str, Any]:
         "total_words": int(doc_sig["words"]),
         "overall_slop": float(doc_sig["standalone_slop_score"]),
         "prose_slop": float(doc_sig["prose_slop"]),
+        "voice_directness": doc_voice_directness,
         "S_ai": s_ai,
         "S_rfc": s_rfc,
         "S_spec": s_spec,
         "S_ai_adj": s_ai_adj,
         "lex_hits": int(doc_sig["lex_hits"]),
         "flags": list(doc_sig["flags"]),
+        "prose_craft": doc_sig["prose_craft"],
+        "suggestions": all_suggestions,
         "origin": origin,
         "recommended_mode": recommended_mode,
         "recommended_adapter": recommended_adapter,

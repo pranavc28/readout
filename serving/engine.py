@@ -34,6 +34,7 @@ from serving.registry import (
 from serving.router import recommend_section_adapter
 from serving.scorecard import compute_scorecard
 from serving.signals import compute_prose_slop, score_input_signals, split_document
+from serving.voice_memory import DEFAULT_AUDIENCE, get_voice_profile, record_voice_preference
 
 VALID_MODES = frozenset({"best_of_2", "routed", "ai_deslop", "v3_champion"})
 
@@ -494,6 +495,40 @@ class ReadoutEngine:
             "retry_triggered": retry_triggered,
         }
 
+    @staticmethod
+    def _load_voice_summary(use_voice_profile: bool) -> str:
+        if not use_voice_profile:
+            return ""
+        try:
+            profile = get_voice_profile()
+            return str(profile.get("prompt_summary") or "")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _maybe_remember_preference(
+        *,
+        remember_preference: bool,
+        user_guidance: str,
+        taste_presets: list[str] | None,
+        audience: str,
+    ) -> None:
+        if not remember_preference:
+            return
+        clean_guidance = (user_guidance or "").strip()
+        clean_presets = [str(p).strip() for p in (taste_presets or []) if str(p).strip()]
+        if not clean_guidance and not clean_presets:
+            return
+        try:
+            aud = (audience or "").strip()
+            record_voice_preference(
+                note=clean_guidance,
+                taste_presets=clean_presets or None,
+                audience=aud if (aud and aud.lower() != DEFAULT_AUDIENCE) else None,
+            )
+        except Exception:
+            pass
+
     def polish_selection(
         self,
         selection: str,
@@ -507,6 +542,8 @@ class ReadoutEngine:
         mode: str = "best_of_2",
         det_retry: bool = True,
         tiebreak_threshold: float = 0.96,
+        use_voice_profile: bool = True,
+        remember_preference: bool = False,
         api_key: str | None = None,
     ) -> dict[str, Any]:
         """Polish a highlighted selection with optional context, taste presets, and Best-of-2 racing."""
@@ -517,6 +554,13 @@ class ReadoutEngine:
             raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(VALID_MODES)}")
 
         t0 = time.monotonic()
+        voice_profile_text = self._load_voice_summary(use_voice_profile)
+        self._maybe_remember_preference(
+            remember_preference=remember_preference,
+            user_guidance=user_guidance,
+            taste_presets=taste_presets,
+            audience=audience,
+        )
         masked_sel, block_store = mask_structured_blocks(selection)
         prompt = build_selection_prompt(
             masked_sel,
@@ -526,6 +570,7 @@ class ReadoutEngine:
             user_guidance=user_guidance,
             taste_presets=taste_presets,
             audience=audience,
+            voice_profile_text=voice_profile_text,
         )
         sel_sig = score_input_signals(selection)
         preferred = recommend_section_adapter(sel_sig)
@@ -632,6 +677,7 @@ class ReadoutEngine:
         user_guidance: str,
         taste_presets: list[str] | None,
         audience: str,
+        voice_profile_text: str,
         det_retry: bool,
         api_key: str | None,
     ) -> dict[str, Any]:
@@ -652,6 +698,7 @@ class ReadoutEngine:
             audience=audience,
             user_guidance=user_guidance,
             taste_presets=taste_presets,
+            voice_profile_text=voice_profile_text,
         )
         max_tokens = 8192 if is_whole_doc else 6000
 
@@ -732,6 +779,8 @@ class ReadoutEngine:
         audience: str = "peer software engineers",
         det_retry: bool = True,
         tiebreak_threshold: float = 0.96,
+        use_voice_profile: bool = True,
+        remember_preference: bool = False,
         api_key: str | None = None,
     ) -> dict[str, Any]:
         """Polish a full Markdown document across all ``##`` sections concurrently."""
@@ -742,6 +791,13 @@ class ReadoutEngine:
             raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(VALID_MODES)}")
 
         t0 = time.monotonic()
+        voice_profile_text = self._load_voice_summary(use_voice_profile)
+        self._maybe_remember_preference(
+            remember_preference=remember_preference,
+            user_guidance=user_guidance,
+            taste_presets=taste_presets,
+            audience=audience,
+        )
         title_line, preamble, status_line, raw_sections = split_document(markdown)
         is_whole_doc = len(raw_sections) == 0
 
@@ -790,6 +846,7 @@ class ReadoutEngine:
                             user_guidance=user_guidance,
                             taste_presets=taste_presets,
                             audience=audience,
+                            voice_profile_text=voice_profile_text,
                             det_retry=det_retry,
                             api_key=api_key,
                         )
@@ -812,6 +869,7 @@ class ReadoutEngine:
                     user_guidance=user_guidance,
                     taste_presets=taste_presets,
                     audience=audience,
+                    voice_profile_text=voice_profile_text,
                     det_retry=det_retry,
                     api_key=api_key,
                 )
@@ -831,6 +889,7 @@ class ReadoutEngine:
                         user_guidance=user_guidance,
                         taste_presets=taste_presets,
                         audience=audience,
+                        voice_profile_text=voice_profile_text,
                         det_retry=det_retry,
                         api_key=api_key,
                     )
@@ -858,6 +917,7 @@ class ReadoutEngine:
                         user_guidance=user_guidance,
                         taste_presets=taste_presets,
                         audience=audience,
+                        voice_profile_text=voice_profile_text,
                         det_retry=det_retry,
                         api_key=api_key,
                     )

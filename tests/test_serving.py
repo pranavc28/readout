@@ -48,7 +48,20 @@ from serving.registry import (
 )
 from serving.router import inspect_document
 from serving.scorecard import compute_scorecard
-from serving.signals import score_input_signals, split_document
+from serving.signals import (
+    analyze_prose_craft,
+    build_tightening_suggestions,
+    compute_voice_directness,
+    score_input_signals,
+    split_document,
+)
+from serving.voice_memory import (
+    extract_prompt_memory,
+    get_voice_profile,
+    record_voice_preference,
+    resolve_voice_path,
+    save_voice_markdown,
+)
 from serving.web_app import create_app
 
 
@@ -495,7 +508,7 @@ class TestScorecard(unittest.TestCase):
         for forbidden in ("S_ai", "S_rfc", "S_adj", "ai_signal"):
             self.assertNotIn(forbidden, serialized)
 
-        # Verify exact 10 human-meaningful metrics
+        # Verify exact 13 human-meaningful metrics (including Clarity & Voice tightness rows)
         metric_ids = [m["id"] for m in sc["metrics"]]
         self.assertEqual(
             metric_ids,
@@ -506,6 +519,9 @@ class TestScorecard(unittest.TestCase):
                 "bold_pseudo_headings",
                 "subtle_hedges",
                 "buzzwords",
+                "passive_voice",
+                "long_sentences",
+                "wordy_phrases",
                 "question_headings",
                 "generic_recaps",
                 "word_count",
@@ -513,6 +529,14 @@ class TestScorecard(unittest.TestCase):
             ],
         )
         by_id = {m["id"]: m for m in sc["metrics"]}
+        self.assertEqual(by_id["passive_voice"]["label"], "Passive Constructions")
+        self.assertEqual(by_id["passive_voice"]["category"], "Voice")
+        self.assertEqual(by_id["long_sentences"]["label"], "Long Sentences (>32w)")
+        self.assertEqual(by_id["long_sentences"]["category"], "Clarity")
+        self.assertEqual(by_id["wordy_phrases"]["label"], "Wordy Phrases")
+        self.assertEqual(by_id["wordy_phrases"]["category"], "Clarity")
+        self.assertIn("remaining_suggestions", sc)
+        self.assertIsInstance(sc["remaining_suggestions"], list)
 
         # Voice directness improved sharply to 100.0
         self.assertLess(by_id["voice_directness"]["before"], 60.0)
@@ -550,10 +574,10 @@ class TestScorecard(unittest.TestCase):
         self.assertEqual(sc["headline"]["crisp_picks"], 2)
         self.assertEqual(sc["headline"]["steady_picks"], 1)
 
-        # Markdown GFM table has exact header & 10 rows
+        # Markdown GFM table has exact header & 13 rows
         table_lines = sc["markdown_table"].splitlines()
         self.assertEqual(table_lines[0], "| Metric | Category | Before | After | Improvement |")
-        self.assertEqual(len(table_lines), 12)
+        self.assertEqual(len(table_lines), 15)
 
     def test_scorecard_clean_document_and_table_masking(self) -> None:
         clean_with_table = (
@@ -911,17 +935,26 @@ class TestWebAppAndMountedMCP(unittest.TestCase):
             self.assertEqual(st["repo_url"], "https://github.com/pranavc28/readout")
             self.assertNotIn("byok-xyz", r_status.text)
 
+            # /api/sample returns empty workspace (no auto-loaded sample RFC)
             r_sample = client.get("/api/sample")
             self.assertEqual(r_sample.status_code, 200)
             sample = r_sample.json()
-            self.assertIn("markdown", sample)
-            self.assertGreater(len(sample["markdown"]), 100)
+            self.assertEqual(sample["title"], "Untitled Draft")
+            self.assertEqual(sample["markdown"], "")
 
-            r_insp = client.post("/api/inspect", json={"markdown": sample["markdown"], "origin": "unknown"})
+            draft_md = (
+                "# Edge Cache RFC\n\n"
+                "## 1. Motivation\n\n"
+                "In order to prevent stale reads, the gateway makes use of static TTLs that are handled by workers.\n"
+            )
+            r_insp = client.post("/api/inspect", json={"markdown": draft_md, "origin": "unknown"})
             self.assertEqual(r_insp.status_code, 200)
             insp = r_insp.json()
             self.assertIn("recommended_mode", insp)
             self.assertIn("sections", insp)
+            self.assertIn("suggestions", insp)
+            self.assertIn("voice_directness", insp)
+            self.assertGreater(len(insp["suggestions"]), 0)
 
             r_fid = client.post(
                 "/api/check-fidelity",
@@ -1090,6 +1123,8 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
                 "inspect_routing",
                 "check_fidelity",
                 "compute_scorecard",
+                "get_voice_profile",
+                "update_voice_profile",
             }
             expected_app_tools = {
                 "app_polish_selection",
@@ -1097,6 +1132,8 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
                 "app_inspect_document",
                 "app_save_draft",
                 "app_scorecard",
+                "app_get_voice_profile",
+                "app_update_voice_profile",
             }
             self.assertTrue(expected_model_tools.issubset(tools.keys()))
             self.assertTrue(expected_app_tools.issubset(tools.keys()))
@@ -1150,13 +1187,83 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
             self.assertEqual(status_json["app_name"], "Readout")
             self.assertEqual(status_json["repo_url"], "https://github.com/pranavc28/readout")
 
-            # Call open_readout with empty {} -> returns default starter draft cleanly
-            open_res = await srv.call_tool("open_readout", {})
-            self.assertFalse(open_res.is_error)
-            self.assertIsNotNone(open_res.structured_content)
-            self.assertGreater(len(open_res.structured_content["markdown"]), 100)
-            self.assertIn("inspection", open_res.structured_content)
-            self.assertIn("draft_id", open_res.structured_content)
+            # Call open_readout with empty {} -> returns empty workspace (no sample RFC!) + voice_profile + agent_suggestions
+            with tempfile.TemporaryDirectory() as tmp_voice:
+                voice_file = Path(tmp_voice) / "voice.md"
+                with mock.patch.dict(os.environ, {"READOUT_VOICE_PATH": str(voice_file)}, clear=False):
+                    open_res = await srv.call_tool("open_readout", {})
+                    self.assertFalse(open_res.is_error)
+                    self.assertIsNotNone(open_res.structured_content)
+                    self.assertEqual(open_res.structured_content["markdown"], "")
+                    self.assertEqual(open_res.structured_content["title"], "Untitled Draft")
+                    self.assertIn("inspection", open_res.structured_content)
+                    self.assertEqual(open_res.structured_content["inspection"]["total_words"], 0)
+                    self.assertIn("draft_id", open_res.structured_content)
+                    self.assertIn("voice_profile", open_res.structured_content)
+                    self.assertEqual(open_res.structured_content["voice_profile"]["path"], str(voice_file))
+                    self.assertEqual(open_res.structured_content["agent_suggestions"], [])
+
+                    # Passing optional agent suggestions attaches them cleanly in structuredContent
+                    open_with_sug = await srv.call_tool(
+                        "open_readout",
+                        {
+                            "markdown": "# Draft\n\n## Goals\n\nCut tail latency.\n",
+                            "title": "Latency RFC",
+                            "suggestions": [
+                                {
+                                    "sec_idx": 0,
+                                    "heading": "Goals",
+                                    "severity": "medium",
+                                    "title": "Add p99 target",
+                                    "detail": "Specify numeric millisecond target.",
+                                    "suggested_note": "State the p99 latency bound explicitly.",
+                                    "excerpt": "Cut tail latency.",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertFalse(open_with_sug.is_error)
+                    self.assertEqual(open_with_sug.structured_content["title"], "Latency RFC")
+                    self.assertEqual(len(open_with_sug.structured_content["agent_suggestions"]), 1)
+                    self.assertEqual(open_with_sug.structured_content["agent_suggestions"][0]["kind"], "agent")
+
+                    # Model-facing and app-only voice profile MCP tools
+                    vp_get = await srv.call_tool("get_voice_profile", {})
+                    self.assertFalse(vp_get.is_error)
+                    self.assertFalse(vp_get.structured_content["exists"])
+                    self.assertIn(str(voice_file), vp_get.content[0].text)
+
+                    vp_upd = await srv.call_tool(
+                        "update_voice_profile",
+                        {
+                            "note": "Prefer active voice and concrete latency bounds.",
+                            "category": "preference",
+                            "chosen_take": "crisp",
+                        },
+                    )
+                    self.assertFalse(vp_upd.is_error)
+                    self.assertTrue(vp_upd.structured_content["exists"])
+                    self.assertIn(
+                        "Prefer active voice and concrete latency bounds.",
+                        vp_upd.structured_content["preferences"],
+                    )
+                    self.assertEqual(vp_upd.structured_content["take_stats"]["crisp"], 1)
+
+                    app_vp_get = await srv.call_tool("app_get_voice_profile", {})
+                    self.assertFalse(app_vp_get.is_error)
+                    self.assertTrue(app_vp_get.structured_content["exists"])
+
+                    app_vp_upd = await srv.call_tool(
+                        "app_update_voice_profile",
+                        {
+                            "note": "Never use corporate buzzwords.",
+                            "category": "avoid",
+                            "chosen_take": "steady",
+                        },
+                    )
+                    self.assertFalse(app_vp_upd.is_error)
+                    self.assertIn("Never use corporate buzzwords.", app_vp_upd.structured_content["avoid"])
+                    self.assertEqual(app_vp_upd.structured_content["take_stats"]["steady"], 1)
 
             # Call compute_scorecard (model-facing)
             sc_res = await srv.call_tool(
@@ -1260,6 +1367,425 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(data["headline"]["edits_accepted"], 2)
             self.assertEqual(data["headline"]["crisp_picks"], 2)
             self.assertEqual(data["headline"]["slop_reduction_pct"], 100.0)
+
+
+class TestTighteningDiagnostics(unittest.TestCase):
+    def test_slop_free_prose_surfaces_actionable_tightening_suggestions(self) -> None:
+        # Zero AI slop (no hedges, no buzzwords, no bold bullets, no recap headings),
+        # yet genuinely wordy, passive, long-sentenced, vague, and dense.
+        dense_para = " ".join(
+            [
+                "The scheduler reads shard metadata from the primary control plane before assigning work.",
+                "Workers pull queue leases every ten seconds and extend active leases until completion.",
+                "If a lease expires while a task still runs, another worker claims the shard safely.",
+                "Operators inspect shard ownership metrics in Grafana to spot unbalanced partition counts.",
+                "During regional failover, backup controllers replay journal entries from persistent disks.",
+                "Each controller verifies checksum digests before marking any recovered shard ready for traffic.",
+                "Clients retry idempotent writes with bounded exponential backoff when shard leaders move.",
+                "Rate limits bound burst retries so recovery traffic stays within origin database capacity.",
+                "Telemetry exporters emit queue depth histograms for every active region and tenant tier.",
+            ]
+        )
+        doc = (
+            "# Shard Lease Protocol\n\n"
+            "## 1. Execution Flow\n\n"
+            "In order to prevent split-brain writes across regions, the control plane makes use of monotonic "
+            "fencing tokens (e.g., v1.0 epochs stored in serving/signals.py with threshold 0.95) before any "
+            "mutating request is handled by storage nodes or validated by replicas during failover.\n\n"
+            "At this point in time, leases are updated by background timers and basically simply wait until "
+            "various checks are executed.\n\n"
+            "```python\n"
+            "# Code fence must be ignored even if it says in order to simply make use of things is handled\n"
+            "def renew_lease(token: int) -> bool:\n"
+            "    return token > 0\n"
+            "```\n\n"
+            "| Field | Notes |\n"
+            "|---|---|\n"
+            "| `epoch` | In order to avoid stale writes, simply monotonic |\n\n"
+            "## 2. Recovery Details\n\n"
+            f"{dense_para}\n\n"
+            "## 3. Bullet Checklist\n\n"
+            "- Check shard lease expiry.\n"
+            "- Verify epoch monotonicity.\n"
+            "- Confirm leader election quorum.\n"
+            "- Measure replay lag.\n"
+            "- Validate checksum digests.\n"
+            "- Audit retry budgets.\n"
+        )
+
+        # Confirm truly zero AI slop
+        sig = score_input_signals(doc)
+        self.assertEqual(sig["prose_slop"], 0.0)
+
+        craft = analyze_prose_craft(doc)
+        self.assertGreaterEqual(craft["long_sentences"]["count"], 1)
+        self.assertGreaterEqual(craft["wordy_phrases"]["count"], 3)
+        self.assertIn("in order to", craft["wordy_phrases"]["matches"])
+        self.assertIn("makes use of", craft["wordy_phrases"]["matches"])
+        self.assertIn("at this point in time", craft["wordy_phrases"]["matches"])
+        self.assertGreaterEqual(craft["passive_voice"]["count"], 3)
+        self.assertGreaterEqual(craft["dense_paragraphs"]["count"], 1)
+        self.assertGreaterEqual(craft["vague_qualifiers"]["count"], 3)
+        self.assertIn("basically", craft["vague_qualifiers"]["matches"])
+        self.assertIn("simply", craft["vague_qualifiers"]["matches"])
+        self.assertIn("various", craft["vague_qualifiers"]["matches"])
+
+        # Table and fenced code must NOT inflate wordy_phrases count
+        code_only = (
+            "```python\n"
+            "# in order to make use of simply basically is handled by\n"
+            "x = 1\n"
+            "```\n\n"
+            "| A | B |\n"
+            "|---|---|\n"
+            "| in order to | is handled by |\n"
+        )
+        craft_code = analyze_prose_craft(code_only)
+        self.assertEqual(craft_code["wordy_phrases"]["count"], 0)
+        self.assertEqual(craft_code["passive_voice"]["count"], 0)
+        self.assertEqual(craft_code["vague_qualifiers"]["count"], 0)
+
+        # Verify build_tightening_suggestions catches all clarity/craft kinds with exact schema
+        suggestions = build_tightening_suggestions(doc)
+        kinds = {s["kind"] for s in suggestions}
+        for expected_kind in (
+            "long_sentences",
+            "wordy_phrases",
+            "passive_voice",
+            "dense_paragraphs",
+            "vague_qualifiers",
+            "bullet_heavy",
+        ):
+            self.assertIn(expected_kind, kinds)
+
+        req_keys = {
+            "id",
+            "sec_idx",
+            "heading",
+            "severity",
+            "kind",
+            "title",
+            "detail",
+            "suggested_note",
+            "excerpt",
+        }
+        sev_rank = {"high": 0, "medium": 1, "low": 2}
+        ranks = []
+        for s in suggestions:
+            self.assertTrue(req_keys.issubset(s.keys()), s)
+            self.assertIn(s["severity"], sev_rank)
+            self.assertTrue(s["suggested_note"])
+            ranks.append(sev_rank[s["severity"]])
+        self.assertEqual(ranks, sorted(ranks))
+
+        # inspect_document attaches doc-level and per-section suggestions + non-100 voice directness
+        insp = inspect_document(doc)
+        self.assertIn("suggestions", insp)
+        self.assertGreater(len(insp["suggestions"]), 0)
+        self.assertLess(insp["voice_directness"], 95.0)
+        self.assertEqual(len(insp["sections"]), 3)
+        self.assertTrue(any(s["kind"] == "long_sentences" for s in insp["sections"][0]["suggestions"]))
+        self.assertTrue(any(s["kind"] == "dense_paragraphs" for s in insp["sections"][1]["suggestions"]))
+        self.assertTrue(any(s["kind"] == "bullet_heavy" for s in insp["sections"][2]["suggestions"]))
+
+    def test_sentence_splitter_handles_abbreviations_versions_decimals_and_paths(self) -> None:
+        # 37-word single sentence containing e.g. (with space), i.e. (with comma), v1.0, 0.95, and serving/signals.py
+        text = (
+            "The router loads config from serving/signals.py using e.g. v1.0 thresholds at 0.95 (i.e., "
+            "strict verification mode with regional fallback rules) and validates every section payload "
+            "carefully before routing requests across regional worker pools during sustained peak traffic windows."
+        )
+        craft = analyze_prose_craft(text)
+        self.assertEqual(craft["long_sentences"]["count"], 1)
+        self.assertGreater(craft["long_sentences"]["max_words"], 32)
+
+    def test_scorecard_tightening_slop_free_doc_boosts_voice_directness(self) -> None:
+        # 0 slop, but 8 long sentences (>32w) & 5 wordy phrases -> scores ~77/100 before tightening
+        long_sent = (
+            "When regional gateways detect stale routing metadata during sustained traffic spikes, workers pause "
+            "local cache evictions while background synchronization loops fetch fresh policy versions from the "
+            "primary control plane before safely resuming normal tenant request traffic."
+        )
+        before = (
+            "# Cache Sync\n\n"
+            + "\n\n".join([long_sent] * 8)
+            + "\n\n"
+            "In order to avoid overload, the worker makes use of backoff. "
+            "At this point in time, requests are handled by the edge proxy due to the fact that "
+            "local caches have the ability to replay snapshots.\n"
+        )
+        after = (
+            "# Cache Sync\n\n"
+            "Gateways pause local evictions during stale-metadata spikes while background sync fetches fresh policies.\n\n"
+            "The worker uses backoff to prevent overload. The edge proxy handles requests because local caches replay snapshots.\n"
+        )
+        sc = compute_scorecard(before, after)
+        by_id = {m["id"]: m for m in sc["metrics"]}
+        # Before: 0 slop, yet Voice Directness reflects tightness (~70-82, not flat 100!)
+        self.assertEqual(by_id["prose_slop_score"]["before"], 0.0)
+        self.assertGreater(by_id["voice_directness"]["before"], 65.0)
+        self.assertLess(by_id["voice_directness"]["before"], 85.0)
+        self.assertEqual(by_id["voice_directness"]["after"], 100.0)
+        self.assertEqual(by_id["voice_directness"]["status"], "improved")
+        self.assertEqual(by_id["long_sentences"]["before"], 8)
+        self.assertEqual(by_id["long_sentences"]["after"], 0)
+        self.assertEqual(by_id["wordy_phrases"]["before"], 5)
+        self.assertEqual(by_id["wordy_phrases"]["after"], 0)
+        self.assertEqual(by_id["passive_voice"]["before"], 1)
+        self.assertEqual(by_id["passive_voice"]["after"], 0)
+        self.assertEqual(sc["remaining_suggestions"], [])
+        self.assertNotIn("S_ai", json.dumps(sc))
+
+
+class TestVoiceMemoryAndInjection(unittest.TestCase):
+    def test_resolve_voice_path_all_platforms_env_and_repo_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            fake_repo = Path(tmp) / "repo"
+            fake_repo.mkdir()
+
+            base_env = {
+                "READOUT_VOICE_PATH": "",
+                "READOUT_DATA_DIR": "",
+                "DOC_POLISH_DATA_DIR": "",
+                "ANTIGRAVITY_LS_ADDRESS": "",
+                "CLAUDE_CODE": "",
+                "CURSOR_TRACE_ID": "",
+                "CODEX_HOME": "",
+            }
+
+            with mock.patch("serving.voice_memory.Path.home", return_value=fake_home):
+                with mock.patch.dict(os.environ, base_env, clear=False):
+                    # Explicit platforms
+                    r_ag = resolve_voice_path(platform="antigravity", cwd=fake_repo)
+                    self.assertEqual(r_ag["platform"], "antigravity")
+                    self.assertEqual(r_ag["path"], str(fake_home / ".gemini" / "antigravity" / "readout" / "voice.md"))
+
+                    r_cl = resolve_voice_path(platform="claude", cwd=fake_repo)
+                    self.assertEqual(r_cl["platform"], "claude")
+                    self.assertEqual(r_cl["path"], str(fake_home / ".claude" / "readout" / "voice.md"))
+
+                    r_cu = resolve_voice_path(platform="cursor", cwd=fake_repo)
+                    self.assertEqual(r_cu["platform"], "cursor")
+                    self.assertEqual(r_cu["path"], str(fake_home / ".cursor" / "readout" / "voice.md"))
+
+                    r_cx = resolve_voice_path(platform="codex", cwd=fake_repo)
+                    self.assertEqual(r_cx["platform"], "codex")
+                    self.assertEqual(r_cx["path"], str(fake_home / ".codex" / "readout" / "voice.md"))
+
+                    # Fallback when no platform home dir exists
+                    r_fb = resolve_voice_path(cwd=fake_repo)
+                    self.assertEqual(r_fb["platform"], "generic")
+                    self.assertEqual(r_fb["path"], str(fake_home / ".config" / "readout" / "voice.md"))
+
+                # Env auto-detection
+                with mock.patch.dict(os.environ, {**base_env, "CLAUDE_CODE": "1"}, clear=False):
+                    self.assertEqual(resolve_voice_path(cwd=fake_repo)["platform"], "claude")
+                with mock.patch.dict(os.environ, {**base_env, "CURSOR_TRACE_ID": "abc"}, clear=False):
+                    self.assertEqual(resolve_voice_path(cwd=fake_repo)["platform"], "cursor")
+                with mock.patch.dict(os.environ, {**base_env, "CODEX_HOME": "/tmp/cx"}, clear=False):
+                    self.assertEqual(resolve_voice_path(cwd=fake_repo)["platform"], "codex")
+                with mock.patch.dict(os.environ, {**base_env, "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9"}, clear=False):
+                    self.assertEqual(resolve_voice_path(cwd=fake_repo)["platform"], "antigravity")
+
+                # READOUT_DATA_DIR priority (gemini vs generic plugin)
+                ag_data = Path(tmp) / ".gemini" / "antigravity" / "readout"
+                with mock.patch.dict(os.environ, {**base_env, "READOUT_DATA_DIR": str(ag_data)}, clear=False):
+                    r_dd_ag = resolve_voice_path(cwd=fake_repo)
+                    self.assertEqual(r_dd_ag["platform"], "antigravity")
+                    self.assertEqual(r_dd_ag["path"], str(ag_data / "voice.md"))
+
+                plug_data = Path(tmp) / "plugin_data"
+                with mock.patch.dict(os.environ, {**base_env, "READOUT_DATA_DIR": str(plug_data)}, clear=False):
+                    r_dd_pl = resolve_voice_path(cwd=fake_repo)
+                    self.assertEqual(r_dd_pl["platform"], "plugin")
+                    self.assertEqual(r_dd_pl["path"], str(plug_data / "voice.md"))
+
+                # READOUT_VOICE_PATH highest priority
+                custom_voice = Path(tmp) / "custom" / "my_voice.md"
+                with mock.patch.dict(
+                    os.environ,
+                    {**base_env, "READOUT_DATA_DIR": str(plug_data), "READOUT_VOICE_PATH": str(custom_voice)},
+                    clear=False,
+                ):
+                    r_custom = resolve_voice_path(cwd=fake_repo)
+                    self.assertEqual(r_custom["platform"], "custom")
+                    self.assertEqual(r_custom["path"], str(custom_voice))
+
+                    # Optional repo-local .readout/voice.md override detection
+                    repo_voice = fake_repo / ".readout" / "voice.md"
+                    repo_voice.parent.mkdir(parents=True, exist_ok=True)
+                    repo_voice.write_text(
+                        "# Repo Voice\n\n## Core Voice Preferences\n- Use RFC 2119 verbs sparingly.\n",
+                        encoding="utf8",
+                    )
+                    r_with_repo = resolve_voice_path(cwd=fake_repo)
+                    self.assertEqual(r_with_repo["repo_override_path"], str(repo_voice))
+                    prof = get_voice_profile(cwd=fake_repo)
+                    self.assertIn("Use RFC 2119 verbs sparingly.", prof["prompt_summary"])
+
+    def test_record_dedup_save_markdown_and_prompt_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            voice_file = Path(tmp) / "voice.md"
+            with mock.patch.dict(os.environ, {"READOUT_VOICE_PATH": str(voice_file)}, clear=False):
+                # Initially missing -> empty prompt summary
+                initial = get_voice_profile()
+                self.assertFalse(initial["exists"])
+                self.assertEqual(initial["prompt_summary"], "")
+
+                # Record preferences + deduplicate case-insensitively
+                p1 = record_voice_preference(
+                    note="Lead every section with the engineering decision.",
+                    category="preference",
+                    chosen_take="crisp",
+                )
+                self.assertTrue(p1["exists"])
+                self.assertTrue(voice_file.is_file())
+                self.assertEqual(p1["preferences"], ["Lead every section with the engineering decision."])
+                self.assertEqual(p1["take_stats"], {"crisp": 1, "steady": 0})
+
+                p2 = record_voice_preference(
+                    note="  lead EVERY section with the engineering decision. ",
+                    category="preference",
+                    chosen_take="crisp",
+                )
+                self.assertEqual(len(p2["preferences"]), 1)
+                self.assertEqual(p2["take_stats"], {"crisp": 2, "steady": 0})
+
+                p3 = record_voice_preference(
+                    note="Avoid passive voice in API specs.",
+                    category="avoid",
+                    audience="staff infrastructure engineers",
+                    chosen_take="crisp",
+                )
+                self.assertIn("Avoid passive voice in API specs.", p3["avoid"])
+                self.assertEqual(p3["default_audience"], "staff infrastructure engineers")
+                self.assertEqual(p3["take_stats"], {"crisp": 3, "steady": 0})
+                self.assertEqual(p3["preferred_take"], "Crisp Rewrite")
+
+                summary = extract_prompt_memory(p3)
+                self.assertIn("Lead every section with the engineering decision.", summary)
+                self.assertIn("Avoid: Avoid passive voice in API specs.", summary)
+                self.assertIn("staff infrastructure engineers", summary)
+
+                # Prompt builders inject ## Author Voice Profile cleanly
+                sel_prompt = build_selection_prompt(
+                    "Rough sentence.",
+                    voice_profile_text=summary,
+                )
+                self.assertIn("## Author Voice Profile (Persistent Preferences)", sel_prompt)
+                self.assertIn("Lead every section with the engineering decision.", sel_prompt)
+
+                doc_prompt = build_grounded_prompt(
+                    "# RFC\n\n## Goals\n\nRough text.",
+                    voice_profile_text=summary,
+                )
+                self.assertIn("## Author Voice Profile (Persistent Preferences)", doc_prompt)
+
+                # Engine automatically injects voice.md into polish_selection unless disabled,
+                # and persists new guidance when remember_preference=True
+                captured_prompts: list[str] = []
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    body = json.loads(request.content.decode("utf8"))
+                    captured_prompts.append(body["messages"][0]["content"])
+                    return httpx.Response(200, json={"choices": [{"message": {"content": "Tight rewrite."}}]})
+
+                engine = ReadoutEngine(
+                    backend="oai",
+                    oai_base_url="https://mock.tinker.test/v1",
+                    http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+                )
+                engine.polish_selection(
+                    "In order to test memory, run this.",
+                    user_guidance="Keep numbers exact.",
+                    mode="ai_deslop",
+                    use_voice_profile=True,
+                    remember_preference=True,
+                    api_key="k",
+                )
+                self.assertEqual(len(captured_prompts), 1)
+                self.assertIn("## Author Voice Profile (Persistent Preferences)", captured_prompts[0])
+                self.assertIn("Lead every section with the engineering decision.", captured_prompts[0])
+
+                # Newly remembered preference is saved in voice.md for future sessions
+                reloaded = get_voice_profile()
+                self.assertIn("Keep numbers exact.", reloaded["preferences"])
+
+                # Disabling use_voice_profile omits the profile block
+                engine.polish_selection(
+                    "In order to test memory, run this.",
+                    mode="ai_deslop",
+                    use_voice_profile=False,
+                    api_key="k",
+                )
+                self.assertNotIn("## Author Voice Profile (Persistent Preferences)", captured_prompts[1])
+
+                # save_voice_markdown writes human-edited raw markdown directly
+                edited = save_voice_markdown(
+                    "# Readout Voice & Style Memory\n\n"
+                    "## Core Voice Preferences\n- Crisp, direct prose.\n\n"
+                    "## Always Preserve\n- Exact metric names.\n\n"
+                    "## Avoid\n- Marketing superlatives.\n"
+                )
+                self.assertEqual(edited["preferences"], ["Crisp, direct prose."])
+                self.assertEqual(edited["preserve"], ["Exact metric names."])
+                self.assertEqual(edited["avoid"], ["Marketing superlatives."])
+
+    def test_rest_voice_endpoints_and_cli_voice_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            voice_file = Path(tmp) / "voice.md"
+            with mock.patch.dict(os.environ, {"READOUT_VOICE_PATH": str(voice_file)}, clear=False):
+                # REST GET/POST /api/voice
+                app = create_app(draft_store=DraftStore())
+                with TestClient(app) as client:
+                    r_get0 = client.get("/api/voice")
+                    self.assertEqual(r_get0.status_code, 200)
+                    self.assertFalse(r_get0.json()["exists"])
+                    self.assertEqual(r_get0.json()["path"], str(voice_file))
+
+                    r_post1 = client.post(
+                        "/api/voice",
+                        json={"note": "State trade-offs bluntly.", "category": "preference", "chosen_take": "crisp"},
+                    )
+                    self.assertEqual(r_post1.status_code, 200)
+                    p1 = r_post1.json()
+                    self.assertTrue(p1["exists"])
+                    self.assertIn("State trade-offs bluntly.", p1["preferences"])
+                    self.assertEqual(p1["take_stats"]["crisp"], 1)
+
+                    r_post2 = client.post(
+                        "/api/voice",
+                        json={
+                            "raw_markdown": (
+                                "# Readout Voice & Style Memory\n\n"
+                                "## Core Voice Preferences\n- Short active sentences.\n"
+                            )
+                        },
+                    )
+                    self.assertEqual(r_post2.status_code, 200)
+                    self.assertEqual(r_post2.json()["preferences"], ["Short active sentences."])
+
+                # CLI `readout voice --path`, `--add`, `--show --json`
+                buf_path = io.StringIO()
+                with redirect_stdout(buf_path):
+                    rc_path = cli_main(["voice", "--path"])
+                self.assertEqual(rc_path, 0)
+                self.assertEqual(buf_path.getvalue().strip(), str(voice_file))
+
+                buf_add = io.StringIO()
+                with redirect_stdout(buf_add):
+                    rc_add = cli_main(["voice", "--add", "Keep tables untouched.", "--category", "preserve", "--json"])
+                self.assertEqual(rc_add, 0)
+                added = json.loads(buf_add.getvalue())
+                self.assertIn("Keep tables untouched.", added["preserve"])
+
+                buf_show = io.StringIO()
+                with redirect_stdout(buf_show):
+                    rc_show = cli_main(["voice", "--show"])
+                self.assertEqual(rc_show, 0)
+                self.assertIn("Keep tables untouched.", buf_show.getvalue())
 
 
 if __name__ == "__main__":

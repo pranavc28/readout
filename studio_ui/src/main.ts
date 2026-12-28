@@ -18,7 +18,6 @@ import {
   type IndexedSection,
   type ParsedDocument,
 } from "./markdown";
-import { FALLBACK_SAMPLE_RFC } from "./sample";
 import type {
   ActiveSelection,
   AdapterId,
@@ -34,9 +33,13 @@ import type {
   SelectionPolishMode,
   SessionStats,
   StatusResult,
+  SuggestionSeverity,
   ThemeMode,
+  TighteningSuggestion,
   UndoSnapshot,
   ViewMode,
+  VoiceProfile,
+  VoiceRuleCategory,
 } from "./types";
 
 const TASTE_PRESETS = [
@@ -63,7 +66,6 @@ const EDITORIAL_MODE_META: Record<
     shortLabel: string;
     subtitle: string;
     hotkey: "1" | "2";
-    checkpoint: string;
   }
 > = {
   ai_deslop: {
@@ -71,29 +73,45 @@ const EDITORIAL_MODE_META: Record<
     shortLabel: "Crisp",
     subtitle: "Cuts filler, hedging, and bullet soup for direct voice",
     hotkey: "1",
-    checkpoint: "ai_deslop_rpo",
   },
   v3_champion: {
     label: "Steady Edit",
     shortLabel: "Steady",
     subtitle: "Refines flow and clarity while keeping your structure intact",
     hotkey: "2",
-    checkpoint: "v3_champion_rpo",
   },
 };
 
 const HIDDEN_INTERNAL_METRIC_IDS = new Set(["s_ai", "s_rfc", "s_adj", "s_ai_adj", "ai_signal"]);
 
+const SEVERITY_ORDER: Record<SuggestionSeverity, number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
+
+const SEVERITY_LABELS: Record<SuggestionSeverity, string> = {
+  high: "High",
+  medium: "Medium",
+  low: "Low",
+};
+
 type CandidateViewMode = "diff" | "clean";
-type InspectorTab = "selection" | "document";
+type InspectorTab = "suggestions" | "selection" | "document" | "voice";
 type NarrowPane = "canvas" | "inspector";
 type SectionPick = AdapterId | "original";
+type VoiceEditorMode = "rules" | "raw";
+
+interface EnrichedSuggestion extends TighteningSuggestion {
+  isAgent?: boolean;
+}
 
 interface ReadoutState {
   title: string;
   markdown: string;
   baselineMarkdown: string;
   draftId: string | undefined;
+  emptyCanvasActive: boolean;
   viewMode: ViewMode;
   inspectorTab: InspectorTab;
   narrowPane: NarrowPane;
@@ -103,11 +121,26 @@ interface ReadoutState {
   statusError: string | null;
   inspection: InspectResult | null;
   inspectLoading: boolean;
+  agentSuggestions: TighteningSuggestion[];
+  flashedSuggestionSecIdx: number | null;
+  hasAutoFocusedSuggestions: boolean;
+
+  voiceProfile: VoiceProfile | null;
+  voiceLoading: boolean;
+  voiceSaving: boolean;
+  voiceError: string | null;
+  voiceEditorMode: VoiceEditorMode;
+  voiceNewRuleKind: Exclude<VoiceRuleCategory, "taste_note">;
+  voiceNewRuleText: string;
+  voiceRawDraft: string;
+  useVoiceProfile: boolean;
+  saveNoteToVoice: boolean;
 
   selection: ActiveSelection | null;
   userGuidance: string;
   selectedPresets: Set<string>;
   audience: string;
+  audienceTouchedByUser: boolean;
   selectionMode: SelectionPolishMode;
   includeContext: boolean;
 
@@ -174,6 +207,61 @@ function deriveVoiceScore(insp: InspectResult): number {
   return Math.max(0, Math.min(100, Math.round(100 / (1 + 0.55 * Math.max(0, slop)))));
 }
 
+function countVoiceRules(vp: VoiceProfile | null): number {
+  if (!vp) return 0;
+  return (
+    (vp.preferences?.length ?? 0) +
+    (vp.avoid?.length ?? 0) +
+    (vp.preserve?.length ?? 0) +
+    (vp.taste_notes?.length ?? 0)
+  );
+}
+
+function formatPlatformLabel(platform: string): string {
+  switch ((platform || "").toLowerCase()) {
+    case "antigravity":
+      return "Antigravity";
+    case "claude":
+      return "Claude";
+    case "cursor":
+      return "Cursor";
+    case "codex":
+      return "Codex";
+    case "custom":
+      return "Custom Path";
+    case "plugin":
+      return "Plugin Data";
+    default:
+      return "Local";
+  }
+}
+
+function removeBulletLineFromVoiceMarkdown(markdown: string, ruleText: string): string {
+  const normTarget = ruleText.trim().toLowerCase().replace(/\s+/g, " ");
+  const lines = normalizeNewlines(markdown).split("\n");
+  let removed = false;
+  const kept = lines.filter((line) => {
+    if (removed) return true;
+    const m = line.match(/^\s*[-*]\s+(.+?)\s*$/);
+    if (m) {
+      const normItem = m[1].trim().toLowerCase().replace(/\s+/g, " ");
+      if (normItem === normTarget) {
+        removed = true;
+        return false;
+      }
+    }
+    return true;
+  });
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+}
+
+function isMultiLineDocumentPaste(pasted: string): boolean {
+  const normalized = normalizeNewlines(pasted).trim();
+  if (!normalized.includes("\n")) return false;
+  const nonEmptyLines = normalized.split("\n").filter((ln) => ln.trim().length > 0);
+  return nonEmptyLines.length >= 2;
+}
+
 class ReadoutApp {
   private root: HTMLElement;
   private bridge: ReadoutBridge;
@@ -184,8 +272,15 @@ class ReadoutApp {
   private toolbarEl!: HTMLElement;
   private mobileTabsEl!: HTMLElement;
   private workspaceEl!: HTMLElement;
+  private canvasPaneEl!: HTMLElement;
   private readoutBarEl!: HTMLElement;
   private canvasBodyEl!: HTMLElement;
+  private emptyCanvasStageEl!: HTMLElement;
+  private emptyCanvasTextareaEl!: HTMLTextAreaElement;
+  private emptySwitchBtnEl!: HTMLButtonElement;
+  private emptyStartBtnEl!: HTMLButtonElement;
+  private emptyWordHintEl!: HTMLElement;
+  private fileInputEl!: HTMLInputElement;
   private renderedScrollEl!: HTMLElement;
   private renderedPaperEl!: HTMLElement;
   private markdownWrapEl!: HTMLElement;
@@ -202,19 +297,20 @@ class ReadoutApp {
   private inspectDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private elapsedTimerInterval: ReturnType<typeof setInterval> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private flashTimer: ReturnType<typeof setTimeout> | null = null;
   private inspectRequestSeq = 0;
 
   constructor(root: HTMLElement) {
     this.root = root;
-    const initialMd = normalizeNewlines(FALLBACK_SAMPLE_RFC.markdown);
 
     this.state = {
-      title: FALLBACK_SAMPLE_RFC.title ?? extractDocTitle(initialMd),
-      markdown: initialMd,
-      baselineMarkdown: initialMd,
+      title: "Untitled Draft",
+      markdown: "",
+      baselineMarkdown: "",
       draftId: undefined,
+      emptyCanvasActive: true,
       viewMode: "rendered",
-      inspectorTab: "selection",
+      inspectorTab: "suggestions",
       narrowPane: "canvas",
       theme: "light",
 
@@ -222,11 +318,26 @@ class ReadoutApp {
       statusError: null,
       inspection: null,
       inspectLoading: false,
+      agentSuggestions: [],
+      flashedSuggestionSecIdx: null,
+      hasAutoFocusedSuggestions: false,
+
+      voiceProfile: null,
+      voiceLoading: false,
+      voiceSaving: false,
+      voiceError: null,
+      voiceEditorMode: "rules",
+      voiceNewRuleKind: "preference",
+      voiceNewRuleText: "",
+      voiceRawDraft: "",
+      useVoiceProfile: true,
+      saveNoteToVoice: false,
 
       selection: null,
       userGuidance: "",
       selectedPresets: new Set<string>(),
       audience: AUDIENCE_OPTIONS[0],
+      audienceTouchedByUser: false,
       selectionMode: "best_of_2",
       includeContext: true,
 
@@ -263,7 +374,7 @@ class ReadoutApp {
       toastText: null,
     };
 
-    this.parsed = parseMarkdownDocument(this.state.markdown);
+    this.parsed = parseMarkdownDocument("");
 
     this.bridge = new ReadoutBridge({
       onOpenPayload: (payload) => this.handleOpenPayload(payload),
@@ -280,25 +391,16 @@ class ReadoutApp {
     this.bindGlobalEvents();
     this.renderAll();
 
-    const mode = await this.bridge.init();
+    await this.bridge.init();
     this.state.theme = this.bridge.getSavedTheme();
 
-    await this.refreshStatus();
-
-    if (mode === "web") {
-      try {
-        const sample = await this.bridge.getSample();
-        if (sample.markdown && this.state.undoStack.length === 0 && this.state.sessionStats.editsAccepted === 0) {
-          this.loadDocument(sample.markdown, sample.title, sample.draft_id, false, true);
-        }
-      } catch {
-        // Keep bundled fallback sample
-      }
-    }
+    await Promise.all([this.refreshStatus(), this.refreshVoiceProfile()]);
 
     this.renderToolbar();
     this.renderInspector();
-    void this.runInspectNow();
+    if (this.state.markdown.trim()) {
+      void this.runInspectNow();
+    }
   }
 
   private buildShellDom(): void {
@@ -315,8 +417,8 @@ class ReadoutApp {
     this.workspaceEl.dataset.activePane = this.state.narrowPane;
 
     // Left Canvas Pane
-    const canvasPane = document.createElement("section");
-    canvasPane.className = "canvas-pane";
+    this.canvasPaneEl = document.createElement("section");
+    this.canvasPaneEl.className = "canvas-pane";
 
     this.readoutBarEl = document.createElement("div");
     this.readoutBarEl.className = "doc-readout-bar";
@@ -324,13 +426,65 @@ class ReadoutApp {
     this.canvasBodyEl = document.createElement("div");
     this.canvasBodyEl.className = "canvas-body";
 
+    // Calm Empty Writing Canvas (shown when launching empty or drafting initial Markdown)
+    this.emptyCanvasStageEl = document.createElement("div");
+    this.emptyCanvasStageEl.className = "empty-canvas-stage";
+    this.emptyCanvasStageEl.innerHTML = `
+      <div class="empty-canvas-card">
+        <div class="empty-canvas-drop-hint">Drop your .md file to open in Readout</div>
+        <div class="empty-canvas-head">
+          <div class="empty-canvas-head-left">
+            <span class="empty-canvas-eyebrow">Draft Canvas</span>
+            <span class="empty-canvas-sub">Paste Markdown or drop a <code>.md</code> file</span>
+          </div>
+          <button type="button" class="btn btn-sm" id="empty-switch-view-btn" style="display:none;">
+            Switch to Highlight View
+          </button>
+        </div>
+        <textarea
+          id="empty-canvas-textarea"
+          class="empty-canvas-textarea"
+          spellcheck="false"
+          placeholder="Paste your Markdown draft here, drop a .md file, or ask your agent to open a document in Readout..."
+        ></textarea>
+        <div class="empty-canvas-foot">
+          <div class="empty-canvas-foot-left">
+            <button type="button" class="btn btn-ghost btn-sm" id="empty-open-file-btn">Open .md file…</button>
+            <span id="empty-word-hint">Multi-line paste auto-switches to Highlight View</span>
+          </div>
+          <div class="empty-canvas-foot-right">
+            <button type="button" class="btn btn-primary btn-sm" id="empty-start-review-btn" style="display:none;">
+              Start Reviewing →
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.emptyCanvasTextareaEl = this.emptyCanvasStageEl.querySelector<HTMLTextAreaElement>(
+      "#empty-canvas-textarea",
+    )!;
+    this.emptySwitchBtnEl = this.emptyCanvasStageEl.querySelector<HTMLButtonElement>(
+      "#empty-switch-view-btn",
+    )!;
+    this.emptyStartBtnEl = this.emptyCanvasStageEl.querySelector<HTMLButtonElement>(
+      "#empty-start-review-btn",
+    )!;
+    this.emptyWordHintEl = this.emptyCanvasStageEl.querySelector<HTMLElement>("#empty-word-hint")!;
+
+    this.fileInputEl = document.createElement("input");
+    this.fileInputEl.type = "file";
+    this.fileInputEl.accept = ".md,.markdown,.txt,text/markdown,text/plain";
+    this.fileInputEl.style.display = "none";
+
     this.markdownWrapEl = document.createElement("div");
     this.markdownWrapEl.className = "canvas-markdown-wrap";
 
     this.markdownEditorEl = document.createElement("textarea");
     this.markdownEditorEl.className = "markdown-editor";
     this.markdownEditorEl.spellcheck = false;
-    this.markdownEditorEl.placeholder = "Paste or write Markdown here...";
+    this.markdownEditorEl.placeholder =
+      "Paste your Markdown draft here, drop a .md file, or ask your agent to open a document in Readout...";
     this.markdownEditorEl.value = this.state.markdown;
     this.markdownWrapEl.appendChild(this.markdownEditorEl);
 
@@ -341,15 +495,16 @@ class ReadoutApp {
     this.renderedPaperEl.className = "rendered-paper";
     this.renderedScrollEl.appendChild(this.renderedPaperEl);
 
+    this.canvasBodyEl.appendChild(this.emptyCanvasStageEl);
     this.canvasBodyEl.appendChild(this.markdownWrapEl);
     this.canvasBodyEl.appendChild(this.renderedScrollEl);
 
     this.narrowSelectionBarEl = document.createElement("div");
     this.narrowSelectionBarEl.className = "narrow-selection-bar";
 
-    canvasPane.appendChild(this.readoutBarEl);
-    canvasPane.appendChild(this.canvasBodyEl);
-    canvasPane.appendChild(this.narrowSelectionBarEl);
+    this.canvasPaneEl.appendChild(this.readoutBarEl);
+    this.canvasPaneEl.appendChild(this.canvasBodyEl);
+    this.canvasPaneEl.appendChild(this.narrowSelectionBarEl);
 
     // Right Refine Pane
     const inspectorPane = document.createElement("aside");
@@ -364,7 +519,7 @@ class ReadoutApp {
     inspectorPane.appendChild(this.inspectorTabsEl);
     inspectorPane.appendChild(this.inspectorScrollEl);
 
-    this.workspaceEl.appendChild(canvasPane);
+    this.workspaceEl.appendChild(this.canvasPaneEl);
     this.workspaceEl.appendChild(inspectorPane);
 
     this.floatingPillHostEl = document.createElement("div");
@@ -375,6 +530,7 @@ class ReadoutApp {
     this.root.appendChild(this.toolbarEl);
     this.root.appendChild(this.mobileTabsEl);
     this.root.appendChild(this.workspaceEl);
+    this.root.appendChild(this.fileInputEl);
     this.root.appendChild(this.floatingPillHostEl);
     this.root.appendChild(this.scorecardHostEl);
     this.root.appendChild(this.settingsHostEl);
@@ -382,11 +538,115 @@ class ReadoutApp {
   }
 
   private bindGlobalEvents(): void {
+    // Empty Writing Canvas typing & auto-switch on multi-line paste
+    this.emptyCanvasTextareaEl.addEventListener("input", () => {
+      const next = normalizeNewlines(this.emptyCanvasTextareaEl.value);
+      const hadText = this.state.markdown.trim().length > 0;
+      const hasText = next.trim().length > 0;
+      this.state.markdown = next;
+      if (this.state.sessionStats.editsAccepted === 0) {
+        this.state.baselineMarkdown = next;
+      }
+      this.markdownEditorEl.value = next;
+      this.parsed = parseMarkdownDocument(next);
+      if (hasText) {
+        const extracted = extractDocTitle(next);
+        if (extracted !== "Untitled Document" || this.state.title === "Untitled Draft") {
+          this.state.title = extracted === "Untitled Document" ? "Untitled Draft" : extracted;
+        }
+      }
+      this.updateEmptyCanvasControls();
+      this.renderReadoutBar();
+      if (hadText !== hasText) {
+        this.renderToolbar();
+      }
+    });
+
+    this.emptyCanvasTextareaEl.addEventListener("paste", (ev) => {
+      const pasted = ev.clipboardData?.getData("text/plain") ?? "";
+      const prevTrimmed = this.emptyCanvasTextareaEl.value.trim();
+      if (isMultiLineDocumentPaste(pasted) && prevTrimmed.length < 24) {
+        requestAnimationFrame(() => {
+          const next = normalizeNewlines(this.emptyCanvasTextareaEl.value);
+          if (next.trim()) {
+            this.state.markdown = next;
+            this.state.baselineMarkdown = next;
+            this.state.sessionStats = { editsAccepted: 0, crispPicks: 0, steadyPicks: 0 };
+            this.markdownEditorEl.value = next;
+            this.exitEmptyCanvasToHighlightView(true);
+          }
+        });
+      }
+    });
+
+    this.emptySwitchBtnEl.addEventListener("click", () => {
+      this.exitEmptyCanvasToHighlightView(false);
+    });
+
+    this.emptyStartBtnEl.addEventListener("click", () => {
+      this.exitEmptyCanvasToHighlightView(false);
+    });
+
+    this.emptyCanvasStageEl
+      .querySelector("#empty-open-file-btn")
+      ?.addEventListener("click", () => {
+        this.fileInputEl.value = "";
+        this.fileInputEl.click();
+      });
+
+    this.fileInputEl.addEventListener("change", () => {
+      const file = this.fileInputEl.files?.[0];
+      if (file) {
+        void this.handleDroppedOrSelectedFile(file);
+      }
+    });
+
+    // Drag-and-drop .md file support across the entire left canvas pane
+    let dragDepth = 0;
+    const isFileDrag = (ev: DragEvent): boolean =>
+      Boolean(ev.dataTransfer && Array.from(ev.dataTransfer.types).includes("Files"));
+
+    this.canvasPaneEl.addEventListener("dragenter", (ev) => {
+      if (!isFileDrag(ev)) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      this.emptyCanvasStageEl.classList.add("is-dragover");
+    });
+
+    this.canvasPaneEl.addEventListener("dragover", (ev) => {
+      if (!isFileDrag(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) {
+        ev.dataTransfer.dropEffect = "copy";
+      }
+    });
+
+    this.canvasPaneEl.addEventListener("dragleave", (ev) => {
+      if (!isFileDrag(ev)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) {
+        this.emptyCanvasStageEl.classList.remove("is-dragover");
+      }
+    });
+
+    this.canvasPaneEl.addEventListener("drop", (ev) => {
+      if (!isFileDrag(ev)) return;
+      ev.preventDefault();
+      dragDepth = 0;
+      this.emptyCanvasStageEl.classList.remove("is-dragover");
+      const file = ev.dataTransfer?.files?.[0];
+      if (file) {
+        void this.handleDroppedOrSelectedFile(file);
+      }
+    });
+
     // Markdown editor live editing
     this.markdownEditorEl.addEventListener("input", () => {
       const next = normalizeNewlines(this.markdownEditorEl.value);
+      const hadText = this.state.markdown.trim().length > 0;
+      const hasText = next.trim().length > 0;
       this.state.markdown = next;
-      // Keep baseline synced while user is pasting or preparing their initial draft
+      this.emptyCanvasTextareaEl.value = next;
       if (this.state.sessionStats.editsAccepted === 0) {
         this.state.baselineMarkdown = next;
       }
@@ -397,8 +657,19 @@ class ReadoutApp {
       if (this.state.viewMode === "split") {
         this.renderCanvasPaper();
       }
+      if (!hasText) {
+        this.state.inspection = null;
+        this.state.agentSuggestions = [];
+      }
+      if (hadText !== hasText) {
+        this.renderToolbar();
+      }
       this.renderReadoutBar();
-      this.scheduleInspect();
+      if (hasText) {
+        this.scheduleInspect();
+      } else {
+        this.renderInspector();
+      }
     });
 
     // Detect pasting a brand-new document into the Markdown editor to reset baseline
@@ -413,6 +684,8 @@ class ReadoutApp {
           const next = normalizeNewlines(this.markdownEditorEl.value);
           this.state.baselineMarkdown = next;
           this.state.sessionStats = { editsAccepted: 0, crispPicks: 0, steadyPicks: 0 };
+          this.state.agentSuggestions = [];
+          this.state.hasAutoFocusedSuggestions = false;
           this.state.title = extractDocTitle(next);
           this.renderToolbar();
           this.renderReadoutBar();
@@ -507,7 +780,6 @@ class ReadoutApp {
         tag === "select" ||
         Boolean(activeEl?.isContentEditable);
 
-      // Escape always closes active modal/popover first, else clears active selection
       if (ev.key === "Escape") {
         if (this.state.scorecardOpen) {
           ev.preventDefault();
@@ -533,12 +805,10 @@ class ReadoutApp {
         }
       }
 
-      // Skip all other shortcuts when modals are open or focus is in a form field
       if (this.state.scorecardOpen || this.state.settingsOpen || isEditingField) {
         return;
       }
 
-      // Undo shortcut (Cmd/Ctrl+Z)
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z" && !ev.shiftKey) {
         if (this.state.undoStack.length > 0) {
           ev.preventDefault();
@@ -551,7 +821,6 @@ class ReadoutApp {
         return;
       }
 
-      // Candidate comparison hotkeys: 1 (Crisp Rewrite), 2 (Steady Edit), D (Diff/Clean toggle)
       const lowerKey = ev.key.toLowerCase();
 
       if (this.state.inspectorTab === "selection" && this.state.selectionResult) {
@@ -601,6 +870,62 @@ class ReadoutApp {
   }
 
   // ========================================================================
+  // Empty Writing Canvas & File Drop Transitions
+  // ========================================================================
+
+  private isShowingEmptyCanvas(): boolean {
+    return (
+      this.state.emptyCanvasActive ||
+      (!this.state.markdown.trim() && this.state.viewMode === "rendered")
+    );
+  }
+
+  private updateEmptyCanvasControls(): void {
+    const hasText = this.state.markdown.trim().length > 0;
+    const words = countWords(this.state.markdown);
+    this.emptySwitchBtnEl.style.display = hasText ? "inline-flex" : "none";
+    this.emptyStartBtnEl.style.display = hasText ? "inline-flex" : "none";
+    this.emptyWordHintEl.textContent = hasText
+      ? `${words.toLocaleString()} word${words === 1 ? "" : "s"} ready to review`
+      : "Multi-line paste auto-switches to Highlight View";
+  }
+
+  private exitEmptyCanvasToHighlightView(autoSwitched: boolean): void {
+    const text = normalizeNewlines(this.state.markdown);
+    if (!text.trim()) return;
+    this.state.emptyCanvasActive = false;
+    this.state.viewMode = "rendered";
+    this.state.baselineMarkdown = text;
+    this.state.title = extractDocTitle(text);
+    this.state.hasAutoFocusedSuggestions = false;
+    this.parsed = parseMarkdownDocument(text);
+    this.markdownEditorEl.value = text;
+    this.renderAll();
+    void this.runInspectNow();
+    if (autoSwitched) {
+      this.showToast("Switched to Highlight View — ready to review");
+    }
+  }
+
+  private async handleDroppedOrSelectedFile(file: File): Promise<void> {
+    try {
+      const content = await file.text();
+      if (!content.trim()) {
+        this.showToast(`"${file.name}" is empty`);
+        return;
+      }
+      const extracted = extractDocTitle(content);
+      const fallbackName = file.name.replace(/\.(md|markdown|txt)$/i, "") || "Untitled Draft";
+      const title = extracted !== "Untitled Document" ? extracted : fallbackName;
+      const hadExisting = this.state.markdown.trim().length > 0;
+      this.loadDocument(content, title, undefined, hadExisting, true);
+      this.showToast(`Opened ${file.name}`);
+    } catch (err) {
+      this.showToast(`Unable to read file: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // ========================================================================
   // MCP Tool Input / Result Handlers
   // ========================================================================
 
@@ -621,16 +946,35 @@ class ReadoutApp {
       this.state.status = payload.status;
       this.state.statusError = null;
     }
-    if (typeof payload.markdown === "string" && payload.markdown.trim()) {
-      this.loadDocument(payload.markdown, payload.title, payload.draft_id, false, true);
-    } else {
-      if (payload.title) this.state.title = payload.title;
-      if (payload.draft_id) this.state.draftId = payload.draft_id;
+    if (payload.voice_profile) {
+      this.applyVoiceProfileState(payload.voice_profile);
     }
+    const incomingAgentSuggestions = Array.isArray(payload.agent_suggestions)
+      ? payload.agent_suggestions
+      : [];
+
+    if (typeof payload.markdown === "string" && payload.markdown.trim()) {
+      this.loadDocument(
+        payload.markdown,
+        payload.title,
+        payload.draft_id,
+        false,
+        true,
+        incomingAgentSuggestions,
+        Boolean(payload.inspection),
+      );
+    } else {
+      this.state.agentSuggestions = incomingAgentSuggestions;
+      if (payload.title && payload.title.trim()) this.state.title = payload.title.trim();
+      if (payload.draft_id) this.state.draftId = payload.draft_id;
+      if (!this.state.markdown.trim()) {
+        this.state.emptyCanvasActive = true;
+      }
+    }
+
     if (payload.inspection) {
       this.state.inspection = payload.inspection;
-    } else if (payload.markdown) {
-      void this.runInspectNow();
+      this.maybeAutoFocusSuggestionsTab();
     }
     this.renderAll();
   }
@@ -641,12 +985,18 @@ class ReadoutApp {
     draftId?: string,
     pushUndo = true,
     resetBaseline = true,
+    agentSuggestions: TighteningSuggestion[] = [],
+    skipInspect = false,
   ): void {
     const normalized = normalizeNewlines(markdown);
     if (pushUndo && this.state.markdown !== normalized) {
       this.pushUndo("Before loading document");
     }
     this.state.markdown = normalized;
+    this.state.emptyCanvasActive = !normalized.trim();
+    if (normalized.trim() && this.state.viewMode !== "split" && this.state.viewMode !== "markdown") {
+      this.state.viewMode = "rendered";
+    }
     if (resetBaseline) {
       this.state.baselineMarkdown = normalized;
       this.state.sessionStats = {
@@ -655,9 +1005,13 @@ class ReadoutApp {
         steadyPicks: 0,
       };
       this.state.scorecardResult = null;
+      this.state.hasAutoFocusedSuggestions = false;
     }
-    this.state.title = title?.trim() || extractDocTitle(normalized);
+    const extracted = extractDocTitle(normalized);
+    this.state.title =
+      title?.trim() || (extracted !== "Untitled Document" ? extracted : "Untitled Draft");
     if (draftId !== undefined) this.state.draftId = draftId;
+    this.state.agentSuggestions = [...agentSuggestions];
     this.state.selection = null;
     this.state.selectionResult = null;
     this.state.docResult = null;
@@ -667,8 +1021,355 @@ class ReadoutApp {
     if (this.markdownEditorEl) {
       this.markdownEditorEl.value = normalized;
     }
+    if (this.emptyCanvasTextareaEl) {
+      this.emptyCanvasTextareaEl.value = normalized;
+    }
     this.renderAll();
-    void this.runInspectNow();
+    if (normalized.trim()) {
+      if (!skipInspect) {
+        void this.runInspectNow();
+      }
+    } else {
+      this.state.inspection = null;
+      this.renderReadoutBar();
+      this.renderInspector();
+    }
+  }
+
+  // ========================================================================
+  // Voice Profile State & Persistence (voice.md)
+  // ========================================================================
+
+  private applyVoiceProfileState(vp: VoiceProfile): void {
+    this.state.voiceProfile = vp;
+    this.state.voiceRawDraft = vp.markdown || "";
+    this.state.voiceError = null;
+    if (!this.state.audienceTouchedByUser && vp.default_audience) {
+      this.state.audience = vp.default_audience;
+    }
+  }
+
+  private async refreshVoiceProfile(force = false): Promise<void> {
+    if (!force && this.state.voiceProfile) return;
+    this.state.voiceLoading = true;
+    try {
+      const vp = await this.bridge.getVoiceProfile();
+      this.applyVoiceProfileState(vp);
+    } catch {
+      // Non-fatal in offline preview or older servers without voice memory endpoint
+    } finally {
+      this.state.voiceLoading = false;
+      this.renderToolbar();
+      if (this.state.inspectorTab === "voice" || this.state.inspectorTab === "selection") {
+        this.renderInspector();
+      }
+    }
+  }
+
+  private async saveTasteNoteToVoice(note: string, category: VoiceRuleCategory = "preference"): Promise<boolean> {
+    const clean = note.trim();
+    if (!clean) return false;
+    this.state.voiceSaving = true;
+    this.state.voiceError = null;
+    if (this.state.inspectorTab === "voice") {
+      this.renderInspector();
+    }
+    try {
+      const updated = await this.bridge.updateVoiceProfile({
+        note: clean,
+        category,
+      });
+      this.applyVoiceProfileState(updated);
+      this.renderToolbar();
+      this.renderInspector();
+      return true;
+    } catch (err) {
+      this.state.voiceError = err instanceof Error ? err.message : String(err);
+      this.showToast(`Could not save to voice.md: ${this.state.voiceError}`);
+      if (this.state.inspectorTab === "voice") {
+        this.renderInspector();
+      }
+      return false;
+    } finally {
+      this.state.voiceSaving = false;
+    }
+  }
+
+  private async saveVoiceMarkdownRaw(markdown: string): Promise<void> {
+    if (!markdown.trim()) {
+      this.showToast("voice.md cannot be blank — keep at least a heading");
+      return;
+    }
+    this.state.voiceSaving = true;
+    this.state.voiceError = null;
+    this.renderInspector();
+    try {
+      const updated = await this.bridge.updateVoiceProfile({ raw_markdown: markdown });
+      this.applyVoiceProfileState(updated);
+      this.renderToolbar();
+      this.showToast("Saved voice.md");
+    } catch (err) {
+      this.state.voiceError = err instanceof Error ? err.message : String(err);
+      this.showToast(`Save failed: ${this.state.voiceError}`);
+    } finally {
+      this.state.voiceSaving = false;
+      this.renderInspector();
+    }
+  }
+
+  private async updateVoiceDefaultAudience(audience: string): Promise<void> {
+    this.state.voiceSaving = true;
+    try {
+      const updated = await this.bridge.updateVoiceProfile({ audience });
+      this.applyVoiceProfileState(updated);
+      this.state.audience = audience;
+      this.showToast(`Default audience saved: ${audience}`);
+    } catch (err) {
+      this.showToast(`Could not update audience: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.state.voiceSaving = false;
+      this.renderInspector();
+    }
+  }
+
+  private async removeVoiceRule(ruleText: string): Promise<void> {
+    const vp = this.state.voiceProfile;
+    if (!vp) return;
+    const nextMd = removeBulletLineFromVoiceMarkdown(vp.markdown || "", ruleText);
+    await this.saveVoiceMarkdownRaw(nextMd);
+  }
+
+  private async recordTakeChoiceQuietly(take: "crisp" | "steady"): Promise<void> {
+    if (!this.state.useVoiceProfile) return;
+    try {
+      const updated = await this.bridge.updateVoiceProfile({ chosen_take: take });
+      this.applyVoiceProfileState(updated);
+      if (this.state.inspectorTab === "voice") {
+        this.renderInspector();
+      }
+    } catch {
+      // Quiet learning — never block or interrupt editing
+    }
+  }
+
+  // ========================================================================
+  // Actionable Tightening Suggestions Helpers
+  // ========================================================================
+
+  private getAllSuggestions(): EnrichedSuggestion[] {
+    const out: EnrichedSuggestion[] = [];
+    const seen = new Set<string>();
+
+    const pushUnique = (s: TighteningSuggestion, isAgent = false) => {
+      if (!s || !s.title) return;
+      const key = s.id || `${s.sec_idx ?? "doc"}::${s.kind}::${s.title.toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ ...s, isAgent });
+    };
+
+    for (const s of this.state.agentSuggestions) {
+      pushUnique(s, true);
+    }
+    for (const s of this.state.inspection?.suggestions ?? []) {
+      pushUnique(s, false);
+    }
+    for (const sec of this.state.inspection?.sections ?? []) {
+      for (const s of sec.suggestions ?? []) {
+        pushUnique(
+          {
+            ...s,
+            sec_idx: s.sec_idx !== undefined ? s.sec_idx : sec.sec_idx,
+            heading: s.heading || sec.heading,
+          },
+          false,
+        );
+      }
+    }
+
+    return out;
+  }
+
+  private getSuggestionsForSection(
+    sec: IndexedSection,
+    inspSec?: InspectSection,
+  ): EnrichedSuggestion[] {
+    const all = this.getAllSuggestions();
+    const result: EnrichedSuggestion[] = [];
+    const seen = new Set<string>();
+
+    for (const s of all) {
+      const matchesIdx =
+        s.sec_idx !== null &&
+        (inspSec ? s.sec_idx === inspSec.sec_idx : s.sec_idx === sec.secIdx);
+      const matchesHeading =
+        Boolean(s.heading) && normalizeHeadingKey(s.heading) === sec.normalizedHeading;
+
+      if (matchesIdx || matchesHeading) {
+        const key = s.id || `${s.kind}::${s.title}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          result.push(s);
+        }
+      }
+    }
+
+    return result.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
+  }
+
+  private maybeAutoFocusSuggestionsTab(): void {
+    if (this.state.hasAutoFocusedSuggestions) return;
+    if (
+      this.state.selection ||
+      this.state.docResult ||
+      this.state.polishingSelection ||
+      this.state.polishingDoc ||
+      this.state.inspectorTab === "voice"
+    ) {
+      return;
+    }
+    const suggestions = this.getAllSuggestions();
+    if (suggestions.length > 0) {
+      this.state.inspectorTab = "suggestions";
+      this.state.hasAutoFocusedSuggestions = true;
+    }
+  }
+
+  private jumpToSectionSuggestions(secIdx: number): void {
+    this.state.inspectorTab = "suggestions";
+    this.state.narrowPane = "inspector";
+    this.workspaceEl.dataset.activePane = "inspector";
+    this.state.flashedSuggestionSecIdx = secIdx;
+    this.updateWorkspaceWidthClass();
+    this.renderMobileTabs();
+    this.renderInspector();
+
+    requestAnimationFrame(() => {
+      const groupEl = this.inspectorScrollEl.querySelector<HTMLElement>(
+        `[data-suggestion-group-sec="${secIdx}"]`,
+      );
+      groupEl?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+
+    if (this.flashTimer !== null) clearTimeout(this.flashTimer);
+    this.flashTimer = setTimeout(() => {
+      this.state.flashedSuggestionSecIdx = null;
+      this.inspectorScrollEl
+        .querySelectorAll(".suggestion-card.is-flash")
+        .forEach((el) => el.classList.remove("is-flash"));
+    }, 1800);
+  }
+
+  private highlightAndTightenSuggestion(s: TighteningSuggestion): void {
+    const md = this.state.markdown;
+    if (!md.trim()) return;
+
+    if (this.state.scorecardOpen) {
+      this.state.scorecardOpen = false;
+      this.renderScorecardModal();
+    }
+
+    if (this.state.emptyCanvasActive || this.state.viewMode === "markdown") {
+      this.state.emptyCanvasActive = false;
+      this.state.viewMode = "rendered";
+      this.renderToolbar();
+      this.renderCanvasLayout();
+    }
+
+    // 1. Try matching a ## section by normalized heading or sec_idx
+    let matchedSection: IndexedSection | undefined;
+    const normHeading = s.heading ? normalizeHeadingKey(s.heading) : "";
+    if (normHeading && normHeading !== "document" && normHeading !== "document-wide") {
+      matchedSection = this.parsed.sections.find((sec) => sec.normalizedHeading === normHeading);
+    }
+    if (!matchedSection && s.sec_idx !== null && s.sec_idx >= 0) {
+      matchedSection = this.parsed.sections.find((sec) => sec.secIdx === s.sec_idx);
+      if (!matchedSection && s.sec_idx < this.parsed.sections.length) {
+        matchedSection = this.parsed.sections[s.sec_idx];
+      }
+    }
+
+    let sel: ActiveSelection | null = null;
+    let scrollBlockId: number | undefined;
+
+    if (matchedSection) {
+      sel = createActiveSelection(md, matchedSection.startOffset, matchedSection.endOffset, {
+        granularity: "section",
+        label: `Section: ${matchedSection.heading}`,
+        secIdx: matchedSection.secIdx,
+      });
+      scrollBlockId = matchedSection.headingBlockId;
+    } else if (s.excerpt && s.excerpt.trim().length >= 8) {
+      // 2. Fallback for doc-level suggestion with excerpt: locate matching block/excerpt
+      const needle = s.excerpt.trim().replace(/\.{3,}$/, "").trim();
+      const idx = md.toLowerCase().indexOf(needle.toLowerCase().slice(0, 60));
+      if (idx !== -1) {
+        const block = this.parsed.blocks.find((b) => idx >= b.startOffset && idx <= b.endOffset);
+        if (block) {
+          sel = createActiveSelection(md, block.startOffset, block.endOffset, {
+            granularity: "paragraph",
+            label: s.heading || "Suggested passage",
+            secIdx: block.secIdx,
+            blockId: block.id,
+          });
+          scrollBlockId = block.id;
+        }
+      }
+    }
+
+    if (!sel) {
+      // 3. Fallback: preamble before first ## or entire document
+      if (this.parsed.sections.length > 0 && this.parsed.sections[0].startOffset > 20) {
+        const preambleEnd = this.parsed.sections[0].startOffset;
+        const preambleText = md.slice(0, preambleEnd).trimEnd();
+        sel = createActiveSelection(md, 0, preambleText.length, {
+          granularity: "excerpt",
+          label: "Opening / Preamble",
+        });
+        scrollBlockId = this.parsed.blocks[0]?.id;
+      } else {
+        sel = createActiveSelection(md, 0, md.length, {
+          granularity: this.parsed.sections.length === 1 ? "section" : "excerpt",
+          label: s.heading || this.state.title || "Document",
+        });
+        scrollBlockId = this.parsed.blocks[0]?.id;
+      }
+    }
+
+    if (!sel) return;
+
+    this.state.userGuidance = (s.suggested_note || s.title).trim();
+    this.state.saveNoteToVoice = false;
+    this.state.selectionResult = null;
+    this.state.errorBanner = null;
+    this.state.selection = sel;
+    this.state.floatingPill = null;
+    this.state.inspectorTab = "selection";
+    this.state.narrowPane = "inspector";
+    this.workspaceEl.dataset.activePane = "inspector";
+    this.updateWorkspaceWidthClass();
+
+    this.renderCanvasPaper();
+    this.renderNarrowSelectionBar();
+    this.renderFloatingPill();
+    this.renderInspector();
+    this.renderMobileTabs();
+
+    requestAnimationFrame(() => {
+      if (scrollBlockId !== undefined) {
+        const blockEl = this.renderedPaperEl.querySelector<HTMLElement>(
+          `[data-block-id="${scrollBlockId}"]`,
+        );
+        blockEl?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      this.inspectorScrollEl.scrollTop = 0;
+      const polishBtn = this.inspectorScrollEl.querySelector<HTMLButtonElement>(
+        '[data-action="run-polish-selection"]',
+      );
+      polishBtn?.focus();
+    });
+
+    this.showToast("Section highlighted & note pre-filled — click Polish Highlight");
   }
 
   // ========================================================================
@@ -694,15 +1395,19 @@ class ReadoutApp {
     this.state.markdown = prev.markdown;
     this.state.title = prev.title;
     this.state.sessionStats = { ...prev.sessionStats };
+    this.state.emptyCanvasActive = !prev.markdown.trim();
     this.state.selection = null;
     this.state.selectionResult = null;
     this.state.floatingPill = null;
     this.parsed = parseMarkdownDocument(prev.markdown);
     this.markdownEditorEl.value = prev.markdown;
+    this.emptyCanvasTextareaEl.value = prev.markdown;
     this.renderAll();
-    this.scheduleInspect(120);
+    if (prev.markdown.trim()) {
+      this.scheduleInspect(120);
+      void this.saveDraftQuietly();
+    }
     this.showToast(`Undid edit (${prev.description})`);
-    void this.saveDraftQuietly();
   }
 
   private setActiveSelection(
@@ -718,6 +1423,7 @@ class ReadoutApp {
     if (selection) {
       this.state.inspectorTab = "selection";
     }
+    this.updateWorkspaceWidthClass();
     this.renderCanvasPaper();
     this.renderNarrowSelectionBar();
     this.renderFloatingPill();
@@ -777,6 +1483,15 @@ class ReadoutApp {
   }
 
   private async runInspectNow(): Promise<void> {
+    if (!this.state.markdown.trim()) {
+      this.state.inspection = null;
+      this.state.inspectLoading = false;
+      this.renderReadoutBar();
+      this.renderCanvasPaper();
+      this.renderInspector();
+      return;
+    }
+
     const reqId = ++this.inspectRequestSeq;
     this.state.inspectLoading = true;
     this.renderReadoutBar();
@@ -784,14 +1499,16 @@ class ReadoutApp {
       const result = await this.bridge.inspectDocument(this.state.markdown);
       if (reqId !== this.inspectRequestSeq) return;
       this.state.inspection = result;
+      this.maybeAutoFocusSuggestionsTab();
     } catch {
       if (reqId !== this.inspectRequestSeq) return;
-      // Leave previous inspection or show clean word count gracefully
     } finally {
       if (reqId === this.inspectRequestSeq) {
         this.state.inspectLoading = false;
         this.renderReadoutBar();
         this.renderCanvasPaper();
+        this.renderInspector();
+        this.renderMobileTabs();
       }
     }
   }
@@ -821,6 +1538,12 @@ class ReadoutApp {
     const sel = this.state.selection;
     if (!sel || this.state.polishingSelection || this.state.polishingDoc) return;
 
+    const trimmedNote = this.state.userGuidance.trim();
+    const shouldRemember = this.state.saveNoteToVoice && Boolean(trimmedNote);
+    if (shouldRemember) {
+      this.state.saveNoteToVoice = false;
+    }
+
     this.state.floatingPill = null;
     this.renderFloatingPill();
     this.state.errorBanner = null;
@@ -839,17 +1562,23 @@ class ReadoutApp {
         surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
         surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
         doc_title: this.state.title,
-        user_guidance: this.state.userGuidance.trim() || undefined,
+        user_guidance: trimmedNote || undefined,
         taste_presets: Array.from(this.state.selectedPresets),
         audience: this.state.audience,
         mode: this.state.selectionMode,
         det_retry: true,
+        use_voice_profile: this.state.useVoiceProfile,
+        remember_preference: shouldRemember,
       });
 
       this.state.selectionResult = result;
       this.state.narrowActiveCandidate =
         result.auto_winner ?? (result.candidates.ai_deslop ? "ai_deslop" : "v3_champion");
       this.updateWorkspaceWidthClass();
+      if (shouldRemember) {
+        void this.refreshVoiceProfile(true);
+        this.showToast("Saved note to voice.md");
+      }
     } catch (err) {
       this.state.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
@@ -863,6 +1592,19 @@ class ReadoutApp {
 
   private async runPolishFullDocument(): Promise<void> {
     if (!this.state.markdown.trim() || this.state.polishingDoc || this.state.polishingSelection) return;
+
+    const trimmedNote = this.state.userGuidance.trim();
+    const shouldRemember = this.state.saveNoteToVoice && Boolean(trimmedNote);
+    if (shouldRemember) {
+      this.state.saveNoteToVoice = false;
+    }
+
+    if (this.state.emptyCanvasActive) {
+      this.state.emptyCanvasActive = false;
+      this.state.viewMode = "rendered";
+      this.renderCanvasLayout();
+      this.renderCanvasPaper();
+    }
 
     this.state.floatingPill = null;
     this.renderFloatingPill();
@@ -881,10 +1623,12 @@ class ReadoutApp {
       const result = await this.bridge.polishDocument({
         markdown: snapshot,
         mode: "best_of_2",
-        user_guidance: this.state.userGuidance.trim() || undefined,
+        user_guidance: trimmedNote || undefined,
         taste_presets: Array.from(this.state.selectedPresets),
         audience: this.state.audience,
         det_retry: true,
+        use_voice_profile: this.state.useVoiceProfile,
+        remember_preference: shouldRemember,
       });
 
       this.state.docResult = result;
@@ -904,7 +1648,14 @@ class ReadoutApp {
       this.state.docSelectedSecIdx =
         firstTiebreak ?? (result.sections.length > 0 ? result.sections[0].sec_idx : null);
       this.updateWorkspaceWidthClass();
-      this.showToast(`Full-doc polish ready in ${result.wall_latency_s.toFixed(1)}s`);
+      if (shouldRemember) {
+        void this.refreshVoiceProfile(true);
+      }
+      this.showToast(
+        shouldRemember
+          ? `Full-doc polish ready in ${result.wall_latency_s.toFixed(1)}s · saved note to voice.md`
+          : `Full-doc polish ready in ${result.wall_latency_s.toFixed(1)}s`,
+      );
     } catch (err) {
       this.state.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
@@ -928,6 +1679,7 @@ class ReadoutApp {
     this.state.markdown = spliced.markdown;
     this.parsed = parseMarkdownDocument(spliced.markdown);
     this.markdownEditorEl.value = spliced.markdown;
+    this.emptyCanvasTextareaEl.value = spliced.markdown;
     this.state.title = extractDocTitle(spliced.markdown);
 
     this.state.sessionStats.editsAccepted += 1;
@@ -936,6 +1688,9 @@ class ReadoutApp {
     } else {
       this.state.sessionStats.steadyPicks += 1;
     }
+
+    // Quietly record take choice into voice.md if voice memory is active
+    void this.recordTakeChoiceQuietly(adapter === "ai_deslop" ? "crisp" : "steady");
 
     this.state.selection = createActiveSelection(spliced.markdown, spliced.newStart, spliced.newEnd, {
       granularity: sel.granularity,
@@ -988,11 +1743,17 @@ class ReadoutApp {
     this.state.title = extractDocTitle(finalMarkdown);
     this.parsed = parseMarkdownDocument(finalMarkdown);
     this.markdownEditorEl.value = finalMarkdown;
+    this.emptyCanvasTextareaEl.value = finalMarkdown;
 
     if (crispDelta + steadyDelta > 0) {
       this.state.sessionStats.crispPicks += crispDelta;
       this.state.sessionStats.steadyPicks += steadyDelta;
       this.state.sessionStats.editsAccepted += crispDelta + steadyDelta;
+      if (crispDelta > steadyDelta) {
+        void this.recordTakeChoiceQuietly("crisp");
+      } else if (steadyDelta > crispDelta) {
+        void this.recordTakeChoiceQuietly("steady");
+      }
     } else if (finalMarkdown !== this.state.docSourceSnapshot) {
       this.state.sessionStats.editsAccepted += 1;
     }
@@ -1000,7 +1761,7 @@ class ReadoutApp {
     this.state.selection = null;
     this.state.selectionResult = null;
     this.state.docResult = null;
-    this.state.inspectorTab = "selection";
+    this.state.inspectorTab = "suggestions";
     this.updateWorkspaceWidthClass();
 
     this.renderAll();
@@ -1066,6 +1827,7 @@ class ReadoutApp {
   }
 
   private async openScorecardModal(): Promise<void> {
+    if (!this.state.markdown.trim()) return;
     this.state.scorecardOpen = true;
     this.state.scorecardLoading = true;
     this.state.scorecardError = null;
@@ -1112,7 +1874,7 @@ class ReadoutApp {
         : `${h.voice_boost_pct.toFixed(1)}%`;
     const slopDelta =
       h.prose_slop_before === 0 && h.prose_slop_after === 0
-        ? "Already clean"
+        ? "0.00 slop"
         : h.slop_reduction_pct >= 0
           ? `-${h.slop_reduction_pct.toFixed(1)}%`
           : `+${Math.abs(h.slop_reduction_pct).toFixed(1)}%`;
@@ -1143,6 +1905,7 @@ class ReadoutApp {
   }
 
   private async saveDraftQuietly(): Promise<void> {
+    if (!this.state.markdown.trim()) return;
     try {
       const saved = await this.bridge.saveDraft({
         draft_id: this.state.draftId,
@@ -1237,7 +2000,7 @@ class ReadoutApp {
         document.execCommand("copy");
         this.showToast(successLabel);
       } catch {
-        this.showToast("Clipboard blocked — use Download .md instead");
+        this.showToast("Clipboard blocked — use Export .md instead");
       }
       tmp.remove();
     }
@@ -1349,8 +2112,11 @@ class ReadoutApp {
   private renderToolbar(): void {
     const badge = this.computeStatusBadge();
     const busy = this.state.polishingSelection || this.state.polishingDoc;
+    const hasDoc = this.state.markdown.trim().length > 0;
     const undoCount = this.state.undoStack.length;
     const editsCount = this.state.sessionStats.editsAccepted;
+    const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
+    const voiceTabActive = this.state.inspectorTab === "voice";
 
     this.toolbarEl.innerHTML = `
       <div class="toolbar-left">
@@ -1367,7 +2133,7 @@ class ReadoutApp {
           type="text"
           value="${escapeHtml(this.state.title)}"
           aria-label="Document title"
-          placeholder="Document title"
+          placeholder="Untitled Draft"
         />
       </div>
 
@@ -1380,10 +2146,15 @@ class ReadoutApp {
       </div>
 
       <div class="toolbar-right">
-        <button class="btn btn-sm hide-xs" data-action="load-sample" ${busy ? "disabled" : ""} title="Load sample RFC">
-          Sample RFC
+        <button
+          class="btn btn-sm ${voiceTabActive ? "btn-voice-active" : ""}"
+          data-action="open-voice"
+          title="Open My Voice memory (voice.md)"
+        >
+          <span>My Voice</span>
+          ${voiceRulesCount > 0 ? `<span class="btn-badge tab-badge-brand">${voiceRulesCount}</span>` : ""}
         </button>
-        <button class="btn btn-primary btn-sm" data-action="polish-doc" ${busy ? "disabled" : ""} title="Compare Crisp Rewrite & Steady Edit across all sections">
+        <button class="btn btn-primary btn-sm" data-action="polish-doc" ${!hasDoc || busy ? "disabled" : ""} title="Compare Crisp Rewrite & Steady Edit across all sections">
           ${
             this.state.polishingDoc
               ? `<span class="spinner"></span><span>Polishing… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
@@ -1393,6 +2164,7 @@ class ReadoutApp {
         <button
           class="btn btn-sm ${editsCount > 0 ? "btn-scorecard-ready" : ""}"
           data-action="open-scorecard"
+          ${!hasDoc ? "disabled" : ""}
           title="View Slop & Voice Improvement Scorecard"
         >
           <span>Finish &amp; Scorecard</span>
@@ -1401,8 +2173,8 @@ class ReadoutApp {
         <button class="btn btn-sm" data-action="undo" ${undoCount === 0 ? "disabled" : ""} title="Undo last edit (Cmd/Ctrl+Z)">
           Undo ${undoCount > 0 ? `<span class="btn-badge">${undoCount}</span>` : ""}
         </button>
-        <button class="btn btn-sm hide-xs" data-action="copy-md" title="Copy polished Markdown">Copy</button>
-        <button class="btn btn-sm hide-xs" data-action="export-md" title="Download readout-polished.md">Export .md</button>
+        <button class="btn btn-sm hide-xs" data-action="copy-md" ${!hasDoc ? "disabled" : ""} title="Copy polished Markdown">Copy</button>
+        <button class="btn btn-sm hide-xs" data-action="export-md" ${!hasDoc ? "disabled" : ""} title="Download readout-polished.md">Export .md</button>
         <button class="btn btn-sm" data-action="open-settings" title="Readout settings">⚙</button>
       </div>
     `;
@@ -1415,7 +2187,16 @@ class ReadoutApp {
     this.toolbarEl.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const nextView = btn.dataset.view as ViewMode;
-        if (nextView && nextView !== this.state.viewMode) {
+        if (!nextView) return;
+        const hasText = this.state.markdown.trim().length > 0;
+        if (nextView === "rendered" && hasText && this.state.emptyCanvasActive) {
+          this.exitEmptyCanvasToHighlightView(false);
+          return;
+        }
+        if (nextView !== "rendered") {
+          this.state.emptyCanvasActive = false;
+        }
+        if (nextView !== this.state.viewMode) {
           this.state.viewMode = nextView;
           this.renderToolbar();
           this.renderCanvasLayout();
@@ -1424,10 +2205,17 @@ class ReadoutApp {
       });
     });
 
-    this.toolbarEl.querySelector('[data-action="load-sample"]')?.addEventListener("click", async () => {
-      const sample = await this.bridge.getSample();
-      this.loadDocument(sample.markdown, sample.title, sample.draft_id, true, true);
-      this.showToast("Loaded Sample RFC");
+    this.toolbarEl.querySelector('[data-action="open-voice"]')?.addEventListener("click", () => {
+      this.state.inspectorTab = "voice";
+      this.state.narrowPane = "inspector";
+      this.workspaceEl.dataset.activePane = "inspector";
+      this.updateWorkspaceWidthClass();
+      this.renderToolbar();
+      this.renderMobileTabs();
+      this.renderInspector();
+      if (!this.state.voiceProfile && !this.state.voiceLoading) {
+        void this.refreshVoiceProfile();
+      }
     });
 
     this.toolbarEl.querySelector('[data-action="polish-doc"]')?.addEventListener("click", () => {
@@ -1460,18 +2248,26 @@ class ReadoutApp {
   }
 
   private renderMobileTabs(): void {
-    const refineLabel = this.state.selection
-      ? `Refine · ${this.state.selection.granularity}`
-      : this.state.docResult
-        ? "Full-Doc Review"
-        : "Refine Selection";
+    const suggestionsCount = this.getAllSuggestions().length;
+    let inspectorLabel = "Suggestions";
+    if (this.state.inspectorTab === "voice") {
+      inspectorLabel = "My Voice";
+    } else if (this.state.selection) {
+      inspectorLabel = `Refine · ${this.state.selection.granularity}`;
+    } else if (this.state.docResult) {
+      inspectorLabel = "Full-Doc Review";
+    } else if (suggestionsCount > 0) {
+      inspectorLabel = `Suggestions (${suggestionsCount})`;
+    } else {
+      inspectorLabel = "Refine";
+    }
 
     this.mobileTabsEl.innerHTML = `
       <button class="mobile-pane-tab ${this.state.narrowPane === "canvas" ? "active" : ""}" data-pane="canvas">
         Document
       </button>
       <button class="mobile-pane-tab ${this.state.narrowPane === "inspector" ? "active" : ""}" data-pane="inspector">
-        ${escapeHtml(refineLabel)}
+        ${escapeHtml(inspectorLabel)}
         ${this.state.selection || this.state.selectionResult || this.state.docResult ? `<span class="btn-badge">•</span>` : ""}
       </button>
     `;
@@ -1486,16 +2282,51 @@ class ReadoutApp {
   }
 
   private renderReadoutBar(): void {
+    const hasDoc = this.state.markdown.trim().length > 0;
+    if (!hasDoc) {
+      this.readoutBarEl.innerHTML = `
+        <div class="readout-metrics">
+          <span class="readout-metric-item"><strong>0</strong> words</span>
+        </div>
+        <div>
+          <span class="readout-session-note">Paste Markdown or drop a .md file to begin</span>
+        </div>
+      `;
+      return;
+    }
+
     const insp = this.state.inspection;
     const totalWords = insp?.total_words ?? countWords(this.state.markdown);
     const edits = this.state.sessionStats.editsAccepted;
+    const allSuggestions = this.getAllSuggestions();
+    const hasHigh = allSuggestions.some((s) => s.severity === "high");
 
     let voicePillHtml = `<span class="pill-badge neutral">${this.state.inspectLoading ? "Scoring…" : "Voice —"}</span>`;
     if (insp) {
       const voice = deriveVoiceScore(insp);
-      const tone = voice >= 80 ? "clean" : voice >= 55 ? "warm" : "danger";
+      // Never flat green if tightening suggestions exist
+      const tone =
+        allSuggestions.length === 0 && voice >= 80
+          ? "clean"
+          : voice >= 55
+            ? allSuggestions.length > 0
+              ? "neutral"
+              : "warm"
+            : "danger";
       voicePillHtml = `<span class="pill-badge ${tone}" title="Directness and clarity of prose (0–100)">Voice ${voice}/100</span>`;
     }
+
+    const suggestPillHtml =
+      allSuggestions.length > 0
+        ? `
+          <button type="button" class="readout-suggest-btn ${hasHigh ? "is-high" : ""}" data-action="bar-suggestions" title="Inspect tightening opportunities">
+            <span class="sev-dot ${hasHigh ? "sev-high" : "sev-medium"}"></span>
+            <span>${allSuggestions.length} tightening opportunit${allSuggestions.length === 1 ? "y" : "ies"}</span>
+          </button>
+        `
+        : insp
+          ? `<span class="pill-badge neutral">No automated flags</span>`
+          : "";
 
     const rightNoteHtml =
       edits > 0
@@ -1506,9 +2337,20 @@ class ReadoutApp {
       <div class="readout-metrics">
         <span class="readout-metric-item"><strong>${totalWords.toLocaleString()}</strong> words</span>
         ${voicePillHtml}
+        ${suggestPillHtml}
       </div>
       <div>${rightNoteHtml}</div>
     `;
+
+    this.readoutBarEl.querySelector('[data-action="bar-suggestions"]')?.addEventListener("click", () => {
+      this.state.inspectorTab = "suggestions";
+      this.state.narrowPane = "inspector";
+      this.workspaceEl.dataset.activePane = "inspector";
+      this.updateWorkspaceWidthClass();
+      this.renderToolbar();
+      this.renderMobileTabs();
+      this.renderInspector();
+    });
 
     this.readoutBarEl.querySelector('[data-action="bar-scorecard"]')?.addEventListener("click", () => {
       void this.openScorecardModal();
@@ -1516,14 +2358,29 @@ class ReadoutApp {
   }
 
   private renderCanvasLayout(): void {
+    const showEmpty = this.isShowingEmptyCanvas();
     const mode = this.state.viewMode;
+
+    if (showEmpty) {
+      this.canvasBodyEl.className = "canvas-body";
+      this.emptyCanvasStageEl.style.display = "flex";
+      this.markdownWrapEl.style.display = "none";
+      this.renderedScrollEl.style.display = "none";
+      if (this.emptyCanvasTextareaEl.value !== this.state.markdown) {
+        this.emptyCanvasTextareaEl.value = this.state.markdown;
+      }
+      this.updateEmptyCanvasControls();
+      return;
+    }
+
+    this.emptyCanvasStageEl.style.display = "none";
     this.canvasBodyEl.className = `canvas-body view-${mode}`;
     this.markdownWrapEl.style.display = mode === "rendered" ? "none" : "flex";
     this.renderedScrollEl.style.display = mode === "markdown" ? "none" : "block";
   }
 
   private renderCanvasPaper(): void {
-    if (this.state.viewMode === "markdown") return;
+    if (this.isShowingEmptyCanvas() || this.state.viewMode === "markdown") return;
 
     const sel = this.state.selection;
     const matchedInspect = matchInspectSections(this.parsed.sections, this.state.inspection?.sections);
@@ -1569,9 +2426,24 @@ class ReadoutApp {
         const actionsDiv = document.createElement("div");
         actionsDiv.className = "section-header-actions";
 
-        // Show subtle plain-English "Tighten" tag ONLY when this section has prose slop > 0
         const inspSec: InspectSection | undefined = matchedInspect.get(sectionInfo.secIdx);
-        if (inspSec && inspSec.prose_slop > 0) {
+        const secSuggestions = this.getSuggestionsForSection(sectionInfo, inspSec);
+
+        // Show subtle suggestion count pill ONLY when this section has tightening suggestions.
+        // Keep completely clean sections calm and uncluttered (no flat green badges!).
+        if (secSuggestions.length > 0) {
+          const hasHigh = secSuggestions.some((s) => s.severity === "high");
+          const suggestBtn = document.createElement("button");
+          suggestBtn.type = "button";
+          suggestBtn.className = `section-suggest-pill ${hasHigh ? "is-high" : ""}`;
+          suggestBtn.innerHTML = `<span class="sev-dot ${hasHigh ? "sev-high" : "sev-medium"}"></span><span>${secSuggestions.length} suggestion${secSuggestions.length === 1 ? "" : "s"}</span>`;
+          suggestBtn.title = secSuggestions.map((s) => s.title).join(" · ");
+          suggestBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            this.jumpToSectionSuggestions(inspSec?.sec_idx ?? sectionInfo.secIdx);
+          });
+          actionsDiv.appendChild(suggestBtn);
+        } else if (inspSec && inspSec.prose_slop > 0 && !this.state.inspection?.suggestions) {
           const tightenTag = document.createElement("span");
           tightenTag.className = "tighten-pill";
           tightenTag.textContent = "Tighten";
@@ -1701,25 +2573,40 @@ class ReadoutApp {
   }
 
   // ========================================================================
-  // Right Refine Drawer
+  // Right Refine Drawer (Suggestions / Refine / Full Doc / My Voice)
   // ========================================================================
 
   private renderInspector(): void {
     const docRes = this.state.docResult;
     const tiebreakCount = docRes ? docRes.sections.filter((s) => this.isSectionTiebreak(s)).length : 0;
+    const allSuggestions = this.getAllSuggestions();
+    const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
+    const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
 
     this.inspectorTabsEl.innerHTML = `
+      <button class="inspector-tab ${this.state.inspectorTab === "suggestions" ? "active" : ""}" data-tab="suggestions">
+        Suggestions
+        ${
+          allSuggestions.length > 0
+            ? `<span class="btn-badge ${hasHighSuggestions ? "tab-badge-high" : "tab-badge-warn"}">${allSuggestions.length}</span>`
+            : ""
+        }
+      </button>
       <button class="inspector-tab ${this.state.inspectorTab === "selection" ? "active" : ""}" data-tab="selection">
-        Refine Selection
+        Refine
         ${this.state.selection ? `<span class="btn-badge">${countWords(this.state.selection.text)}w</span>` : ""}
       </button>
       <button class="inspector-tab ${this.state.inspectorTab === "document" ? "active" : ""}" data-tab="document">
-        Full-Doc Review
+        Full Doc
         ${
           docRes
             ? `<span class="btn-badge">${tiebreakCount > 0 ? `${tiebreakCount} pick` : `${docRes.sections.length}`}</span>`
             : ""
         }
+      </button>
+      <button class="inspector-tab ${this.state.inspectorTab === "voice" ? "active" : ""}" data-tab="voice">
+        My Voice
+        ${voiceRulesCount > 0 ? `<span class="btn-badge tab-badge-brand">${voiceRulesCount}</span>` : ""}
       </button>
     `;
 
@@ -1727,21 +2614,246 @@ class ReadoutApp {
       btn.addEventListener("click", () => {
         this.state.inspectorTab = btn.dataset.tab as InspectorTab;
         this.updateWorkspaceWidthClass();
+        this.renderToolbar();
         this.renderInspector();
+        if (this.state.inspectorTab === "voice" && !this.state.voiceProfile && !this.state.voiceLoading) {
+          void this.refreshVoiceProfile();
+        }
       });
     });
 
-    if (this.state.inspectorTab === "document") {
+    if (this.state.inspectorTab === "suggestions") {
+      this.renderSuggestionsInspector();
+    } else if (this.state.inspectorTab === "document") {
       this.renderDocumentQueueInspector();
+    } else if (this.state.inspectorTab === "voice") {
+      this.renderVoiceInspector();
     } else {
       this.renderSelectionInspector();
     }
   }
 
+  // ========================================================================
+  // Actionable "Where to Tighten" Suggestions Inspector
+  // ========================================================================
+
+  private buildSuggestionCardHtml(s: EnrichedSuggestion, flash = false): string {
+    const sevClass = `sev-${s.severity}`;
+    const sevLabel = SEVERITY_LABELS[s.severity] || "Medium";
+    const secLabel = s.heading ? s.heading : "Document-wide";
+
+    return `
+      <div class="suggestion-card ${flash ? "is-flash" : ""}">
+        <div class="suggestion-card-top">
+          <span class="suggestion-card-meta">
+            <span class="sev-dot ${sevClass}" title="${sevLabel} priority"></span>
+            <span class="suggestion-sec-tag" title="${escapeHtml(secLabel)}">${escapeHtml(secLabel)}</span>
+            ${s.isAgent ? `<span class="pill-badge info">Agent</span>` : ""}
+          </span>
+          <span class="suggestion-sev-label">${sevLabel}</span>
+        </div>
+        <div class="suggestion-title">${escapeHtml(s.title)}</div>
+        ${s.detail ? `<div class="suggestion-detail">${escapeHtml(s.detail)}</div>` : ""}
+        ${s.excerpt ? `<div class="suggestion-excerpt">${escapeHtml(s.excerpt)}</div>` : ""}
+        <div class="suggestion-card-foot">
+          <span class="suggestion-note-preview" title="${escapeHtml(s.suggested_note)}">${escapeHtml(s.suggested_note || "")}</span>
+          <button type="button" class="btn btn-primary btn-sm" data-tighten-id="${escapeHtml(s.id)}">
+            Highlight &amp; Tighten
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderSuggestionsInspector(): void {
+    const hasDoc = this.state.markdown.trim().length > 0;
+    if (!hasDoc) {
+      this.inspectorScrollEl.innerHTML = `
+        <div class="empty-selection-box">
+          <h3>Where to Tighten</h3>
+          <p class="settings-note">
+            Paste a Markdown draft, drop a <code>.md</code> file, or ask your agent to open a document in Readout.
+          </p>
+          <p class="settings-note">
+            Readout automatically surfaces long sentences (&gt;32w), wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections, and AI phrasing — ready to tighten in one click.
+          </p>
+        </div>
+      `;
+      return;
+    }
+
+    const allSuggestions = this.getAllSuggestions();
+    if (this.state.inspectLoading && allSuggestions.length === 0) {
+      this.inspectorScrollEl.innerHTML = `
+        <div class="card" style="text-align:center;padding:24px 14px;">
+          <div style="display:inline-flex;align-items:center;gap:8px;font-weight:600;">
+            <span class="spinner spinner-dark"></span>
+            <span>Scanning draft for tightening opportunities…</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (allSuggestions.length === 0) {
+      this.inspectorScrollEl.innerHTML = `
+        <div class="empty-selection-box">
+          <h3>No automated tightening flags</h3>
+          <p class="settings-note">
+            No long-sentence, wordiness, passive-voice, or AI-framing flags detected on this draft.
+          </p>
+          <p class="settings-note">
+            You can still highlight any phrase, paragraph, or section on the left to adjust tone, voice, or depth with <strong>Refine</strong>.
+          </p>
+          <button type="button" class="btn btn-sm" data-action="go-refine-tab" style="align-self:flex-start;">
+            Open Refine Selection →
+          </button>
+        </div>
+      `;
+      this.inspectorScrollEl
+        .querySelector('[data-action="go-refine-tab"]')
+        ?.addEventListener("click", () => {
+          this.state.inspectorTab = "selection";
+          this.renderInspector();
+        });
+      return;
+    }
+
+    const highCount = allSuggestions.filter((s) => s.severity === "high").length;
+    const medCount = allSuggestions.filter((s) => s.severity === "medium").length;
+    const lowCount = allSuggestions.filter((s) => s.severity === "low").length;
+
+    const sevChips: string[] = [];
+    if (highCount > 0) {
+      sevChips.push(
+        `<span class="sev-count-item"><span class="sev-dot sev-high"></span>${highCount} high</span>`,
+      );
+    }
+    if (medCount > 0) {
+      sevChips.push(
+        `<span class="sev-count-item"><span class="sev-dot sev-medium"></span>${medCount} medium</span>`,
+      );
+    }
+    if (lowCount > 0) {
+      sevChips.push(
+        `<span class="sev-count-item"><span class="sev-dot sev-low"></span>${lowCount} low</span>`,
+      );
+    }
+
+    // Group suggestions cleanly by section while preserving document order
+    interface SuggestionGroup {
+      key: string;
+      secIdx: number | null;
+      heading: string;
+      items: EnrichedSuggestion[];
+    }
+    const groupsMap = new Map<string, SuggestionGroup>();
+    const groupOrder: SuggestionGroup[] = [];
+
+    for (const s of allSuggestions) {
+      const secKey =
+        s.sec_idx !== null
+          ? `sec:${s.sec_idx}`
+          : s.heading && normalizeHeadingKey(s.heading) !== "document"
+            ? `head:${normalizeHeadingKey(s.heading)}`
+            : "doc";
+      let group = groupsMap.get(secKey);
+      if (!group) {
+        group = {
+          key: secKey,
+          secIdx: s.sec_idx,
+          heading: s.heading || "Document-wide",
+          items: [],
+        };
+        groupsMap.set(secKey, group);
+        groupOrder.push(group);
+      }
+      group.items.push(s);
+    }
+
+    // Sort groups: Document-wide first (if any), then ascending sec_idx
+    groupOrder.sort((a, b) => {
+      if (a.secIdx === null && b.secIdx === null) return 0;
+      if (a.secIdx === null) return -1;
+      if (b.secIdx === null) return 1;
+      return a.secIdx - b.secIdx;
+    });
+
+    const groupsHtml = groupOrder
+      .map((g) => {
+        const sortedItems = [...g.items].sort(
+          (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity],
+        );
+        const flash =
+          this.state.flashedSuggestionSecIdx !== null &&
+          g.secIdx === this.state.flashedSuggestionSecIdx;
+        return `
+          <div class="suggestion-group" ${g.secIdx !== null ? `data-suggestion-group-sec="${g.secIdx}"` : ""}>
+            <div class="suggestion-group-header">
+              <span class="suggestion-group-title">${escapeHtml(g.heading)}</span>
+              <span class="pill-badge neutral">${sortedItems.length}</span>
+            </div>
+            ${sortedItems.map((item) => this.buildSuggestionCardHtml(item, flash)).join("")}
+          </div>
+        `;
+      })
+      .join("");
+
+    this.inspectorScrollEl.innerHTML = `
+      <div class="suggestions-summary ${highCount > 0 ? "has-high" : ""}">
+        <div class="suggestions-summary-head">
+          <span>${allSuggestions.length} tightening opportunit${allSuggestions.length === 1 ? "y" : "ies"}</span>
+          <span class="pill-badge ${highCount > 0 ? "danger" : "warm"}">Where to Tighten</span>
+        </div>
+        <div class="suggestions-summary-meta">
+          ${sevChips.join("")}
+        </div>
+      </div>
+      ${groupsHtml}
+    `;
+
+    const byId = new Map<string, EnrichedSuggestion>();
+    for (const s of allSuggestions) {
+      byId.set(s.id, s);
+    }
+
+    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-tighten-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.tightenId ?? "";
+        const target = byId.get(id);
+        if (target) {
+          this.highlightAndTightenSuggestion(target);
+        }
+      });
+    });
+  }
+
+  // ========================================================================
+  // Refine Selection Inspector
+  // ========================================================================
+
   private renderSelectionInspector(): void {
     const sel = this.state.selection;
     const caps = this.bridge.getHostCapabilities();
     const busy = this.state.polishingSelection || this.state.polishingDoc;
+    const allSuggestions = this.getAllSuggestions();
+    const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
+    const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
+
+    // Compact coaching prompt at top of Refine when nothing is highlighted yet
+    let topCoachingHtml = "";
+    if (!sel && allSuggestions.length > 0) {
+      const topTwo = [...allSuggestions]
+        .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
+        .slice(0, 2);
+      topCoachingHtml = `
+        <div class="suggestion-banner-mini ${hasHighSuggestions ? "has-high" : ""}">
+          <span><strong>${allSuggestions.length}</strong> tightening opportunit${allSuggestions.length === 1 ? "y" : "ies"} found</span>
+          <button type="button" class="btn btn-sm" data-action="view-all-suggestions">View all →</button>
+        </div>
+        ${topTwo.map((s) => this.buildSuggestionCardHtml(s, false)).join("")}
+      `;
+    }
 
     // 1. Active Selection Card (or quick-start guide)
     const selectionCardHtml = sel
@@ -1766,23 +2878,27 @@ class ReadoutApp {
             <li><strong>Click <code>¶</code></strong> in the left margin to select a full paragraph or list.</li>
             <li><strong>Click <code>Select section</code></strong> on any <code>##</code> heading to refine an entire section.</li>
           </ol>
-          ${
-            this.parsed.sections.length > 0
-              ? `<button class="btn btn-sm" data-action="select-top-tighten" style="align-self:flex-start;">Jump to section to tighten →</button>`
-              : ""
-          }
         </div>
       `;
 
-    // 2. Taste & Context Composer
+    // 2. Taste & Context Composer (with Voice Memory toggle + Save to voice.md)
     const chipsHtml = TASTE_PRESETS.map((preset) => {
       const active = this.state.selectedPresets.has(preset);
       return `<button type="button" class="preset-chip ${active ? "active" : ""}" data-preset="${escapeHtml(preset)}">${escapeHtml(preset)}</button>`;
     }).join("");
 
-    const audienceOptsHtml = AUDIENCE_OPTIONS.map(
-      (aud) => `<option value="${escapeHtml(aud)}" ${this.state.audience === aud ? "selected" : ""}>${escapeHtml(aud)}</option>`,
-    ).join("");
+    const audienceOptionsList = AUDIENCE_OPTIONS.includes(
+      this.state.audience as (typeof AUDIENCE_OPTIONS)[number],
+    )
+      ? [...AUDIENCE_OPTIONS]
+      : [this.state.audience, ...AUDIENCE_OPTIONS];
+
+    const audienceOptsHtml = audienceOptionsList
+      .map(
+        (aud) =>
+          `<option value="${escapeHtml(aud)}" ${this.state.audience === aud ? "selected" : ""}>${escapeHtml(aud)}</option>`,
+      )
+      .join("");
 
     const hostActionsHtml =
       caps.canUpdateModelContext || caps.canSendMessage
@@ -1802,21 +2918,55 @@ class ReadoutApp {
         `
         : "";
 
+    const voicePillLabel = this.state.useVoiceProfile
+      ? `Voice memory active (${voiceRulesCount} rule${voiceRulesCount === 1 ? "" : "s"})`
+      : `Voice memory off (${voiceRulesCount} rule${voiceRulesCount === 1 ? "" : "s"})`;
+
+    const hasNoteText = this.state.userGuidance.trim().length > 0;
+
     const composerHtml = `
       <div class="card">
         <div class="card-header">
           <span class="card-title">Taste &amp; Notes</span>
           ${
-            this.state.userGuidance.trim() || this.state.selectedPresets.size > 0
+            hasNoteText || this.state.selectedPresets.size > 0
               ? `<button class="btn btn-ghost btn-sm" data-action="clear-taste">Reset notes</button>`
               : ""
           }
         </div>
+
+        <div class="voice-active-bar">
+          <button
+            type="button"
+            class="voice-toggle-pill ${this.state.useVoiceProfile ? "is-on" : ""}"
+            data-action="toggle-use-voice"
+            title="Toggle whether your personal voice.md preferences apply to rewrites"
+          >
+            <span class="voice-toggle-dot"></span>
+            <span>${escapeHtml(voicePillLabel)}</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="open-voice-from-refine">
+            Edit voice.md
+          </button>
+        </div>
+
         <textarea
           id="taste-guidance-input"
           class="taste-textarea"
           placeholder="Add your taste, constraints, or editorial notes for Readout… (e.g., &quot;Make this punchier for Staff Engineers&quot;, &quot;Remove salesy framing, keep exact numbers&quot;, &quot;Turn bullet soup into 2 crisp paragraphs&quot;)"
         >${escapeHtml(this.state.userGuidance)}</textarea>
+
+        <div class="save-voice-row">
+          <label class="checkbox-row">
+            <input type="checkbox" id="save-voice-checkbox" ${this.state.saveNoteToVoice && hasNoteText ? "checked" : ""} ${!hasNoteText ? "disabled" : ""} />
+            <span>Save this note to My Voice (<code>voice.md</code>)</span>
+          </label>
+          ${
+            hasNoteText
+              ? `<button type="button" class="btn btn-ghost btn-sm" data-action="save-note-now" ${this.state.voiceSaving ? "disabled" : ""}>Save now</button>`
+              : ""
+          }
+        </div>
 
         <div class="preset-chips" role="group" aria-label="Taste presets">
           ${chipsHtml}
@@ -1873,8 +3023,8 @@ class ReadoutApp {
       ? this.buildSelectionResultsHtml(this.state.selectionResult)
       : "";
 
-    this.inspectorScrollEl.innerHTML = `${selectionCardHtml}${composerHtml}${errorHtml}${resultsHtml}`;
-    this.bindSelectionInspectorEvents();
+    this.inspectorScrollEl.innerHTML = `${topCoachingHtml}${selectionCardHtml}${composerHtml}${errorHtml}${resultsHtml}`;
+    this.bindSelectionInspectorEvents(allSuggestions);
   }
 
   private buildSelectionResultsHtml(res: PolishSelectionResult): string {
@@ -1930,7 +3080,7 @@ class ReadoutApp {
     const engineRows = entries
       .map(([id, cand]) => {
         const meta = EDITORIAL_MODE_META[id];
-        return `<div>${escapeHtml(meta.label)} → <strong>${meta.checkpoint}</strong> · slop ${cand.prose_slop.toFixed(2)} · ${cand.latency_s.toFixed(1)}s${cand.retry_triggered ? " · fidelity retry" : ""}</div>`;
+        return `<div>${escapeHtml(meta.label)} · slop ${cand.prose_slop.toFixed(2)} · ${cand.latency_s.toFixed(1)}s${cand.retry_triggered ? " · fidelity retry" : ""}</div>`;
       })
       .join("");
 
@@ -1965,7 +3115,7 @@ class ReadoutApp {
       </div>
 
       <details class="engine-details">
-        <summary>Engine details</summary>
+        <summary>Run details</summary>
         <div class="engine-details-body">
           ${engineRows}
           ${isPair ? `<div>Pair agreement: ${simPct}% · Wall latency: ${res.latency_s.toFixed(1)}s</div>` : ""}
@@ -2059,7 +3209,26 @@ class ReadoutApp {
     `;
   }
 
-  private bindSelectionInspectorEvents(): void {
+  private bindSelectionInspectorEvents(allSuggestions: EnrichedSuggestion[]): void {
+    const suggestionMap = new Map<string, EnrichedSuggestion>();
+    for (const s of allSuggestions) {
+      suggestionMap.set(s.id, s);
+    }
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="view-all-suggestions"]')
+      ?.addEventListener("click", () => {
+        this.state.inspectorTab = "suggestions";
+        this.renderInspector();
+      });
+
+    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-tighten-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const s = suggestionMap.get(btn.dataset.tightenId ?? "");
+        if (s) this.highlightAndTightenSuggestion(s);
+      });
+    });
+
     this.inspectorScrollEl
       .querySelector('[data-action="clear-selection"]')
       ?.addEventListener("click", () => {
@@ -2067,36 +3236,76 @@ class ReadoutApp {
       });
 
     this.inspectorScrollEl
-      .querySelector('[data-action="select-top-tighten"]')
+      .querySelector('[data-action="toggle-use-voice"]')
       ?.addEventListener("click", () => {
-        const matched = matchInspectSections(this.parsed.sections, this.state.inspection?.sections);
-        let bestSec = this.parsed.sections[0];
-        let bestSlop = -1;
-        for (const sec of this.parsed.sections) {
-          const score = matched.get(sec.secIdx)?.prose_slop ?? 0;
-          if (score > bestSlop) {
-            bestSlop = score;
-            bestSec = sec;
-          }
-        }
-        if (bestSec) {
-          this.selectSection(bestSec);
-          const el = this.renderedPaperEl.querySelector<HTMLElement>(
-            `[data-block-id="${bestSec.headingBlockId}"]`,
-          );
-          el?.scrollIntoView({ behavior: "smooth", block: "start" });
+        this.state.useVoiceProfile = !this.state.useVoiceProfile;
+        this.renderInspector();
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="open-voice-from-refine"]')
+      ?.addEventListener("click", () => {
+        this.state.inspectorTab = "voice";
+        this.renderToolbar();
+        this.renderInspector();
+        if (!this.state.voiceProfile && !this.state.voiceLoading) {
+          void this.refreshVoiceProfile();
         }
       });
 
     const tasteInput = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>("#taste-guidance-input");
+    const saveVoiceCheckbox = this.inspectorScrollEl.querySelector<HTMLInputElement>(
+      "#save-voice-checkbox",
+    );
+
     tasteInput?.addEventListener("input", () => {
+      const hadText = this.state.userGuidance.trim().length > 0;
       this.state.userGuidance = tasteInput.value;
+      const hasText = this.state.userGuidance.trim().length > 0;
+      if (!hasText) {
+        this.state.saveNoteToVoice = false;
+      }
+      if (saveVoiceCheckbox) {
+        saveVoiceCheckbox.disabled = !hasText;
+        if (!hasText) saveVoiceCheckbox.checked = false;
+      }
+      // Show/hide Save now button dynamically without disrupting typing focus
+      if (hadText !== hasText) {
+        const row = this.inspectorScrollEl.querySelector<HTMLElement>(".save-voice-row");
+        if (row) {
+          const existingBtn = row.querySelector('[data-action="save-note-now"]');
+          if (hasText && !existingBtn) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-ghost btn-sm";
+            btn.dataset.action = "save-note-now";
+            btn.textContent = "Save now";
+            btn.addEventListener("click", () => {
+              void this.handleSaveTasteNoteNow();
+            });
+            row.appendChild(btn);
+          } else if (!hasText && existingBtn) {
+            existingBtn.remove();
+          }
+        }
+      }
     });
+
+    saveVoiceCheckbox?.addEventListener("change", () => {
+      this.state.saveNoteToVoice = saveVoiceCheckbox.checked;
+    });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="save-note-now"]')
+      ?.addEventListener("click", () => {
+        void this.handleSaveTasteNoteNow();
+      });
 
     this.inspectorScrollEl
       .querySelector('[data-action="clear-taste"]')
       ?.addEventListener("click", () => {
         this.state.userGuidance = "";
+        this.state.saveNoteToVoice = false;
         this.state.selectedPresets.clear();
         this.renderInspector();
       });
@@ -2118,6 +3327,7 @@ class ReadoutApp {
     const audSelect = this.inspectorScrollEl.querySelector<HTMLSelectElement>("#audience-select");
     audSelect?.addEventListener("change", () => {
       this.state.audience = audSelect.value;
+      this.state.audienceTouchedByUser = true;
     });
 
     const modeSelect = this.inspectorScrollEl.querySelector<HTMLSelectElement>("#mode-select");
@@ -2190,6 +3400,341 @@ class ReadoutApp {
       });
   }
 
+  private async handleSaveTasteNoteNow(): Promise<void> {
+    const clean = this.state.userGuidance.trim();
+    if (!clean) return;
+    const ok = await this.saveTasteNoteToVoice(clean, "preference");
+    if (ok) {
+      this.state.saveNoteToVoice = false;
+      this.showToast("Saved taste note to voice.md");
+    }
+  }
+
+  // ========================================================================
+  // My Voice Memory Tab (voice.md)
+  // ========================================================================
+
+  private renderVoiceInspector(): void {
+    const vp = this.state.voiceProfile;
+
+    if (this.state.voiceLoading && !vp) {
+      this.inspectorScrollEl.innerHTML = `
+        <div class="card" style="text-align:center;padding:26px 14px;">
+          <div style="display:inline-flex;align-items:center;gap:8px;font-weight:600;">
+            <span class="spinner spinner-dark"></span>
+            <span>Loading My Voice profile…</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (!vp) {
+      this.inspectorScrollEl.innerHTML = `
+        <div class="empty-selection-box">
+          <h3>My Voice Memory (<code>voice.md</code>)</h3>
+          <p class="settings-note">
+            Unable to load your persistent voice profile from the backend right now.
+          </p>
+          <button type="button" class="btn btn-sm" data-action="retry-load-voice" style="align-self:flex-start;">
+            ↻ Retry
+          </button>
+        </div>
+      `;
+      this.inspectorScrollEl
+        .querySelector('[data-action="retry-load-voice"]')
+        ?.addEventListener("click", () => {
+          void this.refreshVoiceProfile();
+        });
+      return;
+    }
+
+    const crispCount = vp.take_stats?.crisp ?? 0;
+    const steadyCount = vp.take_stats?.steady ?? 0;
+    const totalPicks = crispCount + steadyCount;
+    const crispPct = totalPicks > 0 ? Math.round((crispCount / totalPicks) * 100) : 50;
+    const steadyPct = totalPicks > 0 ? 100 - crispPct : 50;
+
+    let tendencyLabel = "No picks recorded yet";
+    if (totalPicks > 0) {
+      if (crispCount > steadyCount) {
+        tendencyLabel = `Leans Crisp Rewrite (${crispPct}%)`;
+      } else if (steadyCount > crispCount) {
+        tendencyLabel = `Leans Steady Edit (${steadyPct}%)`;
+      } else {
+        tendencyLabel = "Balanced (50% / 50%)";
+      }
+    }
+
+    const pathCardHtml = `
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">
+            Personal Voice File
+            <span class="pill-badge info">${escapeHtml(formatPlatformLabel(vp.platform))}</span>
+            <span class="pill-badge ${vp.exists ? "clean" : "neutral"}">${vp.exists ? "Saved" : "New"}</span>
+          </span>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="copy-voice-path">Copy path</button>
+        </div>
+        <code class="voice-path-code">${escapeHtml(vp.path)}</code>
+        ${
+          vp.repo_override_path
+            ? `<p class="settings-note" style="margin-top:6px;">Repo override active: <code>${escapeHtml(vp.repo_override_path)}</code></p>`
+            : ""
+        }
+      </div>
+    `;
+
+    const tendencyCardHtml = `
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Learned Take Tendency</span>
+          <span class="pill-badge neutral">${totalPicks} pick${totalPicks === 1 ? "" : "s"}</span>
+        </div>
+        <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${escapeHtml(tendencyLabel)}</div>
+        ${
+          totalPicks > 0
+            ? `
+              <div class="voice-tendency-bar" role="img" aria-label="Crisp Rewrite ${crispPct}%, Steady Edit ${steadyPct}%">
+                <div class="voice-tendency-crisp" style="width:${crispPct}%;"></div>
+                <div class="voice-tendency-steady" style="width:${steadyPct}%;"></div>
+              </div>
+              <div class="voice-tendency-legend">
+                <span>Crisp Rewrite: <strong>${crispCount}</strong></span>
+                <span>Steady Edit: <strong>${steadyCount}</strong></span>
+              </div>
+            `
+            : `<p class="settings-note" style="margin-top:5px;">Readout quietly records your Crisp Rewrite vs. Steady Edit choices when voice memory is active.</p>`
+        }
+      </div>
+    `;
+
+    const errorHtml = this.state.voiceError
+      ? `
+        <div class="decision-banner error">
+          <div class="decision-banner-head">
+            <span>Voice profile error</span>
+            <button class="btn btn-ghost btn-sm" data-action="dismiss-voice-error">✕</button>
+          </div>
+          <div class="decision-banner-reason">${escapeHtml(this.state.voiceError)}</div>
+        </div>
+      `
+      : "";
+
+    const renderRuleGroup = (title: string, items: string[]) => {
+      if (!items || items.length === 0) return "";
+      return `
+        <div class="voice-rule-group">
+          <div class="voice-rule-group-title">${escapeHtml(title)} (${items.length})</div>
+          <div class="voice-rule-list">
+            ${items
+              .map(
+                (rule) => `
+                  <div class="voice-rule-item">
+                    <span>${escapeHtml(rule)}</span>
+                    <button type="button" class="voice-rule-remove" data-remove-voice-rule="${escapeHtml(rule)}" title="Remove rule">×</button>
+                  </div>
+                `,
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    };
+
+    const currentAudience = vp.default_audience || AUDIENCE_OPTIONS[0];
+    const voiceAudOptions = AUDIENCE_OPTIONS.includes(
+      currentAudience as (typeof AUDIENCE_OPTIONS)[number],
+    )
+      ? [...AUDIENCE_OPTIONS]
+      : [currentAudience, ...AUDIENCE_OPTIONS];
+
+    const totalRules = countVoiceRules(vp);
+    const rulesEditorBodyHtml =
+      this.state.voiceEditorMode === "raw"
+        ? `
+          <textarea
+            id="voice-raw-textarea"
+            class="voice-md-editor"
+            spellcheck="false"
+            placeholder="# Readout Voice & Style Memory..."
+          >${escapeHtml(this.state.voiceRawDraft)}</textarea>
+          <div style="display:flex;justify-content:flex-end;gap:7px;margin-top:8px;">
+            <button type="button" class="btn btn-sm" data-action="voice-raw-reset" ${this.state.voiceSaving ? "disabled" : ""}>Reset</button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="voice-raw-save" ${this.state.voiceSaving ? "disabled" : ""}>
+              ${this.state.voiceSaving ? "Saving…" : "Save voice.md"}
+            </button>
+          </div>
+        `
+        : `
+          <div class="voice-quick-add">
+            <div class="voice-kind-pills" role="group" aria-label="Rule category">
+              <button type="button" class="preset-chip ${this.state.voiceNewRuleKind === "preference" ? "active" : ""}" data-voice-kind="preference">+ Add preference</button>
+              <button type="button" class="preset-chip ${this.state.voiceNewRuleKind === "avoid" ? "active" : ""}" data-voice-kind="avoid">+ Avoid</button>
+              <button type="button" class="preset-chip ${this.state.voiceNewRuleKind === "preserve" ? "active" : ""}" data-voice-kind="preserve">+ Always preserve</button>
+            </div>
+            <div class="voice-quick-row">
+              <input
+                id="voice-new-rule-input"
+                class="field-input"
+                type="text"
+                value="${escapeHtml(this.state.voiceNewRuleText)}"
+                placeholder="${
+                  this.state.voiceNewRuleKind === "avoid"
+                    ? "e.g., Avoid marketing adjectives and rhetorical headings"
+                    : this.state.voiceNewRuleKind === "preserve"
+                      ? "e.g., Always preserve SLA numbers and SQL snippets verbatim"
+                      : "e.g., Lead with concrete failure modes before design overview"
+                }"
+              />
+              <button type="button" class="btn btn-primary btn-sm" data-action="voice-add-rule" ${this.state.voiceSaving ? "disabled" : ""}>Add</button>
+            </div>
+          </div>
+
+          <label class="field-label" style="margin-top:10px;">
+            Default Audience
+            <select class="field-select" id="voice-default-audience">
+              ${voiceAudOptions
+                .map(
+                  (aud) =>
+                    `<option value="${escapeHtml(aud)}" ${currentAudience === aud ? "selected" : ""}>${escapeHtml(aud)}</option>`,
+                )
+                .join("")}
+            </select>
+          </label>
+
+          ${
+            totalRules === 0
+              ? `<p class="settings-note" style="margin-top:10px;">No custom rules saved yet. Add your first preference above or check <strong>Save this note to My Voice</strong> while refining.</p>`
+              : `
+                ${renderRuleGroup("Core Voice Preferences", vp.preferences)}
+                ${renderRuleGroup("Always Preserve", vp.preserve)}
+                ${renderRuleGroup("Avoid", vp.avoid)}
+                ${renderRuleGroup("Saved Taste Notes", vp.taste_notes ?? [])}
+              `
+          }
+        `;
+
+    const editorCardHtml = `
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Voice Rules (${totalRules})</span>
+          <div class="segmented" role="tablist" aria-label="Voice editor mode">
+            <button type="button" class="segmented-btn ${this.state.voiceEditorMode === "rules" ? "active" : ""}" data-voice-mode="rules">Rules</button>
+            <button type="button" class="segmented-btn ${this.state.voiceEditorMode === "raw" ? "active" : ""}" data-voice-mode="raw">voice.md</button>
+          </div>
+        </div>
+        ${rulesEditorBodyHtml}
+      </div>
+    `;
+
+    this.inspectorScrollEl.innerHTML = `${errorHtml}${pathCardHtml}${tendencyCardHtml}${editorCardHtml}`;
+    this.bindVoiceInspectorEvents();
+  }
+
+  private bindVoiceInspectorEvents(): void {
+    this.inspectorScrollEl
+      .querySelector('[data-action="copy-voice-path"]')
+      ?.addEventListener("click", () => {
+        if (this.state.voiceProfile?.path) {
+          void this.copyTextToClipboard(this.state.voiceProfile.path, "Copied voice.md path");
+        }
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="dismiss-voice-error"]')
+      ?.addEventListener("click", () => {
+        this.state.voiceError = null;
+        this.renderInspector();
+      });
+
+    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-voice-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.voiceMode as VoiceEditorMode;
+        if (nextMode !== this.state.voiceEditorMode) {
+          this.state.voiceEditorMode = nextMode;
+          if (nextMode === "raw" && this.state.voiceProfile) {
+            this.state.voiceRawDraft = this.state.voiceProfile.markdown || "";
+          }
+          this.renderInspector();
+        }
+      });
+    });
+
+    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-voice-kind]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.state.voiceNewRuleKind = btn.dataset.voiceKind as Exclude<VoiceRuleCategory, "taste_note">;
+        this.renderInspector();
+        requestAnimationFrame(() => {
+          this.inspectorScrollEl.querySelector<HTMLInputElement>("#voice-new-rule-input")?.focus();
+        });
+      });
+    });
+
+    const newRuleInput = this.inspectorScrollEl.querySelector<HTMLInputElement>("#voice-new-rule-input");
+    const submitNewRule = async () => {
+      const text = (newRuleInput?.value ?? this.state.voiceNewRuleText).trim();
+      if (!text) return;
+      this.state.voiceNewRuleText = "";
+      const ok = await this.saveTasteNoteToVoice(text, this.state.voiceNewRuleKind);
+      if (ok) {
+        this.showToast("Added rule to voice.md");
+      }
+    };
+
+    newRuleInput?.addEventListener("input", () => {
+      this.state.voiceNewRuleText = newRuleInput.value;
+    });
+    newRuleInput?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void submitNewRule();
+      }
+    });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="voice-add-rule"]')
+      ?.addEventListener("click", () => {
+        void submitNewRule();
+      });
+
+    const audSelect = this.inspectorScrollEl.querySelector<HTMLSelectElement>(
+      "#voice-default-audience",
+    );
+    audSelect?.addEventListener("change", () => {
+      void this.updateVoiceDefaultAudience(audSelect.value);
+    });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>("[data-remove-voice-rule]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const rule = btn.dataset.removeVoiceRule ?? "";
+          if (rule) {
+            void this.removeVoiceRule(rule);
+          }
+        });
+      });
+
+    const rawTa = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>("#voice-raw-textarea");
+    rawTa?.addEventListener("input", () => {
+      this.state.voiceRawDraft = rawTa.value;
+    });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="voice-raw-reset"]')
+      ?.addEventListener("click", () => {
+        this.state.voiceRawDraft = this.state.voiceProfile?.markdown || "";
+        this.renderInspector();
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="voice-raw-save"]')
+      ?.addEventListener("click", () => {
+        void this.saveVoiceMarkdownRaw(this.state.voiceRawDraft);
+      });
+  }
+
   // ========================================================================
   // Full-Document Review Inspector
   // ========================================================================
@@ -2223,6 +3768,7 @@ class ReadoutApp {
       : "";
 
     const docRes = this.state.docResult;
+    const hasDoc = this.state.markdown.trim().length > 0;
     if (!docRes) {
       this.inspectorScrollEl.innerHTML = `
         ${errorHtml}
@@ -2231,7 +3777,7 @@ class ReadoutApp {
           <p class="settings-note">
             Run <strong>Polish Full Doc</strong> to compare <strong>Crisp Rewrite</strong> and <strong>Steady Edit</strong> across every <code>##</code> section in parallel. Clear winners are pre-selected automatically, and any divergent sections queue up here for quick side-by-side selection.
           </p>
-          <button class="btn btn-primary" data-action="trigger-doc-polish">✦ Polish Full Doc</button>
+          <button class="btn btn-primary" data-action="trigger-doc-polish" ${!hasDoc ? "disabled" : ""}>✦ Polish Full Doc</button>
         </div>
       `;
       this.inspectorScrollEl
@@ -2338,7 +3884,7 @@ class ReadoutApp {
       const engineRows = entries
         .map(([id, cand]) => {
           const meta = EDITORIAL_MODE_META[id];
-          return `<div>${escapeHtml(meta.label)} → <strong>${meta.checkpoint}</strong> · slop ${cand.prose_slop.toFixed(2)} · ${cand.latency_s.toFixed(1)}s</div>`;
+          return `<div>${escapeHtml(meta.label)} · slop ${cand.prose_slop.toFixed(2)} · ${cand.latency_s.toFixed(1)}s</div>`;
         })
         .join("");
 
@@ -2375,7 +3921,7 @@ class ReadoutApp {
         </div>
 
         <details class="engine-details">
-          <summary>Engine details</summary>
+          <summary>Run details</summary>
           <div class="engine-details-body">
             ${engineRows}
             <div>Section agreement: ${Math.round((activeSec.pair_similarity ?? 0) * 100)}% · Source slop: ${activeSec.src_prose_slop.toFixed(2)}</div>
@@ -2494,7 +4040,7 @@ class ReadoutApp {
   }
 
   // ========================================================================
-  // End-of-Session Slop & Voice Improvement Scorecard Modal
+  // End-of-Session Slop, Voice & Clarity Scorecard Modal
   // ========================================================================
 
   private renderScorecardModal(): void {
@@ -2540,11 +4086,11 @@ class ReadoutApp {
 
     this.scorecardHostEl.innerHTML = `
       <div class="scorecard-backdrop" data-action="close-scorecard-backdrop">
-        <div class="scorecard-modal" role="dialog" aria-modal="true" aria-label="Slop & Voice Improvement Scorecard">
+        <div class="scorecard-modal" role="dialog" aria-modal="true" aria-label="Slop, Voice & Clarity Scorecard">
           <div class="scorecard-header">
             <div>
               <div class="scorecard-eyebrow">Readout Scorecard</div>
-              <h2 class="scorecard-title">Slop &amp; Voice Improvement</h2>
+              <h2 class="scorecard-title">Slop, Voice &amp; Clarity Improvement</h2>
             </div>
             <button class="btn btn-ghost btn-sm" data-action="close-scorecard" aria-label="Close scorecard">✕</button>
           </div>
@@ -2615,10 +4161,29 @@ class ReadoutApp {
       ?.addEventListener("click", () => {
         void this.handleSendScorecardToChat();
       });
+
+    const remaining = this.state.scorecardResult?.remaining_suggestions ?? [];
+    if (remaining.length > 0) {
+      const remById = new Map<string, TighteningSuggestion>();
+      for (const s of remaining) {
+        remById.set(s.id, s);
+      }
+      this.scorecardHostEl
+        .querySelectorAll<HTMLButtonElement>("[data-scorecard-tighten-id]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const target = remById.get(btn.dataset.scorecardTightenId ?? "");
+            if (target) {
+              this.highlightAndTightenSuggestion(target);
+            }
+          });
+        });
+    }
   }
 
   private buildScorecardBodyHtml(sc: ScorecardResult): string {
     const h = sc.headline;
+    const remaining = sc.remaining_suggestions ?? [];
 
     // Hero KPI 1: Voice Directness Boost
     let voiceKpiVal = "0.0%";
@@ -2629,18 +4194,28 @@ class ReadoutApp {
     } else if (h.voice_boost_pct < 0) {
       voiceKpiVal = `${h.voice_boost_pct.toFixed(1)}%`;
       voiceTone = "negative";
-    } else if (h.voice_directness_after >= 99.9) {
+    } else if (h.voice_directness_after >= 99.9 && remaining.length === 0) {
       voiceKpiVal = "100 / 100";
       voiceTone = "positive";
+    } else {
+      voiceKpiVal = `${h.voice_directness_after.toFixed(1)} / 100`;
+      voiceTone = "neutral";
     }
     const voiceSub = `${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)} / 100`;
 
     // Hero KPI 2: Slop Reduction
     let slopKpiVal = "0.0%";
     let slopTone: "positive" | "negative" | "neutral" = "neutral";
+    let slopSub = `${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)}`;
     if (h.prose_slop_before === 0 && h.prose_slop_after === 0) {
-      slopKpiVal = "Already clean";
-      slopTone = "positive";
+      if (remaining.length > 0) {
+        slopKpiVal = "0.00 slop";
+        slopTone = "neutral";
+        slopSub = `${remaining.length} clarity note${remaining.length === 1 ? "" : "s"} below`;
+      } else {
+        slopKpiVal = "Clean";
+        slopTone = "positive";
+      }
     } else if (h.prose_slop_before > 0 && h.prose_slop_after === 0) {
       slopKpiVal = "-100%";
       slopTone = "positive";
@@ -2651,7 +4226,6 @@ class ReadoutApp {
       slopKpiVal = `+${Math.abs(h.slop_reduction_pct).toFixed(1)}%`;
       slopTone = "negative";
     }
-    const slopSub = `${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)}`;
 
     // Hero KPI 3: Fidelity Gate
     const fidPass = h.fidelity_pass;
@@ -2665,13 +4239,12 @@ class ReadoutApp {
           ? "All facts & structure intact"
           : `${sc.fidelity.blockers.length} blocker(s) found`;
 
-    // Session breakdown line
     const sessionSummary =
       h.edits_accepted > 0
         ? `<strong>${h.edits_accepted}</strong> edit${h.edits_accepted === 1 ? "" : "s"} accepted: <strong>${h.crisp_picks}</strong> Crisp Rewrite · <strong>${h.steady_picks}</strong> Steady Edit`
         : `Previewing baseline vs. current document — accept edits to track session breakdown`;
 
-    // Filter defensively to guarantee only human-meaningful metrics appear
+    // Show all 13 human-meaningful Slop, Voice & Clarity metrics (filter only internal router keys)
     const visibleMetrics: ScorecardMetric[] = (sc.metrics || []).filter(
       (m) => !HIDDEN_INTERNAL_METRIC_IDS.has(m.id.toLowerCase()),
     );
@@ -2701,10 +4274,47 @@ class ReadoutApp {
         ? `<div class="decision-banner tiebreak"><div class="decision-banner-head"><span>Fidelity Notes</span></div><div class="decision-banner-reason">${escapeHtml(sc.fidelity.warnings.join(", "))}</div></div>`
         : "";
 
+    const remainingHtml =
+      remaining.length > 0
+        ? `
+          <div class="scorecard-remaining">
+            <div class="scorecard-remaining-head">
+              <span class="scorecard-remaining-title">
+                Still worth tightening
+                <span class="pill-badge ${remaining.some((r) => r.severity === "high") ? "danger" : "warm"}">${remaining.length}</span>
+              </span>
+              <span class="settings-note">1-click jump back into Refine</span>
+            </div>
+            <div class="scorecard-remaining-list">
+              ${remaining
+                .slice(0, 6)
+                .map(
+                  (item) => `
+                    <div class="remaining-item">
+                      <div class="remaining-item-body">
+                        <span class="sev-dot sev-${item.severity}"></span>
+                        <div class="remaining-item-text">
+                          <div class="remaining-item-title">
+                            ${escapeHtml(item.title)}
+                            ${item.heading ? `<span style="font-weight:500;color:var(--text-muted);"> · ${escapeHtml(item.heading)}</span>` : ""}
+                          </div>
+                          ${item.detail ? `<div class="remaining-item-detail">${escapeHtml(item.detail)}</div>` : ""}
+                        </div>
+                      </div>
+                      <button type="button" class="btn btn-sm" data-scorecard-tighten-id="${escapeHtml(item.id)}">Tighten →</button>
+                    </div>
+                  `,
+                )
+                .join("")}
+            </div>
+          </div>
+        `
+        : "";
+
     return `
       <div class="scorecard-kpis">
         <div class="kpi-pill ${voiceTone === "positive" ? "is-positive" : voiceTone === "negative" ? "is-negative" : ""}">
-          <span class="kpi-label">Voice Directness Boost</span>
+          <span class="kpi-label">Voice Directness</span>
           <span class="kpi-value ${voiceTone}">${escapeHtml(voiceKpiVal)}</span>
           <span class="kpi-sub">${escapeHtml(voiceSub)}</span>
         </div>
@@ -2724,7 +4334,7 @@ class ReadoutApp {
 
       <div class="scorecard-session-strip">
         <span>${sessionSummary}</span>
-        <span>${escapeHtml(this.state.title || "Untitled Document")}</span>
+        <span>${escapeHtml(this.state.title || "Untitled Draft")}</span>
       </div>
 
       <div class="table-wrap">
@@ -2746,6 +4356,7 @@ class ReadoutApp {
 
       ${blockersHtml}
       ${warningsHtml}
+      ${remainingHtml}
     `;
   }
 
@@ -2827,11 +4438,11 @@ class ReadoutApp {
           }
 
           <details class="engine-details">
-            <summary>Engine details</summary>
+            <summary>Editorial modes</summary>
             <div class="engine-details-body">
-              <div>Crisp Rewrite → <strong>ai_deslop_rpo</strong></div>
-              <div>Steady Edit → <strong>v3_champion_rpo</strong></div>
-              <div>Compare Both runs both checkpoints in parallel with deterministic fidelity checks.</div>
+              <div><strong>Crisp Rewrite</strong> — removes AI framing, filler, and bullet soup.</div>
+              <div><strong>Steady Edit</strong> — refines clarity while preserving structure.</div>
+              <div>Compare Both runs both takes in parallel with deterministic fidelity checks.</div>
             </div>
           </details>
         </div>
@@ -2888,7 +4499,10 @@ class ReadoutApp {
         this.state.settingsOpen = false;
         this.renderSettingsPopover();
         await this.refreshStatus();
-        void this.runInspectNow();
+        await this.refreshVoiceProfile(true);
+        if (this.state.markdown.trim()) {
+          void this.runInspectNow();
+        }
         this.showToast("Saved settings & refreshed connection");
       });
   }

@@ -1,4 +1,6 @@
-When drafting or revising substantial technical design docs, RFCs, KEPs, or architecture specs, offer to run **Readout**—either launching the interactive inline highlighter via `open_readout` so the user can highlight passages and steer tone, or polishing the full draft with `polish_document` in `best_of_2` mode before finalizing.
+Before drafting or polishing a substantial technical design doc, RFC, KEP, or architecture spec, call `get_voice_profile` (or read the platform's `voice.md` directly if running without MCP—Antigravity `${PLUGIN_DATA}/voice.md`, Claude Code `~/.claude/readout/voice.md`, Cursor `~/.cursor/readout/voice.md`, Codex `~/.codex/readout/voice.md`, CLI `~/.config/readout/voice.md`, plus repo-local `.readout/voice.md` when present) so the draft honors the user's accumulated voice rules, preserve-list, avoid-list, and default audience from the start.
+
+Offer to run **Readout**—either launching the interactive inline highlighter via `open_readout` (opening empty shows a clean paste/drop canvas with no sample RFC; when opening on a draft, pass 3–5 concrete, content-specific tightening `suggestions` alongside the Markdown) so the user can highlight passages and act on **Where to Tighten** cues (long sentences >32 words, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections—even on slop-free prose), or polishing the full draft with `polish_document` in `best_of_2` mode before finalizing.
 
 Pass `origin="ai_raw"` for freshly drafted docs and `origin="ai_human_edited"` when the user has hand-edited sections.
 
@@ -6,4 +8,6 @@ When describing editorial takes to the user, always use plain English (**Crisp R
 
 For targeted edits to specific sentences or paragraphs with user taste notes, call `polish_selection` with read-only surrounding context rather than rewriting the entire document.
 
-Whenever a polishing pass or interactive Readout feedback session finishes, always call `compute_scorecard(before_markdown, after_markdown)` (or read `scorecard` from `polish_document`) and present the **Readout Slop & Voice Improvement Scorecard** table showing before/after metrics and `%` improvements.
+Whenever the user gives stylistic feedback, taste notes, or recurring corrections (in chat or inside Readout), distill the reusable rule—never storing raw private document excerpts or secrets—and persist it via `update_voice_profile` (which creates the platform's `voice.md` automatically on first use). Let the user know briefly when a new preference is saved to `voice.md`.
+
+Whenever a polishing pass or interactive Readout feedback session finishes, always call `compute_scorecard(before_markdown, after_markdown)` (or read `scorecard` from `polish_document`) and present the **Readout Slop, Voice & Clarity Scorecard** table showing before/after metrics and `%` improvements across Voice Directness, Prose Slop, Clarity (Long Sentences, Wordy Phrases, Passive Constructions), Formatting, Structure, and the Deterministic Fidelity Gate.

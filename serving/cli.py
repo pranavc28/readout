@@ -1,4 +1,4 @@
-"""Command-line interface for Readout (`polish`, `inspect`, `scorecard`, `serve`)."""
+"""Command-line interface for Readout (`polish`, `inspect`, `scorecard`, `voice`, `serve`)."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ from pathlib import Path
 from serving.engine import ReadoutEngine
 from serving.router import inspect_document
 from serving.scorecard import compute_scorecard
+from serving.voice_memory import get_voice_profile, record_voice_preference, resolve_voice_path
 
 
 def _read_input_text(file_arg: str) -> str:
@@ -29,8 +30,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         return 0
 
     print(
-        f"Words: {report['total_words']} | Prose Slop: {report['prose_slop']:.2f} | "
-        f"Overall Slop: {report['overall_slop']:.2f}"
+        f"Words: {report['total_words']} | Voice Directness: {report['voice_directness']:.1f}/100 | "
+        f"Prose Slop: {report['prose_slop']:.2f} | Overall Slop: {report['overall_slop']:.2f}"
     )
     print(f"Recommended Mode: {report['recommended_mode']} ({report['reason']})")
     if report["sections"]:
@@ -40,8 +41,13 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             label = "Crisp Rewrite" if sec["recommended_adapter"] == "ai_deslop" else "Steady Edit"
             print(
                 f"  [{sec['sec_idx']}] {sec['heading']} ({sec['words']}w) -> "
-                f"{label} ({sec['recommended_adapter']}) | prose_slop={sec['prose_slop']:.2f} [{flags}]"
+                f"{label} ({sec['recommended_adapter']}) | voice={sec['voice_directness']:.1f}/100 "
+                f"| prose_slop={sec['prose_slop']:.2f} [{flags}]"
             )
+    if report.get("suggestions"):
+        print("\nWhere to Tighten:")
+        for sug in report["suggestions"]:
+            print(f"  [{sug['severity'].upper()}] {sug['heading']}: {sug['title']} — {sug['detail']}")
     return 0
 
 
@@ -86,6 +92,8 @@ def _cmd_polish(args: argparse.Namespace) -> int:
             audience=args.audience,
             det_retry=not args.no_det_retry,
             tiebreak_threshold=args.tiebreak_threshold,
+            use_voice_profile=not args.no_voice_profile,
+            remember_preference=bool(args.remember),
             api_key=args.api_key,
         )
 
@@ -112,6 +120,39 @@ def _cmd_polish(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
     else:
         sys.stdout.write(rewritten)
+    return 0
+
+
+def _cmd_voice(args: argparse.Namespace) -> int:
+    plat = args.platform or None
+    if args.path:
+        info = resolve_voice_path(platform=plat)
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(info["path"])
+        return 0
+
+    if args.add or args.audience:
+        profile = record_voice_preference(
+            note=args.add or "",
+            category=args.category,
+            audience=args.audience or None,
+            platform=plat,
+        )
+    else:
+        profile = get_voice_profile(platform=plat)
+
+    if args.json:
+        print(json.dumps(profile, indent=2))
+        return 0
+
+    status_label = "active" if profile["exists"] else "not created yet"
+    print(f"Voice Memory ({profile['platform']}, {status_label}): {profile['path']}")
+    if profile.get("repo_override_path"):
+        print(f"Repo Override: {profile['repo_override_path']}")
+    print()
+    sys.stdout.write(profile["markdown"].rstrip() + "\n")
     return 0
 
 
@@ -180,12 +221,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_polish.add_argument("--audience", default="peer software engineers", help="Target audience.")
     p_polish.add_argument("--no-det-retry", action="store_true", help="Disable deterministic verify & retry.")
+    p_polish.add_argument("--no-voice-profile", action="store_true", help="Skip persistent voice.md memory.")
+    p_polish.add_argument("--remember", action="store_true", help="Save --guidance / --taste to voice.md.")
     p_polish.add_argument("--tiebreak-threshold", type=float, default=0.96, help="Best-of-2 similarity threshold.")
     p_polish.add_argument("--api-key", default=None, help="Explicit Tinker API key override.")
     p_polish.add_argument("-o", "--output", default=None, help="Write polished Markdown to file.")
     p_polish.add_argument("--in-place", action="store_true", help="Overwrite input file in place.")
     p_polish.add_argument("--json", action="store_true", help="Emit full JSON result to stdout.")
     p_polish.set_defaults(func=_cmd_polish)
+
+    p_voice = sub.add_parser("voice", help="View or update persistent platform-aware voice.md preferences.")
+    p_voice.add_argument("--show", action="store_true", help="Display current voice.md profile (default).")
+    p_voice.add_argument("--add", default="", help="Append a deduplicated preference note to voice.md.")
+    p_voice.add_argument(
+        "--category",
+        choices=("preference", "avoid", "preserve", "note"),
+        default="preference",
+        help="Section category for --add (default: preference).",
+    )
+    p_voice.add_argument("--audience", default="", help="Update default target audience in voice.md.")
+    p_voice.add_argument("--path", action="store_true", help="Print the resolved voice.md file path.")
+    p_voice.add_argument(
+        "--platform",
+        choices=("antigravity", "claude", "cursor", "codex", "generic"),
+        default="",
+        help="Optional explicit platform override.",
+    )
+    p_voice.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_voice.set_defaults(func=_cmd_voice)
 
     p_serve = sub.add_parser("serve", help="Run the Readout web server + /mcp endpoint.")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0).")
