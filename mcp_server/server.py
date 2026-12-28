@@ -228,13 +228,13 @@ def create_mcp_server(
     @srv.resource(
         READOUT_UI_URI,
         name="Readout UI",
-        title="Readout",
+        title="readout",
         description=(
             "Interactive Readout MCP App editor for highlighting passages, setting taste instructions, "
             "comparing Full Rewrite vs Light Edit, managing voice.md memory, and reviewing the Slop & Voice Scorecard."
         ),
         mime_type="text/html;profile=mcp-app",
-        meta={"ui": {"prefersBorder": False}},
+        meta={"ui": {"prefersBorder": False, "permissions": {"clipboardWrite": {}}}},
     )
     def readout_ui_resource() -> str:
         return load_app_html()
@@ -341,7 +341,7 @@ def create_mcp_server(
 
     @srv.tool(
         name="open_readout",
-        title="Readout",
+        title="readout",
         description=(
             "Open Readout in the side pane. Pass `markdown` directly to route a draft generated in chat into Readout "
             "(no file on disk required), pass `file_path` for a workspace file, or omit both for a clean blank "
@@ -353,18 +353,18 @@ def create_mcp_server(
             "ui/resourceUri": READOUT_UI_URI,
             "openai/outputTemplate": READOUT_UI_URI,
             "openai/widgetAccessible": True,
-            "openai/toolInvocation/invoking": "Opening Readout…",
-            "openai/toolInvocation/invoked": "Readout ready",
+            "openai/toolInvocation/invoking": "Opening readout…",
+            "openai/toolInvocation/invoked": "readout ready",
             "com.google.antigravity/ui": {
                 "entrypoints": [
                     {
                         "type": "aux_pane",
-                        "title": "Readout",
+                        "title": "readout",
                         "hideFloatingComposer": True,
                     },
                     {
                         "type": "global",
-                        "title": "Readout",
+                        "title": "readout",
                     },
                 ]
             },

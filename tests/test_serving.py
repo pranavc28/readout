@@ -1292,16 +1292,16 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
 
             # Check open_readout metadata & optional schema
             readout_tool = tools["open_readout"]
-            self.assertEqual(readout_tool.title, "Readout")
+            self.assertEqual(readout_tool.title, "readout")
             assert readout_tool.meta is not None
             self.assertEqual(readout_tool.meta["ui"]["resourceUri"], "ui://readout/app.html")
             entrypoints = readout_tool.meta["com.google.antigravity/ui"]["entrypoints"]
             ep_types = {ep["type"]: ep for ep in entrypoints}
             self.assertIn("aux_pane", ep_types)
-            self.assertEqual(ep_types["aux_pane"]["title"], "Readout")
+            self.assertEqual(ep_types["aux_pane"]["title"], "readout")
             self.assertTrue(ep_types["aux_pane"]["hideFloatingComposer"])
             self.assertIn("global", ep_types)
-            self.assertEqual(ep_types["global"]["title"], "Readout")
+            self.assertEqual(ep_types["global"]["title"], "readout")
             self.assertFalse(readout_tool.input_schema.get("required"))
 
             # Check app-only visibility metadata on all app_* tools
@@ -1322,7 +1322,10 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
 
             ui_res = resources["ui://readout/app.html"]
             self.assertEqual(ui_res.mime_type, "text/html;profile=mcp-app")
-            self.assertEqual(ui_res.meta, {"ui": {"prefersBorder": False}})
+            self.assertEqual(
+                ui_res.meta,
+                {"ui": {"prefersBorder": False, "permissions": {"clipboardWrite": {}}}},
+            )
 
             status_contents = await srv.read_resource("readout://status")
             status_json = json.loads(status_contents[0].content)
@@ -1494,6 +1497,12 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
         self.assertIn("Undo batch", html)
         self.assertIn("Try stronger", html)
         self.assertIn("ready-pill", html)
+        self.assertIn("#0038FF", html)
+        self.assertIn('<span class="brand-name">readout</span>', html)
+        self.assertIn("Export to Google Docs", html)
+        self.assertIn("https://docs.new", html)
+        self.assertIn("Download .docx", html)
+        self.assertIn("word/document.xml", html)
         self.assertIn("readout-cue-mark", html)
         self.assertIn("Style Guide", html)
         self.assertIn("Apply All", html)

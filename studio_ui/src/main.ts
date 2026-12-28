@@ -3,6 +3,12 @@ import { ReadoutBridge } from "./bridge";
 import { computeWordDiff, escapeHtml } from "./diff";
 import { ICONS, readoutLogoSvg } from "./icons";
 import {
+  buildGoogleDocsDocxBytes,
+  buildGoogleDocsHtml,
+  copyGoogleDocsHtmlToClipboard,
+  sanitizeExportFilename,
+} from "./gdocsExport";
+import {
   applyInlineDomHighlight,
   buildMermaidProtectedSlabHtml,
   countWords,
@@ -208,6 +214,10 @@ interface ReadoutState {
 
   undoStack: UndoSnapshot[];
   moreMenuOpen: boolean;
+  gdocsMenuOpen: boolean;
+  gdocsExporting: boolean;
+  gdocsLastCopied: boolean | null;
+  gdocsLastOpened: boolean | null;
   settingsOpen: boolean;
   showByokPlaintext: boolean;
   floatingPill: { x: number; y: number } | null;
@@ -570,6 +580,10 @@ class ReadoutApp {
 
       undoStack: [],
       moreMenuOpen: false,
+      gdocsMenuOpen: false,
+      gdocsExporting: false,
+      gdocsLastCopied: null,
+      gdocsLastOpened: null,
       settingsOpen: false,
       showByokPlaintext: false,
       floatingPill: null,
@@ -991,6 +1005,10 @@ class ReadoutApp {
         this.state.moreMenuOpen = false;
         this.renderToolbar();
       }
+      if (this.state.gdocsMenuOpen && !target?.closest(".gdocs-menu-wrap")) {
+        this.state.gdocsMenuOpen = false;
+        this.renderToolbar();
+      }
     });
 
     // Snappy Keyboard Shortcuts (1 / 2 / D / Esc / Cmd+Z)
@@ -1004,6 +1022,12 @@ class ReadoutApp {
         Boolean(activeEl?.isContentEditable);
 
       if (ev.key === "Escape") {
+        if (this.state.gdocsMenuOpen) {
+          ev.preventDefault();
+          this.state.gdocsMenuOpen = false;
+          this.renderToolbar();
+          return;
+        }
         if (this.state.moreMenuOpen) {
           ev.preventDefault();
           this.state.moreMenuOpen = false;
@@ -3465,6 +3489,78 @@ class ReadoutApp {
     }
   }
 
+  private async handleExportToGoogleDocs(): Promise<void> {
+    if (!this.state.markdown.trim() || this.state.gdocsExporting) return;
+    this.state.gdocsExporting = true;
+    this.renderToolbar();
+
+    try {
+      const { html, plainText } = await buildGoogleDocsHtml(
+        this.state.markdown,
+        this.state.title,
+        this.renderedPaperEl,
+      );
+      const copied = await copyGoogleDocsHtmlToClipboard(html, plainText);
+      const opened = await this.bridge.openExternalUrl("https://docs.new");
+
+      this.state.gdocsLastCopied = copied;
+      this.state.gdocsLastOpened = opened;
+      this.state.gdocsMenuOpen = true;
+
+      const isMac =
+        typeof navigator !== "undefined" &&
+        /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+      const pasteKey = isMac ? "⌘V" : "Ctrl+V";
+      if (copied) {
+        this.showToast(`Copied with Google Docs styling — press ${pasteKey} in Google Docs`);
+      } else {
+        this.showToast("Google Docs export ready — download .docx or click Copy Styled Doc");
+      }
+    } catch (err) {
+      this.state.gdocsLastCopied = false;
+      this.state.gdocsMenuOpen = true;
+      this.showToast(
+        `Google Docs export fallback: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      this.state.gdocsExporting = false;
+      this.renderToolbar();
+    }
+  }
+
+  private async handleCopyGoogleDocsHtmlOnly(): Promise<void> {
+    if (!this.state.markdown.trim()) return;
+    const { html, plainText } = await buildGoogleDocsHtml(
+      this.state.markdown,
+      this.state.title,
+      this.renderedPaperEl,
+    );
+    const copied = await copyGoogleDocsHtmlToClipboard(html, plainText);
+    this.state.gdocsLastCopied = copied;
+    this.renderToolbar();
+    if (copied) {
+      this.showToast("Copied Google Docs–styled document to clipboard");
+    } else {
+      this.showToast("Clipboard blocked — use Download .docx instead");
+    }
+  }
+
+  private async handleDownloadGoogleDocsDocx(): Promise<void> {
+    if (!this.state.markdown.trim()) return;
+    try {
+      const bytes = buildGoogleDocsDocxBytes(this.state.markdown);
+      const filename = sanitizeExportFilename(this.state.title, ".docx");
+      await this.bridge.exportBinaryFile(
+        filename,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        bytes,
+      );
+      this.showToast(`Downloaded ${filename} (styled for Google Docs)`);
+    } catch (err) {
+      this.showToast(`Download failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   private showToast(message: string): void {
     this.state.toastText = message;
     this.renderToast();
@@ -3589,7 +3685,7 @@ class ReadoutApp {
         <div class="toolbar-left">
           <div class="brand-group">
             <span class="brand-logo">${readoutLogoSvg(26)}</span>
-            <span class="brand-name">Readout</span>
+            <span class="brand-name">readout</span>
           </div>
         </div>
 
@@ -3692,6 +3788,12 @@ class ReadoutApp {
 
           <div class="more-menu-sep"></div>
 
+          <button type="button" class="more-menu-item" role="menuitem" data-action="export-gdocs-menu" ${!hasDoc ? "disabled" : ""}>
+            <span class="more-menu-item-left">${ICONS.googleDocs}<span>Export to Google Docs</span></span>
+          </button>
+          <button type="button" class="more-menu-item" role="menuitem" data-action="export-docx" ${!hasDoc ? "disabled" : ""}>
+            <span class="more-menu-item-left">${ICONS.download}<span>Download .docx (Google Docs)</span></span>
+          </button>
           <button type="button" class="more-menu-item" role="menuitem" data-action="copy-md" ${!hasDoc ? "disabled" : ""}>
             <span class="more-menu-item-left"><span>Copy Polished Markdown</span></span>
           </button>
@@ -3715,11 +3817,52 @@ class ReadoutApp {
       `
       : "";
 
+    const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+    const pasteKey = isMac ? "⌘V" : "Ctrl+V";
+    const gdocsPopoverHtml = this.state.gdocsMenuOpen
+      ? `
+        <div class="gdocs-popover" role="dialog" aria-label="Export to Google Docs">
+          <div class="gdocs-popover-head">
+            <span class="gdocs-popover-title">${ICONS.googleDocs}<span>Export to Google Docs</span></span>
+            <button type="button" class="btn btn-ghost btn-icon btn-xs" data-action="close-gdocs-menu" aria-label="Close">
+              ${ICONS.closeSm}
+            </button>
+          </div>
+          <div class="gdocs-popover-status ${this.state.gdocsLastCopied === true ? "is-copied" : ""}">
+            ${
+              this.state.gdocsLastCopied === true
+                ? `<strong>Styled doc copied!</strong> Paste with <kbd class="kbd-badge">${pasteKey}</kbd> in your new Google Doc.`
+                : this.state.gdocsLastCopied === false
+                  ? `Clipboard access was blocked in this frame. Click <strong>Copy Styled Doc</strong> or download a native <strong>.docx</strong> file.`
+                  : `Exports with native Google Docs styling.`
+            }
+          </div>
+          <div class="gdocs-popover-styles">
+            Headings H1–H6 · Bold &amp; Italic · Lists · Tables · Code · Links
+          </div>
+          <div class="gdocs-popover-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-action="gdocs-open-new" ${!hasDoc ? "disabled" : ""}>
+              ${ICONS.externalLink}
+              <span>Open docs.new</span>
+            </button>
+            <button type="button" class="btn btn-sm" data-action="export-docx" ${!hasDoc ? "disabled" : ""}>
+              ${ICONS.download}
+              <span>Download .docx</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="gdocs-copy-html" ${!hasDoc ? "disabled" : ""}>
+              ${ICONS.copy}
+              <span>Copy Styled Doc</span>
+            </button>
+          </div>
+        </div>
+      `
+      : "";
+
     this.toolbarEl.innerHTML = `
       <div class="toolbar-left">
         <div class="brand-group">
           <span class="brand-logo">${readoutLogoSvg(26)}</span>
-          <span class="brand-name">Readout</span>
+          <span class="brand-name">readout</span>
         </div>
         <span class="toolbar-divider hide-xs" aria-hidden="true"></span>
         <input
@@ -3762,6 +3905,20 @@ class ReadoutApp {
           <span>Scorecard →</span>
           ${editsCount > 0 ? `<span class="btn-badge">${editsCount}</span>` : ""}
         </button>
+
+        <div class="gdocs-menu-wrap">
+          <button
+            class="btn btn-sm btn-gdocs"
+            data-action="export-gdocs"
+            ${!hasDoc || this.state.gdocsExporting ? "disabled" : ""}
+            aria-expanded="${this.state.gdocsMenuOpen}"
+            title="Export styled document to Google Docs (preserves Headings H1–H6, bold, italic, lists, tables, code &amp; links)"
+          >
+            ${ICONS.googleDocs}
+            <span>${this.state.gdocsExporting ? "Exporting…" : "Google Docs"}</span>
+          </button>
+          ${gdocsPopoverHtml}
+        </div>
 
         ${primaryActionHtml}
 
@@ -3831,8 +3988,47 @@ class ReadoutApp {
 
     this.toolbarEl.querySelector('[data-action="toggle-more-menu"]')?.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      this.state.gdocsMenuOpen = false;
       this.state.moreMenuOpen = !this.state.moreMenuOpen;
       this.renderToolbar();
+    });
+
+    this.toolbarEl.querySelector('[data-action="export-gdocs"]')?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.state.moreMenuOpen = false;
+      if (this.state.gdocsMenuOpen) {
+        this.state.gdocsMenuOpen = false;
+        this.renderToolbar();
+        return;
+      }
+      void this.handleExportToGoogleDocs();
+    });
+
+    this.toolbarEl.querySelector('[data-action="export-gdocs-menu"]')?.addEventListener("click", () => {
+      this.state.moreMenuOpen = false;
+      void this.handleExportToGoogleDocs();
+    });
+
+    this.toolbarEl.querySelector('[data-action="close-gdocs-menu"]')?.addEventListener("click", () => {
+      this.state.gdocsMenuOpen = false;
+      this.renderToolbar();
+    });
+
+    this.toolbarEl.querySelector('[data-action="gdocs-open-new"]')?.addEventListener("click", () => {
+      void this.bridge.openExternalUrl("https://docs.new");
+    });
+
+    this.toolbarEl.querySelector('[data-action="gdocs-copy-html"]')?.addEventListener("click", () => {
+      void this.handleCopyGoogleDocsHtmlOnly();
+    });
+
+    this.toolbarEl.querySelectorAll('[data-action="export-docx"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.state.moreMenuOpen = false;
+        this.state.gdocsMenuOpen = false;
+        this.renderToolbar();
+        void this.handleDownloadGoogleDocsDocx();
+      });
     });
 
     this.toolbarEl.querySelector('[data-action="open-voice"]')?.addEventListener("click", () => {

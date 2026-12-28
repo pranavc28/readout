@@ -4,28 +4,25 @@
  * Antigravity, Claude, ChatGPT / OpenAI Apps, Cursor, and offline Web hosts.
  */
 
-export function readoutLogoSvg(size = 26, ariaLabel = "Readout"): string {
+export function readoutLogoSvg(size = 26, ariaLabel = "readout"): string {
   const aria = ariaLabel
     ? `role="img" aria-label="${ariaLabel}"`
     : `aria-hidden="true"`;
   return `
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="${size}" height="${size}" fill="none" ${aria}>
-      <path d="M22 104 C25 85, 39 79, 54 77" stroke="#F59E0B" stroke-width="6" stroke-linecap="round" />
-      <path d="M106 104 C103 85, 89 79, 74 77" stroke="#6366F1" stroke-width="6" stroke-linecap="round" />
-      <circle cx="22" cy="104" r="6" fill="#F59E0B" />
-      <circle cx="106" cy="104" r="6" fill="#6366F1" />
-      <path d="M64 16 L88 52 L75 77 L53 77 L40 52 Z" fill="#6366F1" fill-opacity="0.18" stroke="#6366F1" stroke-width="6" stroke-linejoin="round" />
-      <line x1="64" y1="19" x2="64" y2="49" stroke="#818CF8" stroke-width="4.5" stroke-linecap="round" />
-      <circle cx="64" cy="54" r="5.5" fill="#F59E0B" />
-      <line x1="48" y1="86" x2="80" y2="86" stroke="#818CF8" stroke-width="5" stroke-linecap="round" />
-      <line x1="54" y1="96" x2="74" y2="96" stroke="#6366F1" stroke-width="4" stroke-linecap="round" stroke-opacity="0.85" />
-      <path d="M99 18 L102 26.5 L110.5 29.5 L102 32.5 L99 41 L96 32.5 L87.5 29.5 L96 26.5 Z" fill="#F59E0B" />
-      <circle cx="29" cy="31" r="4.5" fill="#818CF8" />
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="61 60 900 900" width="${size}" height="${size}" fill="none" ${aria}>
+      <path d="M159.5 284 H611 C736 284 778 385 778 475 H725 C650 475 610 535 610 555 C610 515 603 441 518 441 H159.5 A78.5 78.5 0 0 1 159.5 284 Z" fill="#0038FF" />
+      <rect x="81" y="523" width="478" height="151" rx="75.5" fill="#0038FF" />
+      <rect x="81" y="747" width="478" height="151" rx="75.5" fill="#0038FF" />
+      <path d="M806 123 C806 181 865 253 941 253 C865 253 806 330 806 388 C806 330 750 253 674 253 C750 253 806 181 806 123 Z" fill="#0038FF" />
     </svg>
   `.trim();
 }
 
 export const ICONS = {
+  googleDocs: `<svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z" fill="#4285F4"/><path d="M14 2v5h5l-5-5Z" fill="#A1C2FA"/><rect x="7.5" y="10.5" width="9" height="1.6" rx="0.8" fill="#FFFFFF"/><rect x="7.5" y="13.7" width="9" height="1.6" rx="0.8" fill="#FFFFFF"/><rect x="7.5" y="16.9" width="6" height="1.6" rx="0.8" fill="#FFFFFF"/></svg>`,
+  externalLink: `<svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`,
+  download: `<svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
+  copy: `<svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
   chat: `<svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
   article: `<svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
   code: `<svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`,

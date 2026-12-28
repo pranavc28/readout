@@ -172,6 +172,7 @@ export class ReadoutBridge {
     canSendMessage: false,
   };
   private canDownloadViaHost = false;
+  private canOpenLinksViaHost = false;
   private cachedMcpStatus: StatusResult | null = null;
   private callbacks: BridgeCallbacks;
   private connectTimeoutMs: number;
@@ -334,6 +335,7 @@ export class ReadoutBridge {
           canSendMessage: Boolean(hostCaps?.message),
         };
         this.canDownloadViaHost = Boolean(hostCaps?.downloadFile);
+        this.canOpenLinksViaHost = Boolean(hostCaps?.openLinks);
         return "mcp";
       } catch {
         try {
@@ -356,6 +358,7 @@ export class ReadoutBridge {
         canSendMessage: typeof window.openai.sendFollowUpMessage === "function",
       };
       this.canDownloadViaHost = false;
+      this.canOpenLinksViaHost = typeof window.openai.openExternal === "function";
       this.applyOpenAiGlobals(window.openai);
 
       if (!this.openAiGlobalsListenerBound) {
@@ -375,6 +378,7 @@ export class ReadoutBridge {
     this.hostLabel = "Web API";
     this.capabilities = { canUpdateModelContext: false, canSendMessage: false };
     this.canDownloadViaHost = false;
+    this.canOpenLinksViaHost = false;
     applyDocumentTheme(this.getSavedTheme());
     return "web";
   }
@@ -698,6 +702,72 @@ export class ReadoutBridge {
     }
 
     throw new Error("Host does not support sendMessage.");
+  }
+
+  async openExternalUrl(url: string): Promise<boolean> {
+    if (this.mode === "mcp" && this.app && this.canOpenLinksViaHost) {
+      try {
+        const res = await this.app.openLink({ url });
+        if (!res.isError) return true;
+      } catch {
+        // Fall through to window.open
+      }
+    }
+
+    if (this.mode === "openai" && this.openaiHost?.openExternal) {
+      try {
+        this.openaiHost.openExternal({ href: url });
+        return true;
+      } catch {
+        // Fall through
+      }
+    }
+
+    try {
+      const opened = window.open(url, "_blank", "noopener,noreferrer");
+      return Boolean(opened);
+    } catch {
+      return false;
+    }
+  }
+
+  async exportBinaryFile(filename: string, mimeType: string, bytes: Uint8Array): Promise<void> {
+    const safeName =
+      filename.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "readout-export.docx";
+
+    if (this.mode === "mcp" && this.app && this.canDownloadViaHost) {
+      let binary = "";
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+      }
+      const base64 = btoa(binary);
+      const res = await this.app.downloadFile({
+        contents: [
+          {
+            type: "resource",
+            resource: {
+              uri: `file:///${safeName}`,
+              mimeType,
+              blob: base64,
+            },
+          },
+        ],
+      });
+      if (!res.isError) return;
+    }
+
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = safeName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async exportMarkdownFile(filename: string, markdown: string): Promise<void> {
