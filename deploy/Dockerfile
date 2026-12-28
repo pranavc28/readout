@@ -21,6 +21,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml ./
+COPY deploy/README.md ./deploy/README.md
 COPY serving/ ./serving/
 COPY mcp_server/ ./mcp_server/
 COPY specs/routed_mcp_server.md ./specs/routed_mcp_server.md

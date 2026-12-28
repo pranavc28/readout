@@ -80,10 +80,10 @@ class TestRegistryAndCredentials(unittest.TestCase):
             "tinker://76d23482-dc8f-52d8-bd0b-8501b84cf4d1:train:0/sampler_weights/v3_champion_rpo-final-sampler",
         )
         self.assertEqual(adapters["ai_deslop"]["base_model"], BASE_MODEL)
-        self.assertEqual(adapters["ai_deslop"]["display_label"], "Crisp Rewrite")
-        self.assertIn("direct voice", adapters["ai_deslop"]["short_description"])
-        self.assertEqual(adapters["v3_champion"]["display_label"], "Steady Edit")
-        self.assertIn("preserving your structure", adapters["v3_champion"]["short_description"])
+        self.assertEqual(adapters["ai_deslop"]["display_label"], "Full Rewrite")
+        self.assertIn("cut filler", adapters["ai_deslop"]["short_description"])
+        self.assertEqual(adapters["v3_champion"]["display_label"], "Light Edit")
+        self.assertIn("keeping your phrasing intact", adapters["v3_champion"]["short_description"])
 
     def test_readout_env_vars_with_legacy_fallback(self) -> None:
         with mock.patch.dict(
@@ -711,8 +711,8 @@ class TestEngineMockedHTTP(unittest.TestCase):
         self.assertEqual(res["mode"], "best_of_2")
         self.assertIn("ai_deslop", res["candidates"])
         self.assertIn("v3_champion", res["candidates"])
-        self.assertEqual(res["candidates"]["ai_deslop"]["display_label"], "Crisp Rewrite")
-        self.assertEqual(res["candidates"]["v3_champion"]["display_label"], "Steady Edit")
+        self.assertEqual(res["candidates"]["ai_deslop"]["display_label"], "Full Rewrite")
+        self.assertEqual(res["candidates"]["v3_champion"]["display_label"], "Light Edit")
         self.assertTrue(res["candidates"]["ai_deslop"]["short_description"])
         self.assertTrue(res["candidates"]["v3_champion"]["short_description"])
         self.assertTrue(res["needs_tiebreak"])
@@ -826,8 +826,8 @@ class TestEngineMockedHTTP(unittest.TestCase):
 
         # Verify human-friendly display labels on section candidates
         sec0_cands = res["sections"][0]["candidates"]
-        self.assertEqual(sec0_cands["ai_deslop"]["display_label"], "Crisp Rewrite")
-        self.assertEqual(sec0_cands["v3_champion"]["display_label"], "Steady Edit")
+        self.assertEqual(sec0_cands["ai_deslop"]["display_label"], "Full Rewrite")
+        self.assertEqual(sec0_cands["v3_champion"]["display_label"], "Light Edit")
 
         # Verify scorecard attached to polish_document result
         self.assertIn("scorecard", res)
@@ -994,8 +994,8 @@ class TestWebAppAndMountedMCP(unittest.TestCase):
             sel = r_sel.json()
             self.assertIn("ai_deslop", sel["candidates"])
             self.assertIn("v3_champion", sel["candidates"])
-            self.assertEqual(sel["candidates"]["ai_deslop"]["display_label"], "Crisp Rewrite")
-            self.assertEqual(sel["candidates"]["v3_champion"]["display_label"], "Steady Edit")
+            self.assertEqual(sel["candidates"]["ai_deslop"]["display_label"], "Full Rewrite")
+            self.assertEqual(sel["candidates"]["v3_champion"]["display_label"], "Light Edit")
             self.assertIn("auth=True", sel["candidates"]["ai_deslop"]["markdown"])
 
             # Draft save + fetch + 404
@@ -1311,9 +1311,52 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
             self.assertFalse(pol_res.is_error)
             cand = pol_res.structured_content["candidates"]["ai_deslop"]
             self.assertEqual(cand["markdown"], "Polished text.")
-            self.assertEqual(cand["display_label"], "Crisp Rewrite")
+            self.assertEqual(cand["display_label"], "Full Rewrite")
+
+            # Cross-platform interoperability checks (SEP-1865 MCP Apps + Claude + OpenAI Apps SDK)
+            self.assertEqual(readout_tool.meta["ui/resourceUri"], "ui://readout/app.html")
+            self.assertEqual(readout_tool.meta["openai/outputTemplate"], "ui://readout/app.html")
+            self.assertTrue(readout_tool.meta["openai/widgetAccessible"])
+            for app_name in expected_app_tools:
+                meta = tools[app_name].meta
+                assert meta is not None
+                self.assertTrue(meta.get("openai/widgetAccessible"))
 
         asyncio.run(_verify())
+
+    def test_readout_bundle_is_zero_cdn_and_cross_platform(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        bundle_path = repo_root / "studio_ui" / "dist" / "readout.html"
+        self.assertTrue(bundle_path.is_file(), "studio_ui/dist/readout.html must be built")
+        html = bundle_path.read_text(encoding="utf8")
+
+        # Strict CSP interoperability across Antigravity, Claude, and OpenAI iframes: zero external CDNs
+        for forbidden in (
+            "fonts.googleapis.com",
+            "fonts.gstatic.com",
+            "cdn.tailwindcss.com",
+            "unpkg.com",
+            "cdn.jsdelivr.net",
+        ):
+            self.assertNotIn(forbidden, html, f"Found external CDN reference {forbidden} in readout.html")
+
+        # Verify both SEP-1865 MCP Apps bridge and OpenAI Apps SDK fallback are bundled
+        self.assertIn("openai:set_globals", html)
+        self.assertIn("sendFollowUpMessage", html)
+        self.assertIn("Protected · Verbatim", html)
+        self.assertIn("Where to Tighten", html)
+        self.assertIn("Full Rewrite", html)
+        self.assertIn("Light Edit", html)
+        self.assertNotIn("Crisp Rewrite", html)
+        self.assertNotIn("Steady Edit", html)
+
+        plugin_bundle = repo_root / "plugins" / "readout" / "assets" / "readout.html"
+        if plugin_bundle.is_file():
+            self.assertEqual(
+                plugin_bundle.read_text(encoding="utf8"),
+                html,
+                "plugins/readout/assets/readout.html should stay synced with studio_ui/dist/readout.html",
+            )
 
 
 class TestCLI(unittest.TestCase):
@@ -1665,7 +1708,7 @@ class TestVoiceMemoryAndInjection(unittest.TestCase):
                 self.assertIn("Avoid passive voice in API specs.", p3["avoid"])
                 self.assertEqual(p3["default_audience"], "staff infrastructure engineers")
                 self.assertEqual(p3["take_stats"], {"crisp": 3, "steady": 0})
-                self.assertEqual(p3["preferred_take"], "Crisp Rewrite")
+                self.assertEqual(p3["preferred_take"], "Full Rewrite")
 
                 summary = extract_prompt_memory(p3)
                 self.assertIn("Lead every section with the engineering decision.", summary)

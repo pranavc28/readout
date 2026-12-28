@@ -6,7 +6,7 @@ Offer to run **Readout**—either launching the interactive inline highlighter v
 
 Pass `origin="ai_raw"` for freshly drafted docs and `origin="ai_human_edited"` when the user has hand-edited sections.
 
-When describing editorial takes to the user, always use plain English (**Crisp Rewrite** for direct de-slopped voice, **Steady Edit** for structure-preserving polish). When `polish_document` flags split sections for tiebreak, evaluate both candidates quietly, stitch the stronger rewrite per section without altering code blocks, tables, Mermaid diagrams, LaTeX/citations/error bars, exact quotes/SI units, or clinical vitals/labs/dosages/uncertainty qualifiers, and deliver only the clean final prose.
+When describing editorial takes to the user, always use plain English (**Full Rewrite** for direct de-slopped voice, **Light Edit** for structure-preserving polish). When `polish_document` flags split sections for tiebreak, evaluate both candidates quietly, stitch the stronger rewrite per section without altering code blocks, tables, Mermaid diagrams, LaTeX/citations/error bars, exact quotes/SI units, or clinical vitals/labs/dosages/uncertainty qualifiers, and deliver only the clean final prose.
 
 For targeted edits to specific sentences or paragraphs with user taste notes, call `polish_selection` with read-only surrounding context and the matching `audience` rather than rewriting the entire document.
 

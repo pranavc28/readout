@@ -1,6 +1,7 @@
 import "./styles.css";
 import { ReadoutBridge } from "./bridge";
 import { computeWordDiff, escapeHtml } from "./diff";
+import { ICONS, readoutLogoSvg } from "./icons";
 import {
   applyInlineDomHighlight,
   countWords,
@@ -85,15 +86,15 @@ const EDITORIAL_MODE_META: Record<
   }
 > = {
   ai_deslop: {
-    label: "Crisp Rewrite",
-    shortLabel: "Crisp",
-    subtitle: "Cuts filler, hedging, and bullet soup for direct voice",
+    label: "Full Rewrite",
+    shortLabel: "Full Rewrite",
+    subtitle: "Rewrites sentences to cut filler, hedging, and AI fluff",
     hotkey: "1",
   },
   v3_champion: {
-    label: "Steady Edit",
-    shortLabel: "Steady",
-    subtitle: "Refines flow and clarity while keeping your structure intact",
+    label: "Light Edit",
+    shortLabel: "Light Edit",
+    subtitle: "Smooths clarity and flow while keeping your phrasing intact",
     hotkey: "2",
   },
 };
@@ -117,6 +118,7 @@ type InspectorTab = "suggestions" | "selection" | "document" | "voice";
 type NarrowPane = "canvas" | "inspector";
 type SectionPick = AdapterId | "original";
 type VoiceEditorMode = "rules" | "raw";
+type SuggestionsFilter = "all" | "agent" | "clarity";
 
 interface EnrichedSuggestion extends TighteningSuggestion {
   isAgent?: boolean;
@@ -139,6 +141,7 @@ interface ReadoutState {
   inspection: InspectResult | null;
   inspectLoading: boolean;
   agentSuggestions: TighteningSuggestion[];
+  suggestionsFilter: SuggestionsFilter;
   flashedSuggestionSecIdx: number | null;
   hasAutoFocusedSuggestions: boolean;
 
@@ -193,6 +196,7 @@ interface ReadoutState {
   scorecardResult: ScorecardResult | null;
 
   undoStack: UndoSnapshot[];
+  moreMenuOpen: boolean;
   settingsOpen: boolean;
   showByokPlaintext: boolean;
   floatingPill: { x: number; y: number } | null;
@@ -206,10 +210,10 @@ function adapterLabel(id: AdapterId): string {
 function humanizeEditorialCopy(raw: string): string {
   if (!raw) return "";
   return raw
-    .replace(/\bai_deslop_rpo\b/gi, "Crisp Rewrite")
-    .replace(/\bai_deslop\b/gi, "Crisp Rewrite")
-    .replace(/\bv3_champion_rpo\b/gi, "Steady Edit")
-    .replace(/\bv3_champion\b/gi, "Steady Edit")
+    .replace(/\bai_deslop_rpo\b/gi, "Full Rewrite")
+    .replace(/\bai_deslop\b/gi, "Full Rewrite")
+    .replace(/\bv3_champion_rpo\b/gi, "Light Edit")
+    .replace(/\bv3_champion\b/gi, "Light Edit")
     .replace(/\bbest_of_2\b/gi, "Compare Both")
     .replace(/\bagent_tiebreak\b/gi, "Pick Your Favorite")
     .replace(/\bauto_accept\b/gi, "Recommended")
@@ -225,11 +229,12 @@ function formatWordDelta(sourceWords: number, candidateWords: number): string {
   return `${candidateWords}w (${delta > 0 ? `+${delta}` : delta}w)`;
 }
 
-function deriveVoiceScore(insp: InspectResult): number {
+function deriveVoiceScore(insp: InspectResult): number | null {
   if (typeof insp.voice_directness === "number" && Number.isFinite(insp.voice_directness)) {
     return Math.max(0, Math.min(100, Math.round(insp.voice_directness)));
   }
   const slop = typeof insp.prose_slop === "number" ? insp.prose_slop : insp.overall_slop;
+  if (typeof slop !== "number" || !Number.isFinite(slop)) return null;
   return Math.max(0, Math.min(100, Math.round(100 / (1 + 0.55 * Math.max(0, slop)))));
 }
 
@@ -457,6 +462,7 @@ class ReadoutApp {
   private emptySwitchBtnEl!: HTMLButtonElement;
   private emptyStartBtnEl!: HTMLButtonElement;
   private emptyWordHintEl!: HTMLElement;
+  private emptyAudienceEl!: HTMLElement;
   private fileInputEl!: HTMLInputElement;
   private renderedScrollEl!: HTMLElement;
   private renderedPaperEl!: HTMLElement;
@@ -497,6 +503,7 @@ class ReadoutApp {
       inspection: null,
       inspectLoading: false,
       agentSuggestions: [],
+      suggestionsFilter: "all",
       flashedSuggestionSecIdx: null,
       hasAutoFocusedSuggestions: false,
 
@@ -555,6 +562,7 @@ class ReadoutApp {
       scorecardResult: null,
 
       undoStack: [],
+      moreMenuOpen: false,
       settingsOpen: false,
       showByokPlaintext: false,
       floatingPill: null,
@@ -589,7 +597,7 @@ class ReadoutApp {
 
     this.renderToolbar();
     this.renderInspector();
-    if (this.state.markdown.trim()) {
+    if (this.state.markdown.trim() && !this.state.inspection) {
       void this.runInspectNow();
     }
   }
@@ -617,38 +625,46 @@ class ReadoutApp {
     this.canvasBodyEl = document.createElement("div");
     this.canvasBodyEl.className = "canvas-body";
 
-    // Calm Empty Writing Canvas (shown when launching empty or drafting initial Markdown)
+    // Calm Empty Launch Canvas (Stitch Screen 3 — zero pre-loaded sample RFC clutter)
     this.emptyCanvasStageEl = document.createElement("div");
     this.emptyCanvasStageEl.className = "empty-canvas-stage";
     this.emptyCanvasStageEl.innerHTML = `
-      <div class="empty-canvas-card">
-        <div class="empty-canvas-drop-hint">Drop your .md file to open in Readout</div>
-        <div class="empty-canvas-head">
-          <div class="empty-canvas-head-left">
-            <div class="empty-canvas-headline">Paste Markdown, drop a <code>.md</code> file, or route any chat draft straight here</div>
-            <div class="empty-canvas-tip">Tip: After drafting in chat, just say &ldquo;Open that in Readout&rdquo; (or specify an audience like &ldquo;Open in Readout for medical students&rdquo;).</div>
-          </div>
-          <button type="button" class="btn btn-sm" id="empty-switch-view-btn" style="display:none;">
-            Switch to Highlight View
-          </button>
+      <div class="empty-launch-shell">
+        <div class="empty-launch-hero">
+          <div class="empty-launch-emblem" aria-hidden="true">${readoutLogoSvg(44, "")}</div>
+          <h1 class="empty-canvas-headline">Paste Markdown, drop a .md file, or route any chat draft straight here</h1>
+          <p class="empty-canvas-tip">After drafting in chat, say &ldquo;Open that in Readout&rdquo; (or specify an audience like &ldquo;Open in Readout for PhD students in engineering&rdquo;).</p>
         </div>
-        <textarea
-          id="empty-canvas-textarea"
-          class="empty-canvas-textarea"
-          spellcheck="false"
-          placeholder="Paste Markdown here, drop a .md file, or say &quot;Open that in Readout&quot; in chat..."
-        ></textarea>
-        <div class="empty-canvas-foot">
-          <div class="empty-canvas-foot-left">
-            <button type="button" class="btn btn-ghost btn-sm" id="empty-open-file-btn">Open .md file…</button>
-            <span id="empty-word-hint">Multi-line paste auto-switches to Highlight View</span>
-          </div>
-          <div class="empty-canvas-foot-right">
-            <button type="button" class="btn btn-primary btn-sm" id="empty-start-review-btn" style="display:none;">
-              Start Reviewing →
-            </button>
+
+        <div class="empty-canvas-card">
+          <div class="empty-canvas-drop-hint">Drop your .md file to open in Readout</div>
+          <textarea
+            id="empty-canvas-textarea"
+            class="empty-canvas-textarea"
+            aria-label="Paste Markdown draft"
+            spellcheck="false"
+            placeholder="Paste your Markdown draft, RFC, architecture spec, or paper section here — or drop a .md file anywhere in this box..."
+          ></textarea>
+          <div class="empty-canvas-foot">
+            <div class="empty-canvas-foot-left">
+              <button type="button" class="btn btn-sm" id="empty-open-file-btn">
+                ${ICONS.upload}
+                <span>Choose .md file</span>
+              </button>
+              <span id="empty-word-hint">Multi-line paste auto-switches to Workbench</span>
+            </div>
+            <div class="empty-canvas-foot-right">
+              <button type="button" class="btn btn-sm" id="empty-switch-view-btn" style="display:none;">
+                Highlight View
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" id="empty-start-review-btn" disabled>
+                <span>Open in Workbench →</span>
+              </button>
+            </div>
           </div>
         </div>
+
+        <div id="empty-audience-host" class="empty-audience-block"></div>
       </div>
     `;
 
@@ -662,6 +678,9 @@ class ReadoutApp {
       "#empty-start-review-btn",
     )!;
     this.emptyWordHintEl = this.emptyCanvasStageEl.querySelector<HTMLElement>("#empty-word-hint")!;
+    this.emptyAudienceEl = this.emptyCanvasStageEl.querySelector<HTMLElement>(
+      "#empty-audience-host",
+    )!;
 
     this.fileInputEl = document.createElement("input");
     this.fileInputEl.type = "file";
@@ -959,6 +978,10 @@ class ReadoutApp {
         this.state.floatingPill = null;
         this.renderFloatingPill();
       }
+      if (this.state.moreMenuOpen && !target?.closest(".more-menu-wrap")) {
+        this.state.moreMenuOpen = false;
+        this.renderToolbar();
+      }
     });
 
     // Snappy Keyboard Shortcuts (1 / 2 / D / Esc / Cmd+Z)
@@ -972,6 +995,12 @@ class ReadoutApp {
         Boolean(activeEl?.isContentEditable);
 
       if (ev.key === "Escape") {
+        if (this.state.moreMenuOpen) {
+          ev.preventDefault();
+          this.state.moreMenuOpen = false;
+          this.renderToolbar();
+          return;
+        }
         if (this.state.addingCustomAudienceFor !== null) {
           ev.preventDefault();
           this.state.addingCustomAudienceFor = null;
@@ -1081,11 +1110,78 @@ class ReadoutApp {
   private updateEmptyCanvasControls(): void {
     const hasText = this.state.markdown.trim().length > 0;
     const words = countWords(this.state.markdown);
-    this.emptySwitchBtnEl.style.display = hasText ? "inline-flex" : "none";
-    this.emptyStartBtnEl.style.display = hasText ? "inline-flex" : "none";
+    this.emptySwitchBtnEl.style.display = "none";
+    this.emptyStartBtnEl.disabled = !hasText;
     this.emptyWordHintEl.textContent = hasText
       ? `${words.toLocaleString()} word${words === 1 ? "" : "s"} ready to review`
-      : "Multi-line paste auto-switches to Highlight View";
+      : "Multi-line paste auto-switches to Workbench";
+    this.renderEmptyAudienceChips();
+  }
+
+  private renderEmptyAudienceChips(): void {
+    if (!this.emptyAudienceEl) return;
+    const resolvedAudiences = this.getResolvedAudiences();
+    const activeKey = normalizeAudienceKey(this.state.audience);
+
+    const chipsHtml = resolvedAudiences
+      .map((preset) => {
+        const active = normalizeAudienceKey(preset.value) === activeKey;
+        return `
+          <button
+            type="button"
+            class="audience-pill-chip ${active ? "active" : ""}"
+            aria-pressed="${active ? "true" : "false"}"
+            data-launch-audience="${escapeHtml(preset.value)}"
+          >${escapeHtml(preset.label)}</button>
+        `;
+      })
+      .join("");
+
+    this.emptyAudienceEl.innerHTML = `
+      <div class="empty-audience-head">
+        <span class="empty-audience-label">Pre-select audience</span>
+        <span class="empty-audience-precedence">Taste note &gt; voice.md &gt; Audience defaults</span>
+      </div>
+      <div class="empty-audience-chips" role="group" aria-label="Pre-select audience">
+        ${chipsHtml}
+        <button type="button" class="audience-pill-chip is-add" data-launch-add-audience="true">
+          + Add custom audience…
+        </button>
+      </div>
+    `;
+
+    this.emptyAudienceEl
+      .querySelectorAll<HTMLButtonElement>("[data-launch-audience]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const val = btn.dataset.launchAudience ?? "";
+          if (!val) return;
+          this.state.audience = this.resolveAudienceValue(val);
+          this.state.audienceTouchedByUser = true;
+          this.renderEmptyAudienceChips();
+          this.renderToolbar();
+        });
+      });
+
+    this.emptyAudienceEl
+      .querySelector('[data-launch-add-audience="true"]')
+      ?.addEventListener("click", () => {
+        this.state.inspectorTab = "voice";
+        this.state.addingCustomAudienceFor = "voice";
+        this.state.customAudienceDraft = "";
+        this.state.narrowPane = "inspector";
+        this.workspaceEl.dataset.activePane = "inspector";
+        this.updateWorkspaceWidthClass();
+        this.renderToolbar();
+        this.renderMobileTabs();
+        this.renderInspector();
+        if (!this.state.voiceProfile && !this.state.voiceLoading) {
+          void this.refreshVoiceProfile();
+        }
+        requestAnimationFrame(() => {
+          this.inspectorScrollEl.querySelector<HTMLInputElement>("#custom-audience-input")?.focus();
+        });
+      });
   }
 
   private exitEmptyCanvasToHighlightView(autoSwitched: boolean): void {
@@ -1806,6 +1902,86 @@ class ReadoutApp {
     this.focusTasteComposerIfDesktop();
   }
 
+  private expandSelectionTo(target: "sentence" | "paragraph" | "section"): void {
+    const cur = this.state.selection;
+    if (!cur) return;
+    const md = this.state.markdown;
+    const pillPos = this.state.floatingPill;
+
+    if (target === "section") {
+      const sec =
+        (cur.secIdx !== undefined
+          ? this.parsed.sections.find((s) => s.secIdx === cur.secIdx)
+          : undefined) ??
+        this.parsed.sections.find(
+          (s) => cur.startOffset >= s.startOffset && cur.startOffset < s.endOffset,
+        );
+      if (sec) {
+        const nextSel = createActiveSelection(md, sec.startOffset, sec.endOffset, {
+          granularity: "section",
+          label: `Section: ${sec.heading}`,
+          secIdx: sec.secIdx,
+        });
+        this.setActiveSelection(nextSel, pillPos);
+        return;
+      }
+    }
+
+    const enclosingBlock =
+      (cur.blockId !== undefined
+        ? this.parsed.blocks.find((b) => b.id === cur.blockId)
+        : undefined) ??
+      this.parsed.blocks.find(
+        (b) => cur.startOffset >= b.startOffset && cur.startOffset < b.endOffset,
+      );
+
+    if (target === "paragraph" && enclosingBlock) {
+      const nextSel = createActiveSelection(md, enclosingBlock.startOffset, enclosingBlock.endOffset, {
+        granularity: "paragraph",
+        label: "Paragraph",
+        secIdx: enclosingBlock.secIdx,
+        blockId: enclosingBlock.id,
+      });
+      this.setActiveSelection(nextSel, pillPos);
+      return;
+    }
+
+    if (target === "sentence" && enclosingBlock) {
+      const blockText = md.slice(enclosingBlock.startOffset, enclosingBlock.endOffset);
+      const relStart = Math.max(0, cur.startOffset - enclosingBlock.startOffset);
+      const relEnd = Math.min(blockText.length, Math.max(relStart + 1, cur.endOffset - enclosingBlock.startOffset));
+
+      // Find nearest sentence boundaries inside the enclosing block
+      let sentStart = 0;
+      const before = blockText.slice(0, relStart);
+      const prevEnd = before.search(/[.!?]["')\]]*\s+[^.!?]*$/);
+      if (prevEnd !== -1) {
+        const m = before.slice(prevEnd).match(/^[.!?]["')\]]*\s+/);
+        sentStart = prevEnd + (m ? m[0].length : 0);
+      }
+
+      let sentEnd = blockText.length;
+      const after = blockText.slice(relEnd);
+      const nextStop = after.search(/[.!?]["')\]]*(?:\s|$)/);
+      if (nextStop !== -1) {
+        const m = after.slice(nextStop).match(/^[.!?]["')\]]*/);
+        sentEnd = relEnd + nextStop + (m ? m[0].length : 1);
+      }
+
+      const absStart = enclosingBlock.startOffset + sentStart;
+      const absEnd = enclosingBlock.startOffset + sentEnd;
+      if (absEnd > absStart) {
+        const nextSel = createActiveSelection(md, absStart, absEnd, {
+          granularity: "sentence",
+          label: "Sentence",
+          secIdx: enclosingBlock.secIdx,
+          blockId: enclosingBlock.id,
+        });
+        this.setActiveSelection(nextSel, pillPos);
+      }
+    }
+  }
+
   private focusTasteComposerIfDesktop(): void {
     if (window.innerWidth > 900) {
       requestAnimationFrame(() => {
@@ -2240,7 +2416,7 @@ class ReadoutApp {
         `- **Voice Directness:** ${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)} / 100 (${voiceDelta})`,
         `- **Prose Slop:** ${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)} (${slopDelta})`,
         `- **Fidelity Gate:** ${h.fidelity_pass ? "PASS" : "CHECK"} (${h.structured_blocks_preserved} structured blocks preserved)`,
-        `- **Session Edits:** ${h.edits_accepted} accepted (${h.crisp_picks} Crisp Rewrite · ${h.steady_picks} Steady Edit)`,
+        `- **Session Edits:** ${h.edits_accepted} accepted (${h.crisp_picks} Full Rewrite · ${h.steady_picks} Light Edit)`,
         "",
         sc.markdown_table,
         "",
@@ -2341,12 +2517,12 @@ class ReadoutApp {
         ];
         if (r.candidates.ai_deslop) {
           parts.push(
-            `- **Crisp Rewrite**: ${r.candidates.ai_deslop.det_pass ? "Pass" : "Check"}, ${r.candidates.ai_deslop.words}w`,
+            `- **Full Rewrite**: ${r.candidates.ai_deslop.det_pass ? "Pass" : "Check"}, ${r.candidates.ai_deslop.words}w`,
           );
         }
         if (r.candidates.v3_champion) {
           parts.push(
-            `- **Steady Edit**: ${r.candidates.v3_champion.det_pass ? "Pass" : "Check"}, ${r.candidates.v3_champion.words}w`,
+            `- **Light Edit**: ${r.candidates.v3_champion.det_pass ? "Pass" : "Check"}, ${r.candidates.v3_champion.words}w`,
           );
         }
         candidatesSummary = parts.join("\n");
@@ -2422,9 +2598,12 @@ class ReadoutApp {
   }
 
   private updateWorkspaceWidthClass(): void {
+    const isEmptyLaunch = this.isShowingEmptyCanvas() && this.state.inspectorTab !== "voice";
+    this.workspaceEl.classList.toggle("is-empty-launch", isEmptyLaunch);
     const hasSideBySide =
-      (this.state.inspectorTab === "selection" && Boolean(this.state.selectionResult)) ||
-      (this.state.inspectorTab === "document" && Boolean(this.state.docResult));
+      !isEmptyLaunch &&
+      ((this.state.inspectorTab === "selection" && Boolean(this.state.selectionResult)) ||
+        (this.state.inspectorTab === "document" && Boolean(this.state.docResult)));
     this.workspaceEl.classList.toggle("wide-inspector", hasSideBySide);
   }
 
@@ -2461,7 +2640,7 @@ class ReadoutApp {
     const hasByok = Boolean(this.bridge.getByokKey());
     const st = this.state.status;
 
-    if (mode === "mcp") {
+    if (mode === "mcp" || mode === "openai") {
       if (st?.tinker_ready === false || st?.ready === false) {
         return { state: "warn", label: "Key Needed" };
       }
@@ -2518,24 +2697,153 @@ class ReadoutApp {
     const badge = this.computeStatusBadge();
     const busy = this.state.polishingSelection || this.state.polishingDoc;
     const hasDoc = this.state.markdown.trim().length > 0;
+    const isEmptyLaunch = this.isShowingEmptyCanvas();
     const undoCount = this.state.undoStack.length;
     const editsCount = this.state.sessionStats.editsAccepted;
     const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
     const voiceTabActive = this.state.inspectorTab === "voice";
     const canSendChat = this.bridge.hasCapability("message");
     const showFromChatPill = this.state.sourceKind === "chat" && hasDoc;
-    const showToolbarSendChat = canSendChat && hasDoc && (editsCount > 0 || showFromChatPill);
+
+    // Minimal calm launch header (Stitch Screen 3)
+    if (isEmptyLaunch && !hasDoc) {
+      this.toolbarEl.innerHTML = `
+        <div class="toolbar-left">
+          <div class="brand-group">
+            <span class="brand-logo">${readoutLogoSvg(26)}</span>
+            <span class="brand-name">Readout</span>
+          </div>
+        </div>
+
+        <div class="toolbar-right">
+          <button
+            class="btn btn-ghost btn-sm ${voiceTabActive ? "btn-voice-active" : ""}"
+            data-action="open-voice"
+            title="Open My Voice memory (voice.md)"
+          >
+            ${ICONS.tune}
+            <span>My Voice</span>
+            ${voiceRulesCount > 0 ? `<span class="btn-badge tab-badge-brand">${voiceRulesCount}</span>` : ""}
+          </button>
+          <button class="btn btn-sm" data-action="import-md" title="Import a local .md file">
+            ${ICONS.upload}
+            <span>Import .md</span>
+          </button>
+          <button class="btn btn-ghost btn-icon" data-action="open-settings" aria-label="Readout settings" title="Connection &amp; theme settings">
+            ${ICONS.more}
+          </button>
+        </div>
+      `;
+
+      this.toolbarEl.querySelector('[data-action="open-voice"]')?.addEventListener("click", () => {
+        this.state.inspectorTab = this.state.inspectorTab === "voice" ? "suggestions" : "voice";
+        this.state.narrowPane = this.state.inspectorTab === "voice" ? "inspector" : "canvas";
+        this.workspaceEl.dataset.activePane = this.state.narrowPane;
+        this.updateWorkspaceWidthClass();
+        this.renderToolbar();
+        this.renderMobileTabs();
+        this.renderInspector();
+        if (!this.state.voiceProfile && !this.state.voiceLoading) {
+          void this.refreshVoiceProfile();
+        }
+      });
+
+      this.toolbarEl.querySelector('[data-action="import-md"]')?.addEventListener("click", () => {
+        this.fileInputEl.value = "";
+        this.fileInputEl.click();
+      });
+
+      this.toolbarEl.querySelector('[data-action="open-settings"]')?.addEventListener("click", () => {
+        this.state.settingsOpen = !this.state.settingsOpen;
+        this.renderSettingsPopover();
+      });
+      return;
+    }
+
+    // De-cluttered Loaded Workspace Top Bar (Stitch Screens 1 & 2)
+    const resolvedAudiences = this.getResolvedAudiences();
+    const audienceOptsHtml = buildAudienceSelectOptionsHtml(resolvedAudiences, this.state.audience);
+
+    const primaryActionHtml = canSendChat
+      ? `
+        <button
+          class="btn btn-primary btn-sm"
+          data-action="toolbar-send-chat"
+          ${!hasDoc || busy || this.state.sendingToChat ? "disabled" : ""}
+          title="Send polished Markdown &amp; Scorecard back to chat"
+        >
+          ${ICONS.send}
+          <span>${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</span>
+        </button>
+      `
+      : `
+        <button
+          class="btn btn-primary btn-sm"
+          data-action="polish-doc"
+          ${!hasDoc || busy ? "disabled" : ""}
+          title="Compare Full Rewrite &amp; Light Edit across all sections"
+        >
+          ${
+            this.state.polishingDoc
+              ? `<span class="spinner"></span><span>Polishing… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
+              : `${ICONS.sparkle}<span>Polish Full Doc</span>`
+          }
+        </button>
+      `;
+
+    const moreMenuHtml = this.state.moreMenuOpen
+      ? `
+        <div class="more-menu-popover" role="menu" aria-label="More document options">
+          <div class="more-menu-status">
+            <span class="more-menu-status-left">
+              <span class="status-dot" data-state="${badge.state}"></span>
+              <span>${escapeHtml(badge.label)}</span>
+            </span>
+            <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);">${escapeHtml(this.bridge.getHostDisplayName())}</span>
+          </div>
+
+          <button type="button" class="more-menu-item" role="menuitem" data-action="polish-doc" ${!hasDoc || busy ? "disabled" : ""}>
+            <span class="more-menu-item-left">${ICONS.sparkle}<span>${this.state.polishingDoc ? `Polishing… ${this.state.elapsedSeconds.toFixed(1)}s` : "Polish Full Doc"}</span></span>
+            <kbd class="kbd-badge">⌘⇧P</kbd>
+          </button>
+
+          <button type="button" class="more-menu-item" role="menuitem" data-action="undo" ${undoCount === 0 ? "disabled" : ""}>
+            <span class="more-menu-item-left"><span>Undo Last Edit</span></span>
+            ${undoCount > 0 ? `<span class="btn-badge">${undoCount}</span>` : `<kbd class="kbd-badge">⌘Z</kbd>`}
+          </button>
+
+          <div class="more-menu-sep"></div>
+
+          <button type="button" class="more-menu-item" role="menuitem" data-action="copy-md" ${!hasDoc ? "disabled" : ""}>
+            <span class="more-menu-item-left"><span>Copy Polished Markdown</span></span>
+          </button>
+          <button type="button" class="more-menu-item" role="menuitem" data-action="export-md" ${!hasDoc ? "disabled" : ""}>
+            <span class="more-menu-item-left"><span>Download .md</span></span>
+          </button>
+          <button type="button" class="more-menu-item" role="menuitem" data-action="import-md">
+            <span class="more-menu-item-left">${ICONS.upload}<span>Import .md File…</span></span>
+          </button>
+
+          <div class="more-menu-sep"></div>
+
+          <button type="button" class="more-menu-item" role="menuitem" data-action="open-voice">
+            <span class="more-menu-item-left">${ICONS.tune}<span>My Voice (voice.md)</span></span>
+            ${voiceRulesCount > 0 ? `<span class="btn-badge tab-badge-brand">${voiceRulesCount}</span>` : ""}
+          </button>
+          <button type="button" class="more-menu-item" role="menuitem" data-action="open-settings">
+            <span class="more-menu-item-left"><span>Settings &amp; Theme</span></span>
+          </button>
+        </div>
+      `
+      : "";
 
     this.toolbarEl.innerHTML = `
       <div class="toolbar-left">
         <div class="brand-group">
-          <span class="brand-mark" aria-hidden="true">R</span>
+          <span class="brand-logo">${readoutLogoSvg(26)}</span>
           <span class="brand-name">Readout</span>
         </div>
-        <button class="status-pill" data-action="open-settings" data-state="${badge.state}" title="Connection & API key settings">
-          <span class="status-dot"></span>
-          <span>${escapeHtml(badge.label)}</span>
-        </button>
+        <span class="toolbar-divider hide-xs" aria-hidden="true"></span>
         <input
           class="doc-title-input"
           type="text"
@@ -2545,61 +2853,80 @@ class ReadoutApp {
         />
         ${
           showFromChatPill
-            ? `<span class="source-pill source-pill-chat" title="Draft routed live from your chat conversation"><span class="source-pill-dot" aria-hidden="true"></span>From chat</span>`
+            ? `<span class="source-pill source-pill-chat" title="Draft routed live from your chat conversation">${ICONS.chat}<span>From chat</span></span>`
             : ""
         }
       </div>
 
       <div class="toolbar-center">
         <div class="segmented" role="tablist" aria-label="Document view mode">
-          <button class="segmented-btn ${this.state.viewMode === "rendered" ? "active" : ""}" data-view="rendered">Rendered</button>
-          <button class="segmented-btn ${this.state.viewMode === "markdown" ? "active" : ""}" data-view="markdown">Markdown</button>
-          <button class="segmented-btn ${this.state.viewMode === "split" ? "active" : ""}" data-view="split">Split</button>
+          <button class="segmented-btn ${this.state.viewMode === "rendered" ? "active" : ""}" data-view="rendered" role="tab" aria-selected="${this.state.viewMode === "rendered"}">${ICONS.article}<span>Rendered</span></button>
+          <button class="segmented-btn ${this.state.viewMode === "markdown" ? "active" : ""}" data-view="markdown" role="tab" aria-selected="${this.state.viewMode === "markdown"}">${ICONS.code}<span>Markdown</span></button>
+          <button class="segmented-btn ${this.state.viewMode === "split" ? "active" : ""}" data-view="split" role="tab" aria-selected="${this.state.viewMode === "split"}">${ICONS.split}<span>Split</span></button>
         </div>
       </div>
 
       <div class="toolbar-right">
+        <label class="toolbar-audience-wrap" title="Active target audience (Taste note > voice.md > Audience defaults)">
+          <span class="toolbar-audience-icon">${ICONS.users}</span>
+          <select class="toolbar-audience-select" id="toolbar-audience-select" aria-label="Target audience">
+            ${audienceOptsHtml}
+          </select>
+          <span class="toolbar-audience-chevron">${ICONS.chevronDown}</span>
+        </label>
+
         <button
-          class="btn btn-sm ${voiceTabActive ? "btn-voice-active" : ""}"
-          data-action="open-voice"
-          title="Open My Voice memory (voice.md)"
-        >
-          <span>My Voice</span>
-          ${voiceRulesCount > 0 ? `<span class="btn-badge tab-badge-brand">${voiceRulesCount}</span>` : ""}
-        </button>
-        <button class="btn btn-primary btn-sm" data-action="polish-doc" ${!hasDoc || busy ? "disabled" : ""} title="Compare Crisp Rewrite & Steady Edit across all sections">
-          ${
-            this.state.polishingDoc
-              ? `<span class="spinner"></span><span>Polishing… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
-              : `<span>✦ Polish Full Doc</span>`
-          }
-        </button>
-        <button
-          class="btn btn-sm ${editsCount > 0 ? "btn-scorecard-ready" : ""}"
+          class="btn btn-sm hide-narrow ${editsCount > 0 ? "btn-scorecard-ready" : ""}"
           data-action="open-scorecard"
           ${!hasDoc ? "disabled" : ""}
-          title="View Slop & Voice Improvement Scorecard"
+          title="View Slop, Voice &amp; Clarity Scorecard"
         >
-          <span>Finish &amp; Scorecard</span>
+          <span>Scorecard →</span>
           ${editsCount > 0 ? `<span class="btn-badge">${editsCount}</span>` : ""}
         </button>
-        ${
-          showToolbarSendChat
-            ? `<button class="btn btn-sm btn-send-chat" data-action="toolbar-send-chat" ${busy || this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</button>`
-            : ""
-        }
-        <button class="btn btn-sm" data-action="undo" ${undoCount === 0 ? "disabled" : ""} title="Undo last edit (Cmd/Ctrl+Z)">
-          Undo ${undoCount > 0 ? `<span class="btn-badge">${undoCount}</span>` : ""}
-        </button>
-        <button class="btn btn-sm hide-xs" data-action="copy-md" ${!hasDoc ? "disabled" : ""} title="Copy polished Markdown">Copy</button>
-        <button class="btn btn-sm hide-xs" data-action="export-md" ${!hasDoc ? "disabled" : ""} title="Download readout-polished.md">Export .md</button>
-        <button class="btn btn-sm" data-action="open-settings" title="Readout settings">⚙</button>
+
+        ${primaryActionHtml}
+
+        <div class="more-menu-wrap">
+          <button
+            class="btn btn-ghost btn-icon"
+            data-action="toggle-more-menu"
+            aria-label="More document options"
+            aria-expanded="${this.state.moreMenuOpen}"
+            title="Polish Full Doc, Undo, Export, Settings"
+          >
+            ${ICONS.more}
+          </button>
+          ${moreMenuHtml}
+        </div>
       </div>
     `;
 
     const titleInput = this.toolbarEl.querySelector<HTMLInputElement>(".doc-title-input");
     titleInput?.addEventListener("input", () => {
       this.state.title = titleInput.value;
+    });
+
+    const toolbarAudSelect = this.toolbarEl.querySelector<HTMLSelectElement>(
+      "#toolbar-audience-select",
+    );
+    toolbarAudSelect?.addEventListener("change", () => {
+      if (toolbarAudSelect.value === ADD_CUSTOM_AUDIENCE_VALUE) {
+        this.state.inspectorTab = "selection";
+        this.state.addingCustomAudienceFor = "refine";
+        this.state.customAudienceDraft = "";
+        this.state.narrowPane = "inspector";
+        this.workspaceEl.dataset.activePane = "inspector";
+        this.renderToolbar();
+        this.renderInspector();
+        requestAnimationFrame(() => {
+          this.inspectorScrollEl.querySelector<HTMLInputElement>("#custom-audience-input")?.focus();
+        });
+        return;
+      }
+      this.state.audience = this.resolveAudienceValue(toolbarAudSelect.value);
+      this.state.audienceTouchedByUser = true;
+      this.renderInspector();
     });
 
     this.toolbarEl.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((btn) => {
@@ -2616,6 +2943,7 @@ class ReadoutApp {
         }
         if (nextView !== this.state.viewMode) {
           this.state.viewMode = nextView;
+          this.updateWorkspaceWidthClass();
           this.renderToolbar();
           this.renderCanvasLayout();
           if (nextView !== "markdown") this.renderCanvasPaper();
@@ -2623,7 +2951,14 @@ class ReadoutApp {
       });
     });
 
+    this.toolbarEl.querySelector('[data-action="toggle-more-menu"]')?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.state.moreMenuOpen = !this.state.moreMenuOpen;
+      this.renderToolbar();
+    });
+
     this.toolbarEl.querySelector('[data-action="open-voice"]')?.addEventListener("click", () => {
+      this.state.moreMenuOpen = false;
       this.state.inspectorTab = "voice";
       this.state.narrowPane = "inspector";
       this.workspaceEl.dataset.activePane = "inspector";
@@ -2636,11 +2971,16 @@ class ReadoutApp {
       }
     });
 
-    this.toolbarEl.querySelector('[data-action="polish-doc"]')?.addEventListener("click", () => {
-      void this.runPolishFullDocument();
+    this.toolbarEl.querySelectorAll('[data-action="polish-doc"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.state.moreMenuOpen = false;
+        this.renderToolbar();
+        void this.runPolishFullDocument();
+      });
     });
 
     this.toolbarEl.querySelector('[data-action="open-scorecard"]')?.addEventListener("click", () => {
+      this.state.moreMenuOpen = false;
       void this.openScorecardModal();
     });
 
@@ -2649,21 +2989,35 @@ class ReadoutApp {
     });
 
     this.toolbarEl.querySelector('[data-action="undo"]')?.addEventListener("click", () => {
+      this.state.moreMenuOpen = false;
       this.performUndo();
     });
 
     this.toolbarEl.querySelector('[data-action="copy-md"]')?.addEventListener("click", () => {
+      this.state.moreMenuOpen = false;
+      this.renderToolbar();
       void this.copyTextToClipboard(this.state.markdown, "Copied polished Markdown to clipboard");
     });
 
     this.toolbarEl.querySelector('[data-action="export-md"]')?.addEventListener("click", () => {
+      this.state.moreMenuOpen = false;
+      this.renderToolbar();
       void this.bridge.exportMarkdownFile("readout-polished.md", this.state.markdown);
       this.showToast("Downloaded readout-polished.md");
     });
 
+    this.toolbarEl.querySelector('[data-action="import-md"]')?.addEventListener("click", () => {
+      this.state.moreMenuOpen = false;
+      this.renderToolbar();
+      this.fileInputEl.value = "";
+      this.fileInputEl.click();
+    });
+
     this.toolbarEl.querySelectorAll('[data-action="open-settings"]').forEach((btn) => {
       btn.addEventListener("click", () => {
+        this.state.moreMenuOpen = false;
         this.state.settingsOpen = !this.state.settingsOpen;
+        this.renderToolbar();
         this.renderSettingsPopover();
       });
     });
@@ -2677,7 +3031,7 @@ class ReadoutApp {
     } else if (this.state.selection) {
       inspectorLabel = `Refine · ${this.state.selection.granularity}`;
     } else if (this.state.docResult) {
-      inspectorLabel = "Full-Doc Review";
+      inspectorLabel = "Full Doc";
     } else if (suggestionsCount > 0) {
       inspectorLabel = `Suggestions (${suggestionsCount})`;
     } else {
@@ -2685,13 +3039,14 @@ class ReadoutApp {
     }
 
     this.mobileTabsEl.innerHTML = `
-      <button class="mobile-pane-tab ${this.state.narrowPane === "canvas" ? "active" : ""}" data-pane="canvas">
-        Document
-      </button>
-      <button class="mobile-pane-tab ${this.state.narrowPane === "inspector" ? "active" : ""}" data-pane="inspector">
-        ${escapeHtml(inspectorLabel)}
-        ${this.state.selection || this.state.selectionResult || this.state.docResult ? `<span class="btn-badge">•</span>` : ""}
-      </button>
+      <div class="mobile-pane-seg" role="tablist" aria-label="Pane view">
+        <button class="mobile-pane-tab ${this.state.narrowPane === "canvas" ? "active" : ""}" data-pane="canvas" role="tab" aria-selected="${this.state.narrowPane === "canvas"}">
+          Document
+        </button>
+        <button class="mobile-pane-tab ${this.state.narrowPane === "inspector" ? "active" : ""}" data-pane="inspector" role="tab" aria-selected="${this.state.narrowPane === "inspector"}">
+          ${escapeHtml(inspectorLabel)}
+        </button>
+      </div>
     `;
 
     this.mobileTabsEl.querySelectorAll<HTMLButtonElement>("[data-pane]").forEach((btn) => {
@@ -2705,77 +3060,62 @@ class ReadoutApp {
 
   private renderReadoutBar(): void {
     const hasDoc = this.state.markdown.trim().length > 0;
-    if (!hasDoc) {
-      this.readoutBarEl.innerHTML = `
-        <div class="readout-metrics">
-          <span class="readout-metric-item"><strong>0</strong> words</span>
-        </div>
-        <div>
-          <span class="readout-session-note">Paste Markdown, drop a .md file, or route a chat draft here</span>
-        </div>
-      `;
+    if (!hasDoc || this.isShowingEmptyCanvas()) {
+      this.readoutBarEl.className = "doc-readout-bar is-empty";
+      this.readoutBarEl.innerHTML = "";
       return;
     }
 
+    this.readoutBarEl.className = "doc-readout-bar";
     const insp = this.state.inspection;
     const totalWords = insp?.total_words ?? countWords(this.state.markdown);
     const edits = this.state.sessionStats.editsAccepted;
     const allSuggestions = this.getAllSuggestions();
     const hasHigh = allSuggestions.some((s) => s.severity === "high");
-    const canSendChat = this.bridge.hasCapability("message");
 
-    let voicePillHtml = `<span class="pill-badge neutral">${this.state.inspectLoading ? "Scoring…" : "Voice —"}</span>`;
-    if (insp) {
-      const voice = deriveVoiceScore(insp);
-      // Never flat green if tightening suggestions exist
-      const tone =
-        allSuggestions.length === 0 && voice >= 80
-          ? "clean"
-          : voice >= 55
-            ? allSuggestions.length > 0
-              ? "neutral"
-              : "warm"
-            : "danger";
-      voicePillHtml = `<span class="pill-badge ${tone}" title="Directness and clarity of prose (0–100)">Voice ${voice}/100</span>`;
-    }
+    const voiceScore = insp ? deriveVoiceScore(insp) : null;
+    const voiceHtml =
+      voiceScore !== null
+        ? `<span class="readout-metric-item readout-voice-score" title="Directness and clarity of prose (0–100)">Voice <strong>${voiceScore}/100</strong></span>`
+        : `<span class="readout-metric-item">${this.state.inspectLoading ? "Scoring…" : "Voice —"}</span>`;
 
-    const suggestPillHtml =
+    const suggestHtml =
       allSuggestions.length > 0
         ? `
+          <span class="readout-metric-sep" aria-hidden="true"></span>
           <button type="button" class="readout-suggest-btn ${hasHigh ? "is-high" : ""}" data-action="bar-suggestions" title="Inspect tightening opportunities">
             <span class="sev-dot ${hasHigh ? "sev-high" : "sev-medium"}"></span>
             <span>${allSuggestions.length} tightening opportunit${allSuggestions.length === 1 ? "y" : "ies"}</span>
           </button>
         `
         : insp
-          ? `<span class="pill-badge neutral">No automated flags</span>`
+          ? `<span class="readout-metric-sep" aria-hidden="true"></span><span class="readout-metric-item">No automated flags</span>`
           : "";
 
-    let rightNoteHtml: string;
-    if (edits > 0) {
-      rightNoteHtml = `
-        <div class="readout-bar-actions">
-          <button class="btn btn-ghost btn-sm" data-action="bar-scorecard">${edits} edit${edits === 1 ? "" : "s"} accepted · Scorecard →</button>
-          ${
-            canSendChat
-              ? `<button class="btn btn-primary btn-sm" data-action="bar-send-chat" ${this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</button>`
-              : ""
-          }
-        </div>
-      `;
-    } else if (this.state.sourceKind === "chat" && canSendChat) {
-      rightNoteHtml = `<span class="readout-session-note hide-xs">Routed from chat · highlight any passage to refine</span>`;
-    } else {
-      rightNoteHtml = `<span class="readout-session-note hide-xs">Highlight any passage to refine</span>`;
-    }
+    const rightHtml =
+      edits > 0
+        ? `
+          <div class="readout-bar-actions">
+            <span class="readout-edits-count">${edits} edit${edits === 1 ? "" : "s"} accepted</span>
+            <button type="button" class="readout-link-btn" data-action="bar-scorecard">Scorecard →</button>
+          </div>
+        `
+        : `<span class="readout-session-note hide-xs">${
+            this.state.sourceKind === "chat"
+              ? "Routed from chat · highlight any passage to refine"
+              : "Highlight any passage to refine"
+          }</span>`;
 
     this.readoutBarEl.innerHTML = `
-      <div class="readout-metrics">
-        <span class="readout-metric-item"><strong>${totalWords.toLocaleString()}</strong> words</span>
-        ${voicePillHtml}
-        ${suggestPillHtml}
+      <div class="doc-readout-strip">
+        <div class="readout-metrics">
+          <span class="readout-metric-item">${totalWords.toLocaleString()} words</span>
+          <span class="readout-metric-sep" aria-hidden="true"></span>
+          ${voiceHtml}
+          ${suggestHtml}
+        </div>
+        <div>${rightHtml}</div>
       </div>
-      <div>${rightNoteHtml}</div>
     `;
 
     this.readoutBarEl.querySelector('[data-action="bar-suggestions"]')?.addEventListener("click", () => {
@@ -2790,10 +3130,6 @@ class ReadoutApp {
 
     this.readoutBarEl.querySelector('[data-action="bar-scorecard"]')?.addEventListener("click", () => {
       void this.openScorecardModal();
-    });
-
-    this.readoutBarEl.querySelector('[data-action="bar-send-chat"]')?.addEventListener("click", () => {
-      void this.handleSendPolishedDocToChat();
     });
   }
 
@@ -2873,10 +3209,16 @@ class ReadoutApp {
         // Keep completely clean sections calm and uncluttered (no flat green badges!).
         if (secSuggestions.length > 0) {
           const hasHigh = secSuggestions.some((s) => s.severity === "high");
+          const hasAgentOnly = secSuggestions.every((s) => s.isAgent);
           const suggestBtn = document.createElement("button");
           suggestBtn.type = "button";
-          suggestBtn.className = `section-suggest-pill ${hasHigh ? "is-high" : ""}`;
-          suggestBtn.innerHTML = `<span class="sev-dot ${hasHigh ? "sev-high" : "sev-medium"}"></span><span>${secSuggestions.length} suggestion${secSuggestions.length === 1 ? "" : "s"}</span>`;
+          suggestBtn.className = `section-suggest-pill ${hasHigh ? "is-high" : hasAgentOnly ? "is-agent" : ""}`;
+          const label = hasAgentOnly
+            ? secSuggestions.length === 1
+              ? "Agent cue"
+              : `${secSuggestions.length} agent cues`
+            : `${secSuggestions.length} ${hasHigh ? "high" : "medium"} cue${secSuggestions.length === 1 ? "" : "s"}`;
+          suggestBtn.textContent = label;
           suggestBtn.title = secSuggestions.map((s) => s.title).join(" · ");
           suggestBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
@@ -2925,7 +3267,21 @@ class ReadoutApp {
 
         const contentDiv = document.createElement("div");
         contentDiv.className = "md-block-content";
-        contentDiv.innerHTML = block.html;
+        if (block.type === "code") {
+          const langMatch = block.raw.match(/^```([a-zA-Z0-9_+-]*)/);
+          const langLabel = (langMatch?.[1] || "code").toLowerCase();
+          contentDiv.innerHTML = `
+            <div class="md-protected-slab">
+              <div class="md-protected-bar">
+                <span>${escapeHtml(langLabel)}</span>
+                <span class="md-protected-badge">${ICONS.lock}<span>Protected · Verbatim</span></span>
+              </div>
+              ${block.html}
+            </div>
+          `;
+        } else {
+          contentDiv.innerHTML = block.html;
+        }
         wrapper.appendChild(contentDiv);
 
         if (isPartiallyCovered && sel) {
@@ -2978,38 +3334,84 @@ class ReadoutApp {
 
   private renderFloatingPill(): void {
     const pos = this.state.floatingPill;
-    if (!pos || !this.state.selection) {
+    const sel = this.state.selection;
+    if (!pos || !sel) {
       this.floatingPillHostEl.innerHTML = "";
       return;
     }
 
+    const words = countWords(sel.text);
+    const granLabel = sel.granularity[0].toUpperCase() + sel.granularity.slice(1);
+    const modeLabel =
+      this.state.selectionMode === "best_of_2"
+        ? "Compare Both"
+        : adapterLabel(this.state.selectionMode);
+    const clampedX = Math.max(248, Math.min(window.innerWidth - 248, pos.x));
+    const clampedY = Math.max(124, pos.y);
+
     this.floatingPillHostEl.innerHTML = `
-      <div class="floating-pill" style="left:${pos.x}px;top:${pos.y}px;">
-        <span data-action="quick-polish" style="display:inline-flex;align-items:center;gap:5px;">✦ Refine Selection</span>
-        <span style="opacity:0.38;">|</span>
-        <span data-action="add-taste" style="opacity:0.9;font-weight:500;">+ Taste note</span>
+      <div class="floating-pill" style="left:${clampedX}px;top:${clampedY}px;" role="dialog" aria-label="Selection refinement bar">
+        <div class="floating-pill-top">
+          <div class="floating-pill-meta">
+            <span class="floating-pill-tag">${escapeHtml(granLabel)} · ${words}w</span>
+            <div class="segmented" role="group" aria-label="Expand selection">
+              <button type="button" class="segmented-btn ${sel.granularity === "sentence" ? "active" : ""}" data-expand-sel="sentence">Sentence</button>
+              <button type="button" class="segmented-btn ${sel.granularity === "paragraph" ? "active" : ""}" data-expand-sel="paragraph">Paragraph</button>
+              <button type="button" class="segmented-btn ${sel.granularity === "section" ? "active" : ""}" data-expand-sel="section">Section</button>
+            </div>
+          </div>
+          <span class="floating-pill-mode">${escapeHtml(modeLabel)}</span>
+        </div>
+        <div class="floating-pill-row">
+          <input
+            type="text"
+            class="floating-pill-input"
+            id="floating-taste-input"
+            value="${escapeHtml(this.state.userGuidance)}"
+            placeholder="Add taste note (e.g., Cut hedging, lead with bottleneck)…"
+            aria-label="Taste note for selection"
+          />
+          <button type="button" class="btn btn-primary btn-sm" data-action="quick-polish" ${this.state.polishingSelection ? "disabled" : ""}>
+            <span>${this.state.polishingSelection ? "Running…" : "Run Readout"}</span>
+            <span class="run-hotkey-cap">⌘↵</span>
+          </button>
+        </div>
       </div>
     `;
 
-    this.floatingPillHostEl.querySelector('[data-action="quick-polish"]')?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      void this.runPolishSelection();
+    const inputEl = this.floatingPillHostEl.querySelector<HTMLInputElement>("#floating-taste-input");
+    inputEl?.addEventListener("input", () => {
+      this.state.userGuidance = inputEl.value;
+      const drawerInput = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>(
+        "#taste-guidance-input",
+      );
+      if (drawerInput && drawerInput.value !== inputEl.value) {
+        drawerInput.value = inputEl.value;
+      }
+    });
+    inputEl?.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        void this.runPolishSelection();
+      }
     });
 
-    this.floatingPillHostEl.querySelector('[data-action="add-taste"]')?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      this.state.floatingPill = null;
-      this.renderFloatingPill();
-      this.state.inspectorTab = "selection";
-      this.state.narrowPane = "inspector";
-      this.workspaceEl.dataset.activePane = "inspector";
-      this.renderMobileTabs();
-      this.renderInspector();
-      requestAnimationFrame(() => {
-        const ta = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>("#taste-guidance-input");
-        ta?.focus();
+    this.floatingPillHostEl
+      .querySelectorAll<HTMLButtonElement>("[data-expand-sel]")
+      .forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const target = btn.dataset.expandSel as "sentence" | "paragraph" | "section";
+          if (target) this.expandSelectionTo(target);
+        });
       });
-    });
+
+    this.floatingPillHostEl
+      .querySelector('[data-action="quick-polish"]')
+      ?.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void this.runPolishSelection();
+      });
   }
 
   // ========================================================================
@@ -3077,31 +3479,41 @@ class ReadoutApp {
   // Actionable "Where to Tighten" Suggestions Inspector
   // ========================================================================
 
-  private buildSuggestionCardHtml(s: EnrichedSuggestion, flash = false): string {
+  private buildSuggestionCardHtml(s: EnrichedSuggestion, flash = false, isTop = false): string {
     const sevClass = `sev-${s.severity}`;
     const sevLabel = SEVERITY_LABELS[s.severity] || "Medium";
     const secLabel = s.heading ? s.heading : "Document-wide";
+    const categoryLabel = s.isAgent
+      ? "Agent"
+      : s.kind
+        ? s.kind
+            .replace(/_/g, " ")
+            .replace(/\b\w/g, (ch) => ch.toUpperCase())
+        : "Clarity";
+    const categoryPillClass = s.isAgent ? "pill-badge info" : "pill-badge neutral";
+    const btnClass = isTop ? "btn btn-primary btn-sm" : "btn btn-subtle-primary btn-sm";
 
     return `
-      <div class="suggestion-card ${flash ? "is-flash" : ""}">
+      <article class="suggestion-card ${flash ? "is-flash" : ""}">
         <div class="suggestion-card-top">
           <span class="suggestion-card-meta">
             <span class="sev-dot ${sevClass}" title="${sevLabel} priority"></span>
-            <span class="suggestion-sec-tag" title="${escapeHtml(secLabel)}">${escapeHtml(secLabel)}</span>
-            ${s.isAgent ? `<span class="pill-badge info">Agent</span>` : ""}
+            <span class="suggestion-sev-text ${sevClass}">${sevLabel}</span>
+            <span class="${categoryPillClass}">${escapeHtml(categoryLabel)}</span>
           </span>
-          <span class="suggestion-sev-label">${sevLabel}</span>
+          <span class="suggestion-sec-tag" title="${escapeHtml(secLabel)}">${escapeHtml(secLabel)}</span>
         </div>
         <div class="suggestion-title">${escapeHtml(s.title)}</div>
         ${s.detail ? `<div class="suggestion-detail">${escapeHtml(s.detail)}</div>` : ""}
         ${s.excerpt ? `<div class="suggestion-excerpt">${escapeHtml(s.excerpt)}</div>` : ""}
         <div class="suggestion-card-foot">
           <span class="suggestion-note-preview" title="${escapeHtml(s.suggested_note)}">${escapeHtml(s.suggested_note || "")}</span>
-          <button type="button" class="btn btn-primary btn-sm" data-tighten-id="${escapeHtml(s.id)}">
-            Highlight &amp; Tighten
+          <button type="button" class="${btnClass}" data-tighten-id="${escapeHtml(s.id)}">
+            ${ICONS.wand}
+            <span>Highlight &amp; Tighten</span>
           </button>
         </div>
-      </div>
+      </article>
     `;
   }
 
@@ -3159,103 +3571,77 @@ class ReadoutApp {
       return;
     }
 
-    const highCount = allSuggestions.filter((s) => s.severity === "high").length;
-    const medCount = allSuggestions.filter((s) => s.severity === "medium").length;
-    const lowCount = allSuggestions.filter((s) => s.severity === "low").length;
+    const agentCount = allSuggestions.filter((s) => s.isAgent).length;
+    const clarityCount = allSuggestions.length - agentCount;
 
-    const sevChips: string[] = [];
-    if (highCount > 0) {
-      sevChips.push(
-        `<span class="sev-count-item"><span class="sev-dot sev-high"></span>${highCount} high</span>`,
-      );
-    }
-    if (medCount > 0) {
-      sevChips.push(
-        `<span class="sev-count-item"><span class="sev-dot sev-medium"></span>${medCount} medium</span>`,
-      );
-    }
-    if (lowCount > 0) {
-      sevChips.push(
-        `<span class="sev-count-item"><span class="sev-dot sev-low"></span>${lowCount} low</span>`,
-      );
-    }
+    const activeFilter: SuggestionsFilter =
+      this.state.suggestionsFilter === "agent" && agentCount === 0
+        ? "all"
+        : this.state.suggestionsFilter === "clarity" && clarityCount === 0
+          ? "all"
+          : this.state.suggestionsFilter;
 
-    // Group suggestions cleanly by section while preserving document order
-    interface SuggestionGroup {
-      key: string;
-      secIdx: number | null;
-      heading: string;
-      items: EnrichedSuggestion[];
-    }
-    const groupsMap = new Map<string, SuggestionGroup>();
-    const groupOrder: SuggestionGroup[] = [];
+    const filteredSuggestions = [...allSuggestions]
+      .filter((s) => {
+        if (activeFilter === "agent") return Boolean(s.isAgent);
+        if (activeFilter === "clarity") return !s.isAgent;
+        return true;
+      })
+      .sort((a, b) => {
+        if (Boolean(a.isAgent) !== Boolean(b.isAgent)) return a.isAgent ? -1 : 1;
+        return SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+      });
 
-    for (const s of allSuggestions) {
-      const secKey =
-        s.sec_idx !== null
-          ? `sec:${s.sec_idx}`
-          : s.heading && normalizeHeadingKey(s.heading) !== "document"
-            ? `head:${normalizeHeadingKey(s.heading)}`
-            : "doc";
-      let group = groupsMap.get(secKey);
-      if (!group) {
-        group = {
-          key: secKey,
-          secIdx: s.sec_idx,
-          heading: s.heading || "Document-wide",
-          items: [],
-        };
-        groupsMap.set(secKey, group);
-        groupOrder.push(group);
-      }
-      group.items.push(s);
-    }
-
-    // Sort groups: Document-wide first (if any), then ascending sec_idx
-    groupOrder.sort((a, b) => {
-      if (a.secIdx === null && b.secIdx === null) return 0;
-      if (a.secIdx === null) return -1;
-      if (b.secIdx === null) return 1;
-      return a.secIdx - b.secIdx;
-    });
-
-    const groupsHtml = groupOrder
-      .map((g) => {
-        const sortedItems = [...g.items].sort(
-          (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity],
-        );
+    const cardsHtml = filteredSuggestions
+      .map((item, idx) => {
         const flash =
           this.state.flashedSuggestionSecIdx !== null &&
-          g.secIdx === this.state.flashedSuggestionSecIdx;
-        return `
-          <div class="suggestion-group" ${g.secIdx !== null ? `data-suggestion-group-sec="${g.secIdx}"` : ""}>
-            <div class="suggestion-group-header">
-              <span class="suggestion-group-title">${escapeHtml(g.heading)}</span>
-              <span class="pill-badge neutral">${sortedItems.length}</span>
-            </div>
-            ${sortedItems.map((item) => this.buildSuggestionCardHtml(item, flash)).join("")}
-          </div>
-        `;
+          item.sec_idx === this.state.flashedSuggestionSecIdx;
+        return this.buildSuggestionCardHtml(item, flash, idx === 0);
       })
       .join("");
 
-    this.inspectorScrollEl.innerHTML = `
-      <div class="suggestions-summary ${highCount > 0 ? "has-high" : ""}">
-        <div class="suggestions-summary-head">
-          <span>${allSuggestions.length} tightening opportunit${allSuggestions.length === 1 ? "y" : "ies"}</span>
-          <span class="pill-badge ${highCount > 0 ? "danger" : "warm"}">Where to Tighten</span>
-        </div>
-        <div class="suggestions-summary-meta">
-          ${sevChips.join("")}
-        </div>
+    const filterPillsHtml = `
+      <div class="coaching-filters" role="group" aria-label="Filter tightening suggestions">
+        <button type="button" class="coaching-filter-pill ${activeFilter === "all" ? "active" : ""}" data-sug-filter="all">All (${allSuggestions.length})</button>
+        ${
+          agentCount > 0
+            ? `<button type="button" class="coaching-filter-pill ${activeFilter === "agent" ? "active" : ""}" data-sug-filter="agent">Agent (${agentCount})</button>`
+            : ""
+        }
+        ${
+          clarityCount > 0
+            ? `<button type="button" class="coaching-filter-pill ${activeFilter === "clarity" ? "active" : ""}" data-sug-filter="clarity">Clarity Cues (${clarityCount})</button>`
+            : ""
+        }
       </div>
-      ${groupsHtml}
+    `;
+
+    this.inspectorScrollEl.innerHTML = `
+      <div class="coaching-head">
+        <h2 class="coaching-title">Where to Tighten</h2>
+        <span class="coaching-count">${filteredSuggestions.length} of ${allSuggestions.length} shown</span>
+      </div>
+      ${filterPillsHtml}
+      <div class="suggestion-group">
+        ${cardsHtml}
+      </div>
     `;
 
     const byId = new Map<string, EnrichedSuggestion>();
     for (const s of allSuggestions) {
       byId.set(s.id, s);
     }
+
+    this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-sug-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.sugFilter as SuggestionsFilter;
+        if (next) {
+          this.state.suggestionsFilter = next;
+          this.renderSuggestionsInspector();
+        }
+      });
+    });
 
     this.inspectorScrollEl.querySelectorAll<HTMLButtonElement>("[data-tighten-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3374,10 +3760,10 @@ class ReadoutApp {
             data-action="toggle-use-voice"
             title="Toggle whether your personal voice.md preferences apply to rewrites"
           >
-            <span class="voice-toggle-dot"></span>
+            <span class="voice-check-box" aria-hidden="true">${this.state.useVoiceProfile ? "✓" : ""}</span>
             <span>${escapeHtml(voicePillLabel)}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="open-voice-from-refine">
+          <button type="button" class="readout-link-btn" data-action="open-voice-from-refine">
             Edit voice.md
           </button>
         </div>
@@ -3413,8 +3799,8 @@ class ReadoutApp {
             Editorial Mode
             <select class="field-select" id="mode-select">
               <option value="best_of_2" ${this.state.selectionMode === "best_of_2" ? "selected" : ""}>Compare Both (Recommended)</option>
-              <option value="ai_deslop" ${this.state.selectionMode === "ai_deslop" ? "selected" : ""}>Crisp Rewrite — stronger de-slop</option>
-              <option value="v3_champion" ${this.state.selectionMode === "v3_champion" ? "selected" : ""}>Steady Edit — lighter touch</option>
+              <option value="ai_deslop" ${this.state.selectionMode === "ai_deslop" ? "selected" : ""}>Full Rewrite — cut filler &amp; rewrite</option>
+              <option value="v3_champion" ${this.state.selectionMode === "v3_champion" ? "selected" : ""}>Light Edit — keep phrasing, polish flow</option>
             </select>
           </label>
         </div>
@@ -3496,7 +3882,6 @@ class ReadoutApp {
 
     const cardsHtml = entries
       .map(([id, cand]) => {
-        const meta = EDITORIAL_MODE_META[id];
         return this.buildCandidateCardHtml({
           adapterId: id,
           cand,
@@ -3507,7 +3892,7 @@ class ReadoutApp {
           isPicked: false,
           hiddenOnNarrow: isPair && this.state.narrowActiveCandidate !== id,
           actionAttr: `data-accept-selection="${id}"`,
-          actionLabel: `Use ${meta.label} (${meta.hotkey})`,
+          actionLabel: "Accept & Splice",
         });
       })
       .join("");
@@ -3529,11 +3914,11 @@ class ReadoutApp {
       </div>
 
       <div class="results-toolbar">
+        <span class="results-toolbar-title">Dual-Take Comparison</span>
         <div class="segmented" role="tablist" aria-label="Candidate preview mode">
-          <button class="segmented-btn ${this.state.selectionResultView === "diff" ? "active" : ""}" data-sel-res-view="diff">Diff View</button>
-          <button class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">Clean View</button>
+          <button class="segmented-btn ${this.state.selectionResultView === "diff" ? "active" : ""}" data-sel-res-view="diff">Inline Diff</button>
+          <button class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">Clean</button>
         </div>
-        <button class="btn btn-sm" data-action="refine-again">↻ Refine Note</button>
       </div>
 
       ${narrowTabsHtml}
@@ -3544,8 +3929,8 @@ class ReadoutApp {
 
       <div class="shortcut-hint" aria-label="Keyboard shortcuts">
         <span>Shortcuts:</span>
-        ${res.candidates.ai_deslop ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">1</kbd> Crisp</span>` : ""}
-        ${res.candidates.v3_champion ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">2</kbd> Steady</span>` : ""}
+        ${res.candidates.ai_deslop ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">1</kbd> Full Rewrite</span>` : ""}
+        ${res.candidates.v3_champion ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">2</kbd> Light Edit</span>` : ""}
         <span class="shortcut-hint-item"><kbd class="kbd-badge">D</kbd> Diff</span>
       </div>
 
@@ -3590,8 +3975,10 @@ class ReadoutApp {
         ? `<div class="diff-surface">${diff.html}</div>`
         : `<div class="clean-prose-surface">${renderInlineMarkdownHtml(cand.markdown)}</div>`;
 
+    const isCrisp = adapterId === "ai_deslop";
     const cardClasses = [
       "candidate-card",
+      isCrisp ? "take-crisp" : "take-steady",
       isRecommended ? "is-recommended" : "",
       isPicked ? "is-picked" : "",
       hiddenOnNarrow ? "hidden-on-narrow" : "",
@@ -3599,28 +3986,30 @@ class ReadoutApp {
       .filter(Boolean)
       .join(" ");
 
-    const wordDeltaStr = formatWordDelta(sourceWords, cand.words);
+    const deltaWords = cand.words - sourceWords;
+    const shortDelta = deltaWords === 0 ? "0w" : `${deltaWords > 0 ? `+${deltaWords}` : deltaWords}w`;
+    const kbdCls = isCrisp ? "kbd-badge kbd-crisp" : "kbd-badge kbd-steady";
+    const acceptBtnCls = isPicked
+      ? "btn btn-success btn-sm"
+      : isCrisp
+        ? "btn btn-crisp btn-sm"
+        : "btn btn-steady btn-sm";
 
     return `
-      <div class="${cardClasses}">
-        <div class="candidate-head">
+      <article class="${cardClasses}">
+        <header class="candidate-head">
           <div class="candidate-title-row">
             <span class="candidate-title-group">
               <span class="candidate-title-main">${escapeHtml(meta.label)}</span>
-              <kbd class="kbd-badge" title="Press ${meta.hotkey} to choose ${escapeHtml(meta.label)}">${meta.hotkey}</kbd>
+              <kbd class="${kbdCls}" title="Press ${meta.hotkey} to choose ${escapeHtml(meta.label)}">${meta.hotkey}</kbd>
             </span>
-            <span style="display:inline-flex;gap:4px;align-items:center;">
-              ${isRecommended ? `<span class="pill-badge clean">★ Best</span>` : ""}
-              <span class="pill-badge ${cand.det_pass ? "clean" : "danger"}">${cand.det_pass ? "Pass" : "Check"}</span>
+            <span style="display:inline-flex;gap:5px;align-items:center;">
+              ${isRecommended ? `<span class="pill-badge info">★ Best</span>` : ""}
+              <span class="pill-badge ${cand.det_pass ? "clean" : "danger"}">${cand.det_pass ? `${ICONS.verified}<span>Verified</span>` : "Check"}</span>
             </span>
           </div>
           <div class="candidate-subtitle">${escapeHtml(meta.subtitle)}</div>
-          <div class="candidate-meta">
-            <span>${escapeHtml(wordDeltaStr)}</span>
-            <span>·</span>
-            <span style="color:var(--text-success);">+${diff.stats.addedWords}</span>/<span style="color:var(--text-danger);">-${diff.stats.removedWords}</span>
-          </div>
-        </div>
+        </header>
 
         <div class="candidate-body">${bodyHtml}</div>
 
@@ -3635,12 +4024,14 @@ class ReadoutApp {
             : ""
         }
 
-        <div class="candidate-foot">
-          <button class="btn ${isPicked ? "btn-success" : isRecommended ? "btn-primary" : ""} btn-sm btn-full" ${actionAttr}>
-            ${escapeHtml(actionLabel)}
-          </button>
-        </div>
-      </div>
+        <footer class="candidate-foot">
+          <span class="candidate-foot-meta" title="${escapeHtml(formatWordDelta(sourceWords, cand.words))} (+${diff.stats.addedWords}/-${diff.stats.removedWords}w)">${cand.latency_s.toFixed(1)}s · ${escapeHtml(shortDelta)}</span>
+          <div class="candidate-foot-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="refine-again">Refine Further</button>
+            <button type="button" class="${acceptBtnCls}" ${actionAttr}>${escapeHtml(actionLabel)}</button>
+          </div>
+        </footer>
+      </article>
     `;
   }
 
@@ -3840,11 +4231,15 @@ class ReadoutApp {
       });
 
     this.inspectorScrollEl
-      .querySelector('[data-action="refine-again"]')
-      ?.addEventListener("click", () => {
-        const ta = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>("#taste-guidance-input");
-        ta?.scrollIntoView({ behavior: "smooth", block: "center" });
-        ta?.focus();
+      .querySelectorAll<HTMLButtonElement>('[data-action="refine-again"]')
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const ta = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>(
+            "#taste-guidance-input",
+          );
+          ta?.scrollIntoView({ behavior: "smooth", block: "center" });
+          ta?.focus();
+        });
       });
   }
 
@@ -4069,9 +4464,9 @@ class ReadoutApp {
     let tendencyLabel = "No picks recorded yet";
     if (totalPicks > 0) {
       if (crispCount > steadyCount) {
-        tendencyLabel = `Leans Crisp Rewrite (${crispPct}%)`;
+        tendencyLabel = `Leans Full Rewrite (${crispPct}%)`;
       } else if (steadyCount > crispCount) {
-        tendencyLabel = `Leans Steady Edit (${steadyPct}%)`;
+        tendencyLabel = `Leans Light Edit (${steadyPct}%)`;
       } else {
         tendencyLabel = "Balanced (50% / 50%)";
       }
@@ -4081,9 +4476,15 @@ class ReadoutApp {
       <div class="card">
         <div class="card-header">
           <span class="card-title">
-            Personal Voice File
+            My Voice (voice.md)
             <span class="pill-badge info">${escapeHtml(formatPlatformLabel(vp.platform))}</span>
-            ${vp.exists ? `<span class="pill-badge clean">Saved</span>` : ""}
+            ${
+              vp.repo_override_path
+                ? `<span class="pill-badge tertiary">${ICONS.folder}<span>.readout/voice.md override</span></span>`
+                : vp.exists
+                  ? `<span class="pill-badge clean">Saved</span>`
+                  : ""
+            }
           </span>
           <button type="button" class="btn btn-ghost btn-sm" data-action="copy-voice-path">Copy path</button>
         </div>
@@ -4105,22 +4506,21 @@ class ReadoutApp {
       <div class="card">
         <div class="card-header">
           <span class="card-title">Learned Take Tendency</span>
-          <span class="pill-badge neutral">${totalPicks} pick${totalPicks === 1 ? "" : "s"}</span>
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent-crisp);font-variant-numeric:tabular-nums;">${escapeHtml(tendencyLabel)}${totalPicks > 0 ? ` · ${totalPicks} pick${totalPicks === 1 ? "" : "s"}` : ""}</span>
         </div>
-        <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${escapeHtml(tendencyLabel)}</div>
         ${
           totalPicks > 0
             ? `
-              <div class="voice-tendency-bar" role="img" aria-label="Crisp Rewrite ${crispPct}%, Steady Edit ${steadyPct}%">
+              <div class="voice-tendency-bar" role="img" aria-label="Full Rewrite ${crispPct}%, Light Edit ${steadyPct}%">
                 <div class="voice-tendency-crisp" style="width:${crispPct}%;"></div>
                 <div class="voice-tendency-steady" style="width:${steadyPct}%;"></div>
               </div>
               <div class="voice-tendency-legend">
-                <span>Crisp Rewrite: <strong>${crispCount}</strong></span>
-                <span>Steady Edit: <strong>${steadyCount}</strong></span>
+                <span class="voice-tendency-crisp-lbl">Full Rewrite (${crispPct}%)</span>
+                <span class="voice-tendency-steady-lbl">Light Edit (${steadyPct}%)</span>
               </div>
             `
-            : `<p class="settings-note" style="margin-top:5px;">Readout quietly records your Crisp Rewrite vs. Steady Edit choices when voice memory is active.</p>`
+            : `<p class="settings-note" style="margin-top:4px;">Readout quietly records your Full Rewrite vs. Light Edit choices when voice memory is active.</p>`
         }
       </div>
     `;
@@ -4137,11 +4537,14 @@ class ReadoutApp {
       `
       : "";
 
-    const renderRuleGroup = (title: string, items: string[]) => {
+    const renderRuleGroup = (title: string, items: string[], dotKind: "pref" | "preserve" | "avoid" = "pref") => {
       if (!items || items.length === 0) return "";
       return `
         <div class="voice-rule-group">
-          <div class="voice-rule-group-title">${escapeHtml(title)} (${items.length})</div>
+          <div class="voice-rule-group-head">
+            <span class="voice-rule-dot ${dotKind}" aria-hidden="true"></span>
+            <span class="voice-rule-group-title">${escapeHtml(title)} (${items.length})</span>
+          </div>
           <div class="voice-rule-list">
             ${items
               .map(
@@ -4220,10 +4623,10 @@ class ReadoutApp {
             totalRules === 0
               ? `<p class="settings-note" style="margin-top:10px;">No custom rules saved yet. Add your first preference above or check <strong>Save this note to My Voice</strong> while refining.</p>`
               : `
-                ${renderRuleGroup("Core Voice Preferences", vp.preferences)}
-                ${renderRuleGroup("Always Preserve", vp.preserve)}
-                ${renderRuleGroup("Avoid", vp.avoid)}
-                ${renderRuleGroup("Saved Taste Notes", vp.taste_notes ?? [])}
+                ${renderRuleGroup("Preferences", vp.preferences, "pref")}
+                ${renderRuleGroup("Always Preserve", vp.preserve, "preserve")}
+                ${renderRuleGroup("Avoid", vp.avoid, "avoid")}
+                ${renderRuleGroup("Saved Taste Notes", vp.taste_notes ?? [], "pref")}
               `
           }
         `;
@@ -4373,7 +4776,7 @@ class ReadoutApp {
             <span>Polishing Full Document… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
           </div>
           <p class="settings-note">
-            Comparing <strong>Crisp Rewrite</strong> and <strong>Steady Edit</strong> across every section while keeping code blocks, tables, and diagrams intact.
+            Comparing <strong>Full Rewrite</strong> and <strong>Light Edit</strong> across every section while keeping code blocks, tables, and diagrams intact.
           </p>
         </div>
       `;
@@ -4400,7 +4803,7 @@ class ReadoutApp {
         <div class="empty-selection-box">
           <h3>Full-Document Review</h3>
           <p class="settings-note">
-            Run <strong>Polish Full Doc</strong> to compare <strong>Crisp Rewrite</strong> and <strong>Steady Edit</strong> across every <code>##</code> section in parallel. Clear winners are pre-selected automatically, and any divergent sections queue up here for quick side-by-side selection.
+            Run <strong>Polish Full Doc</strong> to compare <strong>Full Rewrite</strong> and <strong>Light Edit</strong> across every <code>##</code> section in parallel. Clear winners are pre-selected automatically, and any divergent sections queue up here for quick side-by-side selection.
           </p>
           <button class="btn btn-primary" data-action="trigger-doc-polish" ${!hasDoc ? "disabled" : ""}>✦ Polish Full Doc</button>
         </div>
@@ -4540,8 +4943,8 @@ class ReadoutApp {
 
         <div class="shortcut-hint" aria-label="Keyboard shortcuts">
           <span>Shortcuts:</span>
-          ${activeSec.candidates.ai_deslop ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">1</kbd> Crisp</span>` : ""}
-          ${activeSec.candidates.v3_champion ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">2</kbd> Steady</span>` : ""}
+          ${activeSec.candidates.ai_deslop ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">1</kbd> Full Rewrite</span>` : ""}
+          ${activeSec.candidates.v3_champion ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">2</kbd> Light Edit</span>` : ""}
           <span class="shortcut-hint-item"><kbd class="kbd-badge">D</kbd> Diff</span>
         </div>
 
@@ -4705,9 +5108,17 @@ class ReadoutApp {
 
     const canSendChat = this.bridge.hasCapability("message");
     const hasDoc = this.state.markdown.trim().length > 0;
+    const readyBadge =
+      this.state.scorecardResult?.headline.fidelity_pass === true
+        ? `<span class="pill-badge clean">${ICONS.verified}<span>Ready to ship</span></span>`
+        : "";
+    const activeAudienceLabel =
+      this.getResolvedAudiences().find(
+        (a) => normalizeAudienceKey(a.value) === normalizeAudienceKey(this.state.audience),
+      )?.label ?? this.state.audience;
     const sendChatBtn =
       !this.state.scorecardLoading && hasDoc && canSendChat
-        ? `<button class="btn btn-primary btn-sm" data-action="scorecard-send-chat" ${this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</button>`
+        ? `<button class="btn btn-primary btn-sm" data-action="scorecard-send-chat" ${this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${ICONS.send}<span>${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</span></button>`
         : "";
 
     this.scorecardHostEl.innerHTML = `
@@ -4715,10 +5126,13 @@ class ReadoutApp {
         <div class="scorecard-modal" role="dialog" aria-modal="true" aria-label="Slop, Voice & Clarity Scorecard">
           <div class="scorecard-header">
             <div>
-              <div class="scorecard-eyebrow">Readout Scorecard</div>
-              <h2 class="scorecard-title">Slop, Voice &amp; Clarity Improvement</h2>
+              <div class="scorecard-title-row">
+                <h2 class="scorecard-title">Slop, Voice &amp; Clarity Scorecard</h2>
+                ${readyBadge}
+              </div>
+              <p class="scorecard-subtitle">${escapeHtml(this.state.title || "Untitled Draft")} · ${escapeHtml(activeAudienceLabel)}</p>
             </div>
-            <button class="btn btn-ghost btn-sm" data-action="close-scorecard" aria-label="Close scorecard">✕</button>
+            <button class="btn btn-ghost btn-icon" data-action="close-scorecard" aria-label="Close scorecard">${ICONS.close}</button>
           </div>
 
           <div class="scorecard-body">
@@ -4726,7 +5140,7 @@ class ReadoutApp {
           </div>
 
           <div class="scorecard-footer">
-            <button class="btn btn-sm" data-action="close-scorecard">Keep Editing</button>
+            <button class="btn btn-ghost btn-sm" data-action="close-scorecard">Keep Editing</button>
             <div class="scorecard-footer-actions">
               ${
                 hasResult
@@ -4827,17 +5241,14 @@ class ReadoutApp {
       voiceKpiVal = `${h.voice_directness_after.toFixed(1)} / 100`;
       voiceTone = "neutral";
     }
-    const voiceSub = `${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)} / 100`;
 
     // Hero KPI 2: Slop Reduction
     let slopKpiVal = "0.0%";
     let slopTone: "positive" | "negative" | "neutral" = "neutral";
-    let slopSub = `${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)}`;
     if (h.prose_slop_before === 0 && h.prose_slop_after === 0) {
       if (remaining.length > 0) {
         slopKpiVal = "0.00 slop";
         slopTone = "neutral";
-        slopSub = `${remaining.length} clarity note${remaining.length === 1 ? "" : "s"} below`;
       } else {
         slopKpiVal = "Clean";
         slopTone = "positive";
@@ -4867,7 +5278,7 @@ class ReadoutApp {
 
     const sessionSummary =
       h.edits_accepted > 0
-        ? `<strong>${h.edits_accepted}</strong> edit${h.edits_accepted === 1 ? "" : "s"} accepted: <strong>${h.crisp_picks}</strong> Crisp Rewrite · <strong>${h.steady_picks}</strong> Steady Edit`
+        ? `<strong>${h.edits_accepted}</strong> edit${h.edits_accepted === 1 ? "" : "s"} accepted: <strong>${h.crisp_picks}</strong> Full Rewrite · <strong>${h.steady_picks}</strong> Light Edit`
         : `Previewing baseline vs. current document — accept edits to track session breakdown`;
 
     // Show all 13 human-meaningful Slop, Voice & Clarity metrics (filter only internal router keys)
@@ -4882,9 +5293,9 @@ class ReadoutApp {
           <tr>
             <td class="scorecard-metric-name">${escapeHtml(m.label)}</td>
             <td class="scorecard-cat">${escapeHtml(m.category)}</td>
-            <td>${escapeHtml(m.display_before)}</td>
-            <td><strong>${escapeHtml(m.display_after)}</strong></td>
-            <td><span class="delta-badge ${escapeHtml(badgeCls)}">${escapeHtml(m.display_boost)}</span></td>
+            <td class="num num-muted">${escapeHtml(m.display_before)}</td>
+            <td class="num"><strong>${escapeHtml(m.display_after)}</strong></td>
+            <td class="num"><span class="delta-badge ${escapeHtml(badgeCls)}">${escapeHtml(m.display_boost)}</span></td>
           </tr>
         `;
       })
@@ -4939,23 +5350,29 @@ class ReadoutApp {
 
     return `
       <div class="scorecard-kpis">
-        <div class="kpi-pill ${voiceTone === "positive" ? "is-positive" : voiceTone === "negative" ? "is-negative" : ""}">
+        <article class="kpi-pill ${voiceTone === "negative" ? "is-negative" : ""}">
           <span class="kpi-label">Voice Directness</span>
-          <span class="kpi-value ${voiceTone}">${escapeHtml(voiceKpiVal)}</span>
-          <span class="kpi-sub">${escapeHtml(voiceSub)}</span>
-        </div>
+          <div class="kpi-row">
+            <span class="kpi-value">${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)}</span>
+            <span class="kpi-delta-pill ${voiceTone}">${escapeHtml(voiceKpiVal)}</span>
+          </div>
+        </article>
 
-        <div class="kpi-pill ${slopTone === "positive" ? "is-positive" : slopTone === "negative" ? "is-negative" : ""}">
-          <span class="kpi-label">Slop Reduction</span>
-          <span class="kpi-value ${slopTone}">${escapeHtml(slopKpiVal)}</span>
-          <span class="kpi-sub">${escapeHtml(slopSub)}</span>
-        </div>
+        <article class="kpi-pill ${slopTone === "negative" ? "is-negative" : ""}">
+          <span class="kpi-label">Prose Slop</span>
+          <div class="kpi-row">
+            <span class="kpi-value">${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)}</span>
+            <span class="kpi-delta-pill ${slopTone}">${escapeHtml(slopKpiVal)}</span>
+          </div>
+        </article>
 
-        <div class="kpi-pill ${fidPass ? "is-positive" : "is-negative"}">
-          <span class="kpi-label">Fidelity Gate</span>
-          <span class="kpi-value ${fidTone}">${fidPass ? "PASS" : "CHECK"}</span>
-          <span class="kpi-sub">${escapeHtml(fidSub)}</span>
-        </div>
+        <article class="kpi-pill ${fidPass ? "" : "is-negative"}">
+          <span class="kpi-label">Deterministic Fidelity</span>
+          <div class="kpi-row">
+            <span class="kpi-value ${fidTone}">${fidPass ? "Pass" : "Check"}</span>
+            <span class="kpi-sub">${escapeHtml(fidSub)}</span>
+          </div>
+        </article>
       </div>
 
       <div class="scorecard-session-strip">
@@ -4967,11 +5384,11 @@ class ReadoutApp {
         <table class="scorecard-table">
           <thead>
             <tr>
-              <th>Metric</th>
+              <th>Editorial Metric</th>
               <th>Category</th>
-              <th>Before</th>
-              <th>After</th>
-              <th>Improvement</th>
+              <th class="num">Before</th>
+              <th class="num">After</th>
+              <th class="num">Change</th>
             </tr>
           </thead>
           <tbody>
@@ -4999,18 +5416,27 @@ class ReadoutApp {
     const isWeb = this.bridge.getMode() === "web";
     const byokKey = this.bridge.getByokKey();
     const apiBase = this.bridge.getApiBaseUrl();
+    const hostDisplay = this.bridge.getHostDisplayName();
 
     this.settingsHostEl.innerHTML = `
       <div class="popover-backdrop" data-action="close-settings-backdrop">
         <div class="settings-popover" role="dialog" aria-label="Readout settings">
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <h3>Readout Settings</h3>
-            <button class="btn btn-ghost btn-sm" data-action="close-settings">✕</button>
+            <button class="btn btn-ghost btn-icon" data-action="close-settings" aria-label="Close settings">${ICONS.close}</button>
           </div>
 
           <p class="settings-note">
-            Connection: <strong>${isWeb ? "Web API" : "MCP App Bridge"}</strong>
+            Host transport: <strong>${escapeHtml(hostDisplay)}</strong>
           </p>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">Appearance</span>
+            <div class="segmented">
+              <button class="segmented-btn ${this.state.theme === "light" ? "active" : ""}" data-set-theme="light">Light Editorial</button>
+              <button class="segmented-btn ${this.state.theme === "dark" ? "active" : ""}" data-set-theme="dark">Dark IDE</button>
+            </div>
+          </div>
 
           ${
             isWeb
@@ -5043,14 +5469,6 @@ class ReadoutApp {
                   />
                 </label>
 
-                <div style="display:flex;align-items:center;justify-content:space-between;">
-                  <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">Theme</span>
-                  <div class="segmented">
-                    <button class="segmented-btn ${this.state.theme === "light" ? "active" : ""}" data-set-theme="light">Light Paper</button>
-                    <button class="segmented-btn ${this.state.theme === "dark" ? "active" : ""}" data-set-theme="dark">Dark Ink</button>
-                  </div>
-                </div>
-
                 <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px;">
                   <button class="btn btn-sm" data-action="clear-byok">Clear Key</button>
                   <button class="btn btn-primary btn-sm" data-action="save-settings">Save &amp; Reconnect</button>
@@ -5058,7 +5476,7 @@ class ReadoutApp {
               `
               : `
                 <p class="settings-note">
-                  Theme, typography, and server credentials are managed automatically by your host.
+                  Server credentials and initial theme are synced automatically from your host (Antigravity, Claude, ChatGPT, or compatible MCP App client).
                 </p>
               `
           }
@@ -5066,8 +5484,8 @@ class ReadoutApp {
           <details class="engine-details">
             <summary>Editorial modes</summary>
             <div class="engine-details-body">
-              <div><strong>Crisp Rewrite</strong> — removes AI framing, filler, and bullet soup.</div>
-              <div><strong>Steady Edit</strong> — refines clarity while preserving structure.</div>
+              <div><strong>Full Rewrite</strong> — rewrites sentences to cut AI filler, hedging, and bullet soup.</div>
+              <div><strong>Light Edit</strong> — smooths clarity and flow while keeping your phrasing and structure intact.</div>
               <div>Compare Both runs both takes in parallel with deterministic fidelity checks.</div>
             </div>
           </details>

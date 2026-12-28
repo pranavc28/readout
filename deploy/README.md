@@ -14,8 +14,8 @@ Readout serves three surfaces from one lightweight Python container (zero heavy 
 
 Both LoRA checkpoints are published (`public=True`, `expires_at=None`) on `thinkingmachines/Inkling-2-Mini:peft:65536:free`:
 
-- **Crisp Rewrite** (`ai_deslop`): `tinker://2f7714a8-6223-5bf6-838e-303c35a6d4f5:train:0/sampler_weights/ai_deslop_rpo-final-sampler` — Cuts AI filler, pitch-deck framing, and bullet soup for direct voice.
-- **Steady Edit** (`v3_champion`): `tinker://76d23482-dc8f-52d8-bd0b-8501b84cf4d1:train:0/sampler_weights/v3_champion_rpo-final-sampler` — Refines clarity and flow while preserving your structure and phrasing.
+- **Full Rewrite** (`ai_deslop`): `tinker://2f7714a8-6223-5bf6-838e-303c35a6d4f5:train:0/sampler_weights/ai_deslop_rpo-final-sampler` — Cuts AI filler, pitch-deck framing, and bullet soup for direct voice.
+- **Light Edit** (`v3_champion`): `tinker://76d23482-dc8f-52d8-bd0b-8501b84cf4d1:train:0/sampler_weights/v3_champion_rpo-final-sampler` — Refines clarity and flow while preserving your structure and phrasing.
 
 ---
 

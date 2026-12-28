@@ -355,17 +355,17 @@ def _update_defaults_section(
 
     if chosen_take and chosen_take.strip():
         norm_take = chosen_take.strip().lower().replace("-", "_").replace(" ", "_")
-        if norm_take in ("crisp", "ai_deslop", "crisp_rewrite"):
+        if norm_take in ("crisp", "ai_deslop", "crisp_rewrite", "full_rewrite", "rewrite", "full"):
             crisp += 1
             changed = True
-        elif norm_take in ("steady", "v3_champion", "steady_edit"):
+        elif norm_take in ("steady", "v3_champion", "steady_edit", "light_edit", "light", "edit"):
             steady += 1
             changed = True
 
         if crisp >= 3 and crisp >= steady * 1.5:
-            cur_preferred = "Crisp Rewrite"
+            cur_preferred = "Full Rewrite"
         elif steady >= 3 and steady >= crisp * 1.5:
-            cur_preferred = "Steady Edit"
+            cur_preferred = "Light Edit"
 
     if not changed:
         return markdown

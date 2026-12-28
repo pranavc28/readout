@@ -1,6 +1,6 @@
 ---
 name: readout
-description: De-slop and sharpen technical design docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes with Readout's dual-take Inkling engine (Crisp Rewrite + Steady Edit), direct chat-to-Readout inline highlighter, audience-aware writing defaults, actionable Where to Tighten coaching, personalized voice.md author memory, and before/after Slop, Voice & Clarity Scorecards. Use when drafting or revising substantial Markdown documents in chat or files, routing chat drafts into Readout, adapting prose to a target audience, learning an author's writing preferences, tightening long or passive prose, removing AI framing and filler, applying targeted taste notes to highlighted passages, or verifying factual fidelity and voice gains.
+description: De-slop and sharpen technical design docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes with Readout's dual-take Inkling engine (Full Rewrite + Light Edit), direct chat-to-Readout inline highlighter, audience-aware writing defaults, actionable Where to Tighten coaching, personalized voice.md author memory, and before/after Slop, Voice & Clarity Scorecards. Use when drafting or revising substantial Markdown documents in chat or files, routing chat drafts into Readout, adapting prose to a target audience, learning an author's writing preferences, tightening long or passive prose, removing AI framing and filler, applying targeted taste notes to highlighted passages, or verifying factual fidelity and voice gains.
 ---
 
 # Readout
@@ -80,8 +80,8 @@ Readout stores each author's reusable writing preferences in a plain, human-edit
 
 Readout generates two complementary editorial takes per section or selection. Always describe them to users in plain English—never dump raw internal checkpoint names or cryptic router abbreviations in user-facing messages or tables:
 
-- **Crisp Rewrite** — cuts AI filler, hedging, buzzwords, and pitch framing for direct, audience-appropriate voice.
-- **Steady Edit** — polishes clarity and tightens phrasing while keeping original structure, cadence, and dense technical, academic, or clinical precision intact.
+- **Full Rewrite** — cuts AI filler, hedging, buzzwords, and pitch framing for direct, audience-appropriate voice.
+- **Light Edit** — polishes clarity and tightens phrasing while keeping original structure, cadence, and dense technical, academic, or clinical precision intact.
 
 ## 5. Interactive Inline Highlighter & "Where to Tighten" Coaching (`open_readout`)
 
@@ -98,14 +98,14 @@ When the user wants to review a chat draft or workspace file visually, inspect a
   - **Bullet-heavy sections** better expressed as tight prose or a concise table
 - **Pass 3–5 content-specific `suggestions`:** When calling `open_readout` on a draft, pass 3–5 concrete, content-specific tightening `suggestions` alongside the Markdown (for example, pointing out a section that buries the failure mode, duplicates motivation, leaves an experimental limitation implicit, or omits a pertinent negative). Readout pairs your substantive cues with its offline clarity diagnostics inside the pane.
 - Remind users that Readout surfaces these clarity and tightness cues even on slop-free human prose.
-- Inside Readout, the user can switch or confirm the target `audience`, highlight any phrase, sentence, paragraph, excerpt, or `##` section, attach taste presets or custom tone notes, compare **Crisp Rewrite** vs **Steady Edit** inline word diffs side by side, splice accepted edits into exact Markdown offsets, and click **Finish & Scorecard**.
+- Inside Readout, the user can switch or confirm the target `audience`, highlight any phrase, sentence, paragraph, excerpt, or `##` section, attach taste presets or custom tone notes, compare **Full Rewrite** vs **Light Edit** inline word diffs side by side, splice accepted edits into exact Markdown offsets, and click **Finish & Scorecard**.
 - Once the user finishes their feedback session (or returns their finalized draft to chat), run the Mandatory Scorecard Step below and persist any newly learned reusable taste rules via `update_voice_profile`.
 
 ## 6. Full-Document Polishing (`polish_document`)
 
 Call `polish_document` after drafting or materially revising a design doc, RFC, KEP, architecture spec, academic paper section, student essay, or clinical note:
 
-- Default to `mode="best_of_2"` so each `##` section receives both **Crisp Rewrite** and **Steady Edit** candidates in parallel with table/Mermaid masking and automatic deterministic fidelity retry.
+- Default to `mode="best_of_2"` so each `##` section receives both **Full Rewrite** and **Light Edit** candidates in parallel with table/Mermaid masking and automatic deterministic fidelity retry.
 - Pass an accurate `origin` hint:
   - `origin="ai_raw"` when you just drafted the document.
   - `origin="ai_human_edited"` when the user hand-edited parts of an AI draft or pasted new AI sections.
@@ -122,7 +122,7 @@ When `polish_document` flags split sections where both takes pass deterministic 
    - Direct, audience-appropriate voice with zero buzzwords, filler hedges, or pitch framing.
    - Crisp sentence length, active voice, declarative headings (no question-clause headings like `### Why...`), and minimal bold-leadin bullet soup.
    - Exact preservation of facts, numbers, denominators, caveats, CLI flags, APIs, tables, code blocks, LaTeX/citations/error bars, quotes/SI units, and clinical vitals/labs/dosages/uncertainty qualifiers.
-   - **Crisp Rewrite** often excels on motivation, framing, and summary sections; **Steady Edit** often excels on dense API, schema, proof, specification, and clinical-detail sections. Judge each section on its actual prose rather than assuming a fixed split.
+   - **Full Rewrite** often excels on motivation, framing, and summary sections; **Light Edit** often excels on dense API, schema, proof, specification, and clinical-detail sections. Judge each section on its actual prose rather than assuming a fixed split.
 3. Stitch the winning sections cleanly in order under `# Title` and `Status:` (when present) without altering fenced code blocks, tables, or Mermaid diagrams.
 4. Deliver only the clean final document plus the **Slop, Voice & Clarity Scorecard** (never dump raw candidate JSON or duplicate candidate blocks unless the user explicitly asked to compare takes).
 
@@ -169,7 +169,7 @@ Keep the scorecard readable and concise—report plain-English metric names and 
 All offline diagnostic and catalog tools run locally in under 5 ms with zero network calls and no API key required:
 
 - `list_audiences()`: List all 7 built-in audiences, their researched default writing preferences and domain invariants, and any custom audience active in `voice.md`.
-- `inspect_routing(markdown, origin=...)`: Inspect a draft for AI framing patterns, weak sections, recommended editorial take, and offline **Where to Tighten** clarity cues (long sentences >32 words, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections) before calling Tinker. Summarize findings in plain English (**Crisp Rewrite** vs **Steady Edit** and concrete tightening spots) rather than exposing internal numeric routing weights.
+- `inspect_routing(markdown, origin=...)`: Inspect a draft for AI framing patterns, weak sections, recommended editorial take, and offline **Where to Tighten** clarity cues (long sentences >32 words, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections) before calling Tinker. Summarize findings in plain English (**Full Rewrite** vs **Light Edit** and concrete tightening spots) rather than exposing internal numeric routing weights.
 - `check_fidelity(source_markdown, candidate_markdown)`: Run deterministic fidelity verification after manual edits or stitching to verify zero altered code blocks, invented flags/URLs/IDs, buzzwords, or flattened headings.
 
 ## 10. Non-Negotiable Invariants

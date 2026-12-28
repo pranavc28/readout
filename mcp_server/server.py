@@ -174,7 +174,7 @@ def create_mcp_server(
         instructions=(
             "Use inspect_routing, check_fidelity, compute_scorecard, and list_audiences offline to analyze "
             "documents and pick built-in or custom audience defaults; use polish_document or polish_selection "
-            "to refine chat-generated or workspace drafts with Readout's Crisp Rewrite and Steady Edit modes; "
+            "to refine chat-generated or workspace drafts with Readout's Full Rewrite and Light Edit modes; "
             "use get_voice_profile and update_voice_profile to inspect or update persistent voice.md preferences "
             "(including custom audiences); use open_readout(markdown=...) to route chat-generated Markdown or "
             "workspace files directly into the interactive Readout app."
@@ -196,7 +196,7 @@ def create_mcp_server(
         title="Readout",
         description=(
             "Interactive Readout MCP App editor for highlighting passages, setting taste instructions, "
-            "comparing Crisp Rewrite vs Steady Edit, managing voice.md memory, and reviewing the Slop & Voice Scorecard."
+            "comparing Full Rewrite vs Light Edit, managing voice.md memory, and reviewing the Slop & Voice Scorecard."
         ),
         mime_type="text/html;profile=mcp-app",
         meta={"ui": {"prefersBorder": False}},
@@ -208,7 +208,7 @@ def create_mcp_server(
         STATUS_RESOURCE_URI,
         name="Readout Status",
         title="Readout Adapter Registry & Auth Status",
-        description="Active Readout LoRA adapters (Crisp Rewrite / Steady Edit), routing thresholds, backend mode, and API key status.",
+        description="Active Readout LoRA adapters (Full Rewrite / Light Edit), routing thresholds, backend mode, and API key status.",
         mime_type="application/json",
     )
     def status_resource() -> str:
@@ -222,7 +222,7 @@ def create_mcp_server(
         title="Polish Document",
         description=(
             "Polish any Markdown document—whether generated directly in chat (no file on disk required) or read from "
-            "the workspace—across ## sections with Readout using Best-of-2 (Crisp Rewrite + Steady Edit), routed 1x "
+            "the workspace—across ## sections with Readout using Best-of-2 (Full Rewrite + Light Edit), routed 1x "
             "mode, or a specific mode (ai_deslop / v3_champion). Supports all 7 built-in audiences (peer software "
             "engineers, staff & principal engineers, engineering leadership, external OSS contributors, students, "
             "PhD students in engineering, medical students) plus any custom audience string, with Mermaid/table "
@@ -264,7 +264,7 @@ def create_mcp_server(
         title="Polish Selection",
         description=(
             "Polish a highlighted or chat-generated Markdown passage (phrase, sentence, paragraph, or section) with "
-            "Readout using Crisp Rewrite and/or Steady Edit, read-only surrounding context, persistent voice.md "
+            "Readout using Full Rewrite and/or Light Edit, read-only surrounding context, persistent voice.md "
             "preferences, taste presets, and custom revision guidance. Supports all 7 built-in audiences (peer "
             "software engineers, staff & principal engineers, engineering leadership, external OSS contributors, "
             "students, PhD students in engineering, medical students) plus any custom audience string."
@@ -313,6 +313,11 @@ def create_mcp_server(
         ),
         meta={
             "ui": {"resourceUri": READOUT_UI_URI},
+            "ui/resourceUri": READOUT_UI_URI,
+            "openai/outputTemplate": READOUT_UI_URI,
+            "openai/widgetAccessible": True,
+            "openai/toolInvocation/invoking": "Opening Readout…",
+            "openai/toolInvocation/invoked": "Readout ready",
             "com.google.antigravity/ui": {
                 "entrypoints": [
                     {
@@ -459,7 +464,7 @@ def create_mcp_server(
         description=(
             "Offline zero-cost (<5 ms) Readout document inspection computing routing signals, "
             "prose slop, Voice Directness, actionable 'Where to Tighten' suggestions, and per-section "
-            "Crisp Rewrite vs Steady Edit routing."
+            "Full Rewrite vs Light Edit routing."
         ),
     )
     def inspect_routing_tool(
@@ -588,8 +593,8 @@ def create_mcp_server(
     @srv.tool(
         name="app_polish_selection",
         title="App: Polish Selection",
-        description="App-only selection polishing endpoint for Readout (Crisp Rewrite / Steady Edit).",
-        meta={"ui": {"visibility": ["app"]}},
+        description="App-only selection polishing endpoint for Readout (Full Rewrite / Light Edit).",
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_polish_selection_tool(
         selection: str,
@@ -626,8 +631,8 @@ def create_mcp_server(
     @srv.tool(
         name="app_polish_document",
         title="App: Polish Document",
-        description="App-only full-document polishing endpoint for Readout (Crisp Rewrite / Steady Edit).",
-        meta={"ui": {"visibility": ["app"]}},
+        description="App-only full-document polishing endpoint for Readout (Full Rewrite / Light Edit).",
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_polish_document_tool(
         markdown: str,
@@ -663,7 +668,7 @@ def create_mcp_server(
         name="app_inspect_document",
         title="App: Inspect Document",
         description="App-only offline routing, prose-craft, and tightening suggestion inspection for Readout.",
-        meta={"ui": {"visibility": ["app"]}},
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_inspect_document_tool(
         markdown: str,
@@ -680,7 +685,7 @@ def create_mcp_server(
         name="app_save_draft",
         title="App: Save Draft",
         description="App-only draft persistence tool for Readout.",
-        meta={"ui": {"visibility": ["app"]}},
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_save_draft_tool(
         markdown: str,
@@ -704,7 +709,7 @@ def create_mcp_server(
         name="app_scorecard",
         title="App: Compute Scorecard",
         description="App-only Slop & Voice Scorecard computation for Readout.",
-        meta={"ui": {"visibility": ["app"]}},
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_scorecard_tool(
         before_markdown: str,
@@ -730,7 +735,7 @@ def create_mcp_server(
         name="app_get_voice_profile",
         title="App: Get Voice Profile",
         description="App-only reader for the persistent voice.md memory file.",
-        meta={"ui": {"visibility": ["app"]}},
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_get_voice_profile_tool() -> types.CallToolResult:
         try:
@@ -744,7 +749,7 @@ def create_mcp_server(
         name="app_update_voice_profile",
         title="App: Update Voice Profile",
         description="App-only writer for updating or saving the persistent voice.md memory file.",
-        meta={"ui": {"visibility": ["app"]}},
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_update_voice_profile_tool(
         note: str = "",
@@ -776,7 +781,7 @@ def create_mcp_server(
         name="app_list_audiences",
         title="App: List Audiences",
         description="App-only reader returning Readout's built-in audience profiles and saved custom audiences.",
-        meta={"ui": {"visibility": ["app"]}},
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_list_audiences_tool() -> types.CallToolResult:
         try:

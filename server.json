@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.pranavc28/readout",
+  "title": "Readout",
+  "description": "Markdown highlighter & polishing MCP App (Full Rewrite + Light Edit) with voice.md & scorecards.",
+  "version": "1.1.0",
+  "repository": {
+    "url": "https://github.com/pranavc28/readout",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/pranavc28/readout",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "readout",
+      "version": "1.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TINKER_API_KEY",
+          "description": "Free Tinker API key for Full Rewrite and Light Edit inference (offline tools work without a key).",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

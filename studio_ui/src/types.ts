@@ -4,7 +4,7 @@ export type DocumentPolishMode = "best_of_2" | "routed" | "ai_deslop" | "v3_cham
 export type ViewMode = "rendered" | "markdown" | "split";
 export type SelectionGranularity = "phrase" | "sentence" | "paragraph" | "section" | "excerpt";
 export type ThemeMode = "light" | "dark";
-export type TransportMode = "mcp" | "web";
+export type TransportMode = "mcp" | "openai" | "web";
 export type SuggestionSeverity = "high" | "medium" | "low";
 export type SourceKind = "chat" | "file" | "empty";
 

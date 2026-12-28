@@ -25,8 +25,8 @@ DEFAULT_ADAPTERS: dict[str, dict[str, Any]] = {
     "ai_deslop": {
         "id": "ai_deslop",
         "name": "ai_deslop_rpo",
-        "display_label": "Crisp Rewrite",
-        "short_description": "Cuts AI filler, pitch-deck framing, and bullet soup for direct voice.",
+        "display_label": "Full Rewrite",
+        "short_description": "Rewrites sentences to cut filler, hedging, and AI fluff.",
         "uri": "tinker://2f7714a8-6223-5bf6-838e-303c35a6d4f5:train:0/sampler_weights/ai_deslop_rpo-final-sampler",
         "base_model": BASE_MODEL,
         "effort": DEFAULT_EFFORT,
@@ -40,8 +40,8 @@ DEFAULT_ADAPTERS: dict[str, dict[str, Any]] = {
     "v3_champion": {
         "id": "v3_champion",
         "name": "v3_champion_rpo",
-        "display_label": "Steady Edit",
-        "short_description": "Refines clarity and flow while preserving your structure and phrasing.",
+        "display_label": "Light Edit",
+        "short_description": "Smooths clarity and flow while keeping your phrasing intact.",
         "uri": "tinker://76d23482-dc8f-52d8-bd0b-8501b84cf4d1:train:0/sampler_weights/v3_champion_rpo-final-sampler",
         "base_model": BASE_MODEL,
         "effort": DEFAULT_EFFORT,
@@ -258,6 +258,8 @@ def load_app_html() -> str:
     if legacy_override:
         candidates.append(Path(legacy_override))
     candidates.append(REPO_ROOT / "studio_ui" / "dist" / "readout.html")
+    candidates.append(Path(__file__).resolve().parent / "assets" / "readout.html")
+    candidates.append(REPO_ROOT / "plugins" / "readout" / "assets" / "readout.html")
     candidates.append(REPO_ROOT / "studio_ui" / "dist" / "studio.html")
 
     for path in candidates:

@@ -1,6 +1,6 @@
 # Readout Plugin
 
-Sharpen and de-slop AI-generated, hybrid, or human technical docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes into direct, audience-calibrated prose using Readout's dual-take **Inkling-2-Mini** engine (**Crisp Rewrite** + **Steady Edit**), direct chat-to-Readout inline highlighter, **7 built-in audiences + custom audiences**, actionable **Where to Tighten** coaching, personalized **`voice.md` author memory**, and before/after **Slop, Voice & Clarity Scorecards**.
+Sharpen and de-slop AI-generated, hybrid, or human technical docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes into direct, audience-calibrated prose using Readout's dual-take **Inkling-2-Mini** engine (**Full Rewrite** + **Light Edit**), direct chat-to-Readout inline highlighter, **7 built-in audiences + custom audiences**, actionable **Where to Tighten** coaching, personalized **`voice.md` author memory**, and before/after **Slop, Voice & Clarity Scorecards**.
 
 Repository: [github.com/pranavc28/readout](https://github.com/pranavc28/readout)
 
@@ -20,14 +20,14 @@ open_readout(
 )
 ```
 
-Readout immediately loads the draft with your audience defaults and `voice.md` preferences active, pairs your agent's tightening `suggestions` with offline **Where to Tighten** clarity cues, lets you highlight any span to compare **Crisp Rewrite** vs **Steady Edit** word diffs, and returns your finalized Markdown + **Slop, Voice & Clarity Scorecard** back to chat.
+Readout immediately loads the draft with your audience defaults and `voice.md` preferences active, pairs your agent's tightening `suggestions` with offline **Where to Tighten** clarity cues, lets you highlight any span to compare **Full Rewrite** vs **Light Edit** word diffs, and returns your finalized Markdown + **Slop, Voice & Clarity Scorecard** back to chat.
 
 ## What Is Inside
 
 - **Agent Skill (`skills/readout/SKILL.md`):** Guides coding agents (Antigravity, Claude Code, Cursor, Codex, ChatGPT) to load the author's `voice.md` before drafting, route chat-generated Markdown directly into `open_readout(..., source_kind="chat", audience=..., suggestions=[...])`, select the right audience profile (`list_audiences`), run dual-take `polish_document` with quiet tiebreak, apply targeted `polish_selection` rewrites with read-only context, save distilled taste preferences to `voice.md`, and always return a **Slop, Voice & Clarity Scorecard**.
 - **Workspace Rule (`rules/AGENTS.md`):** Lightweight prompt rule reminding agents to check `voice.md`, route chat Markdown straight into Readout without requiring a saved file, pick the matching audience, record new style preferences safely, and present the Scorecard when edits complete.
 - **MCP Launcher (`bin/readout-mcp` & `mcp_config.json`):** Portable `stdio` launcher registering the `app` server (`readout_app` in Antigravity).
-- **Interactive Highlighter (`assets/readout.html`):** Single-file MCP App (`ui://readout/app.html`) that opens directly in your IDE pane. Launches to a clean paste/drop writing canvas when opened empty (no sample RFC clutter), hydrates chat drafts or files with audience selection, highlights phrases, sentences, paragraphs, or full sections, surfaces **Where to Tighten** clarity cues even on zero-slop prose, compares **Crisp Rewrite** vs **Steady Edit** inline diffs, and exports a verified Scorecard.
+- **Interactive Highlighter (`assets/readout.html`):** Single-file MCP App (`ui://readout/app.html`) that opens directly in your IDE pane. Launches to a clean paste/drop writing canvas when opened empty (no sample RFC clutter), hydrates chat drafts or files with audience selection, highlights phrases, sentences, paragraphs, or full sections, surfaces **Where to Tighten** clarity cues even on zero-slop prose, compares **Full Rewrite** vs **Light Edit** inline diffs, and exports a verified Scorecard.
 
 ## Supported Audiences & Default Preferences
 
@@ -52,8 +52,8 @@ Readout runs two permanent public **Inkling-2-Mini** LoRA checkpoints on Tinker 
 
 | Editorial Take | What It Does | Best For |
 |---|---|---|
-| **Crisp Rewrite** | Cuts AI filler, hedging, buzzwords, bold-leadin bullet soup, and pitch framing for direct, audience-calibrated voice. | Fresh AI drafts, motivation/overview sections, executive summaries. |
-| **Steady Edit** | Polishes clarity and tightens sentences while keeping existing structure, cadence, and dense technical, academic, or clinical precision intact. | Hand-written RFCs, dense API/schema specs, proofs/methods sections, clinical notes, gentle copyedits. |
+| **Full Rewrite** | Cuts AI filler, hedging, buzzwords, bold-leadin bullet soup, and pitch framing for direct, audience-calibrated voice. | Fresh AI drafts, motivation/overview sections, executive summaries. |
+| **Light Edit** | Polishes clarity and tightens sentences while keeping existing structure, cadence, and dense technical, academic, or clinical precision intact. | Hand-written RFCs, dense API/schema specs, proofs/methods sections, clinical notes, gentle copyedits. |
 
 ## Actionable "Where to Tighten" Coaching (Not Just Green Badges)
 
@@ -101,9 +101,11 @@ Reload plugins in Antigravity. Readout registers:
 - Skill `readout`
 - Rule `AGENTS.md`
 
-### 2. Instant Run via `uvx` (Claude Code, Cursor, Codex)
+### 2. Cross-Platform Setup: Claude (Claude Desktop / Claude.ai / Claude Code), OpenAI (ChatGPT Apps / Codex) & Cursor
 
-No local clone required—point your MCP client at `uvx`:
+Readout compiles to a single zero-CDN, strict-CSP HTML bundle (`assets/readout.html`) and speaks both **SEP-1865 MCP Apps** (`@modelcontextprotocol/ext-apps` — native on **Antigravity**, **Claude**, **ChatGPT MCP Apps**, and **VS Code**) and **OpenAI Apps SDK** (`window.openai` + `openai/outputTemplate` / `openai/widgetAccessible` metadata), with automatic fallback to **Standalone Web** (`readout serve`).
+
+**Local stdio (`Claude Desktop`, `Claude Code`, `Cursor`, `OpenAI Codex`)** — no local clone required:
 
 ```json
 {
@@ -119,7 +121,7 @@ No local clone required—point your MCP client at `uvx`:
 }
 ```
 
-Or connect any remote MCP client (Antigravity, ChatGPT, Claude, Cursor) over Streamable HTTP:
+**Remote Streamable HTTP (`Claude.ai`, `ChatGPT Apps`, `Antigravity`, `Cursor`)**:
 
 ```json
 {
@@ -130,6 +132,9 @@ Or connect any remote MCP client (Antigravity, ChatGPT, Claude, Cursor) over Str
   }
 }
 ```
+
+- **Claude Code / Cursor / Codex Skills & Rules:** Copy `skills/readout/SKILL.md` into your platform's skills folder (`~/.claude/skills/readout/`, `~/.cursor/skills/readout/`, or `~/.codex/skills/readout/`) and optionally copy `rules/AGENTS.md` into your repo root.
+- **Zero-CDN Strict CSP:** `assets/readout.html` embeds all CSS, JS, and SVG icons inline (zero Google Fonts or external CDN fetches), so it renders identically inside sandboxed iframes on Claude, ChatGPT, and Antigravity.
 
 ### 3. Terminal CLI
 
@@ -154,7 +159,7 @@ TINKER_API_KEY=tml-... readout serve --host 127.0.0.1 --port 8765
 | `list_audiences` | Offline (`<5 ms`) | Returns all 7 built-in audiences, their researched default writing preferences and domain invariants, plus any active custom audience from `voice.md` (also available over HTTP at `GET /api/audiences`). |
 | `get_voice_profile` | Offline (`<5 ms`) | Reads the author's platform-native `voice.md` (layered with `<repo>/.readout/voice.md` if present) so agents match voice rules, preserve/avoid lists, and default audience before drafting. |
 | `update_voice_profile` | Offline (`<5 ms`) | Persists distilled, reusable writing rules and default/custom audiences into the platform's `voice.md` (auto-creating it on first use; never stores raw document excerpts or secrets). |
-| `polish_document` | Tinker API | Parallel **Crisp Rewrite** + **Steady Edit** (default) or routed full-document rewrite with audience defaults, `voice.md` overrides, table/Mermaid masking, automatic fidelity retry, and inline scorecard. |
+| `polish_document` | Tinker API | Parallel **Full Rewrite** + **Light Edit** (default) or routed full-document rewrite with audience defaults, `voice.md` overrides, table/Mermaid masking, automatic fidelity retry, and inline scorecard. |
 | `polish_selection` | Tinker API | Context-aware rewrite of a highlighted phrase, sentence, paragraph, or span using read-only surrounding context, active audience defaults, `voice.md`, and taste instructions. |
 | `compute_scorecard` | Offline (`<5 ms`) | Computes the before/after **Slop, Voice & Clarity Scorecard** across Voice Directness, Prose Slop, Clarity (Long Sentences, Wordy Phrases, Passive Constructions), Formatting, Structure, Word Count, and Fidelity Gate. |
 | `inspect_routing` | Offline (`<5 ms`) | Offline diagnostic identifying weak sections, AI framing patterns, and **Where to Tighten** clarity cues before calling Tinker. |

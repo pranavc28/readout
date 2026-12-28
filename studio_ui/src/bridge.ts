@@ -27,6 +27,27 @@ import type {
   VoiceProfile,
 } from "./types";
 
+/**
+ * Optional OpenAI Apps SDK (`window.openai`) bridge interface so the exact same
+ * single-file `readout.html` works seamlessly in ChatGPT / OpenAI Apps hosts
+ * alongside standard SEP-1865 MCP Apps hosts (Antigravity, Claude, VS Code, etc.).
+ */
+interface OpenAiWidgetHost {
+  theme?: "light" | "dark" | string;
+  toolInput?: Record<string, unknown>;
+  toolOutput?: Record<string, unknown> | null;
+  callTool?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
+  sendFollowUpMessage?: (args: { prompt: string }) => Promise<unknown>;
+  setWidgetState?: (state: Record<string, unknown>) => Promise<unknown>;
+  openExternal?: (args: { href: string }) => void;
+}
+
+declare global {
+  interface Window {
+    openai?: OpenAiWidgetHost;
+  }
+}
+
 const MEMORY_STORAGE = new Map<string, string>();
 const KEY_TINKER_API = "readout_tinker_api_key";
 const KEY_API_BASE = "readout_api_base";
@@ -37,7 +58,7 @@ function safeSessionGet(key: string): string | null {
     const val = window.sessionStorage.getItem(key);
     if (val !== null) return val;
   } catch {
-    // Opaque iframe origin (e.g. Antigravity sandbox) — fall back to memory
+    // Opaque iframe origin (sandboxed MCP/Claude/ChatGPT frames) — fall back to memory
   }
   return MEMORY_STORAGE.get(key) ?? null;
 }
@@ -99,6 +120,42 @@ function parseToolResult<T>(result: CallToolResult, toolName: string): T {
   throw new Error(`Tool ${toolName} returned an empty response.`);
 }
 
+function parseOpenAiToolResult<T>(raw: unknown, toolName: string): T {
+  if (!raw || typeof raw !== "object") {
+    throw new Error(`OpenAI tool ${toolName} returned an empty response.`);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.isError === true) {
+    const errText =
+      extractTextFromContent(obj.content) ||
+      (typeof obj.result === "string" ? obj.result : "") ||
+      `Tool ${toolName} returned an error.`;
+    throw new Error(errText);
+  }
+  if (obj.structuredContent && typeof obj.structuredContent === "object") {
+    return obj.structuredContent as T;
+  }
+  if (typeof obj.result === "string") {
+    try {
+      return JSON.parse(obj.result) as T;
+    } catch {
+      // Fall through
+    }
+  }
+  if (obj.result && typeof obj.result === "object") {
+    return obj.result as T;
+  }
+  const text = extractTextFromContent(obj.content);
+  if (text) {
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error(`Tool ${toolName} returned non-JSON response: ${text.slice(0, 180)}`);
+    }
+  }
+  return obj as unknown as T;
+}
+
 export interface BridgeCallbacks {
   onOpenPayload?: (payload: OpenReadoutPayload) => void;
   onToolInput?: (args: Record<string, unknown>) => void;
@@ -107,7 +164,9 @@ export interface BridgeCallbacks {
 
 export class ReadoutBridge {
   private app: App | null = null;
+  private openaiHost: OpenAiWidgetHost | null = null;
   private mode: TransportMode = "web";
+  private hostLabel = "Web API";
   private capabilities: HostCapabilities = {
     canUpdateModelContext: false,
     canSendMessage: false,
@@ -116,6 +175,7 @@ export class ReadoutBridge {
   private cachedMcpStatus: StatusResult | null = null;
   private callbacks: BridgeCallbacks;
   private connectTimeoutMs: number;
+  private openAiGlobalsListenerBound = false;
 
   constructor(callbacks: BridgeCallbacks = {}, connectTimeoutMs = 1500) {
     this.callbacks = callbacks;
@@ -124,6 +184,10 @@ export class ReadoutBridge {
 
   getMode(): TransportMode {
     return this.mode;
+  }
+
+  getHostDisplayName(): string {
+    return this.hostLabel;
   }
 
   getHostCapabilities(): HostCapabilities {
@@ -186,6 +250,23 @@ export class ReadoutBridge {
     }
   }
 
+  private applyOpenAiGlobals(host: OpenAiWidgetHost): void {
+    if (host.theme === "dark" || host.theme === "light") {
+      applyDocumentTheme(host.theme);
+      this.callbacks.onThemeChanged?.(host.theme);
+    }
+    if (host.toolInput && typeof host.toolInput === "object") {
+      this.callbacks.onToolInput?.(host.toolInput);
+    }
+    if (host.toolOutput && typeof host.toolOutput === "object") {
+      const payload = host.toolOutput as unknown as OpenReadoutPayload;
+      if (payload.status) {
+        this.cachedMcpStatus = payload.status;
+      }
+      this.callbacks.onOpenPayload?.(payload);
+    }
+  }
+
   async init(): Promise<TransportMode> {
     const inIframe = (() => {
       try {
@@ -195,6 +276,8 @@ export class ReadoutBridge {
       }
     })();
 
+    // 1. Primary interoperable transport: SEP-1865 MCP Apps (@modelcontextprotocol/ext-apps)
+    //    Supported natively by Antigravity, Claude, ChatGPT MCP Apps, VS Code, and Goose.
     if (inIframe) {
       const app = new App(
         { name: "Readout", version: "1.0.0" },
@@ -239,6 +322,8 @@ export class ReadoutBridge {
         await this.connectWithTimeout(app, this.connectTimeoutMs);
         this.app = app;
         this.mode = "mcp";
+        const hostVersion = app.getHostVersion?.();
+        this.hostLabel = hostVersion?.name ? `MCP App (${hostVersion.name})` : "MCP App";
 
         const ctx = app.getHostContext();
         this.applyHostContext(ctx);
@@ -260,8 +345,34 @@ export class ReadoutBridge {
       }
     }
 
-    // Fallback to Standalone Web mode
+    // 2. Secondary host transport: OpenAI Apps SDK (`window.openai`)
+    //    Enables native ChatGPT widget interoperability even when SEP-1865 bridge isn't active.
+    if (typeof window !== "undefined" && window.openai && typeof window.openai.callTool === "function") {
+      this.openaiHost = window.openai;
+      this.mode = "openai";
+      this.hostLabel = "OpenAI App";
+      this.capabilities = {
+        canUpdateModelContext: false,
+        canSendMessage: typeof window.openai.sendFollowUpMessage === "function",
+      };
+      this.canDownloadViaHost = false;
+      this.applyOpenAiGlobals(window.openai);
+
+      if (!this.openAiGlobalsListenerBound) {
+        this.openAiGlobalsListenerBound = true;
+        window.addEventListener("openai:set_globals", () => {
+          if (window.openai) {
+            this.openaiHost = window.openai;
+            this.applyOpenAiGlobals(window.openai);
+          }
+        });
+      }
+      return "openai";
+    }
+
+    // 3. Standalone Web mode (REST API + session-only BYOK)
     this.mode = "web";
+    this.hostLabel = "Web API";
     this.capabilities = { canUpdateModelContext: false, canSendMessage: false };
     this.canDownloadViaHost = false;
     applyDocumentTheme(this.getSavedTheme());
@@ -280,6 +391,25 @@ export class ReadoutBridge {
     } finally {
       if (timerId !== undefined) clearTimeout(timerId);
     }
+  }
+
+  private async callHostTool<T>(
+    name: string,
+    args: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> {
+    if (this.mode === "mcp" && this.app) {
+      const res = await this.app.callServerTool(
+        { name, arguments: args },
+        timeoutMs ? { timeout: timeoutMs } : undefined,
+      );
+      return parseToolResult<T>(res, name);
+    }
+    if (this.mode === "openai" && this.openaiHost?.callTool) {
+      const raw = await this.openaiHost.callTool(name, args);
+      return parseOpenAiToolResult<T>(raw, name);
+    }
+    throw new Error(`No host bridge available for tool ${name}.`);
   }
 
   private resolveWebUrl(path: string): string {
@@ -363,6 +493,16 @@ export class ReadoutBridge {
       };
     }
 
+    if (this.mode === "openai") {
+      if (this.cachedMcpStatus) return this.cachedMcpStatus;
+      return {
+        ready: true,
+        tinker_ready: true,
+        mode: "openai",
+        status: "Readout Connected",
+      };
+    }
+
     return await this.webFetchJson<StatusResult>("/api/status", { method: "GET" });
   }
 
@@ -385,36 +525,25 @@ export class ReadoutBridge {
       return { audiences: [] };
     };
 
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool({
-        name: "app_list_audiences",
-        arguments: {},
-      });
-      return unwrap(parseToolResult<unknown>(res, "app_list_audiences"));
+    if (this.mode === "mcp" || this.mode === "openai") {
+      const res = await this.callHostTool<unknown>("app_list_audiences", {});
+      return unwrap(res);
     }
     const raw = await this.webFetchJson<unknown>("/api/audiences", { method: "GET" });
     return unwrap(raw);
   }
 
   async getVoiceProfile(): Promise<VoiceProfile> {
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool({
-        name: "app_get_voice_profile",
-        arguments: {},
-      });
-      return parseToolResult<VoiceProfile>(res, "app_get_voice_profile");
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool<VoiceProfile>("app_get_voice_profile", {});
     }
     return await this.webFetchJson<VoiceProfile>("/api/voice", { method: "GET" });
   }
 
   async updateVoiceProfile(req: UpdateVoiceProfileRequest): Promise<VoiceProfile> {
     const cleanReq = stripUndefined(req);
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool({
-        name: "app_update_voice_profile",
-        arguments: cleanReq,
-      });
-      return parseToolResult<VoiceProfile>(res, "app_update_voice_profile");
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool<VoiceProfile>("app_update_voice_profile", cleanReq);
     }
     return await this.webFetchJson<VoiceProfile>("/api/voice", {
       method: "POST",
@@ -424,12 +553,8 @@ export class ReadoutBridge {
 
   async inspectDocument(markdown: string, origin?: string): Promise<InspectResult> {
     const payload = origin ? { markdown, origin } : { markdown };
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool({
-        name: "app_inspect_document",
-        arguments: payload,
-      });
-      return parseToolResult<InspectResult>(res, "app_inspect_document");
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool<InspectResult>("app_inspect_document", payload);
     }
     return await this.webFetchJson<InspectResult>("/api/inspect", {
       method: "POST",
@@ -439,15 +564,12 @@ export class ReadoutBridge {
 
   async polishSelection(req: PolishSelectionRequest): Promise<PolishSelectionResult> {
     const cleanReq = stripUndefined(req);
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool(
-        {
-          name: "app_polish_selection",
-          arguments: cleanReq,
-        },
-        { timeout: 240_000 },
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool<PolishSelectionResult>(
+        "app_polish_selection",
+        cleanReq,
+        240_000,
       );
-      return parseToolResult<PolishSelectionResult>(res, "app_polish_selection");
     }
     return await this.webFetchJson<PolishSelectionResult>("/api/polish-selection", {
       method: "POST",
@@ -457,15 +579,12 @@ export class ReadoutBridge {
 
   async polishDocument(req: PolishDocumentRequest): Promise<PolishDocumentResult> {
     const cleanReq = stripUndefined(req);
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool(
-        {
-          name: "app_polish_document",
-          arguments: cleanReq,
-        },
-        { timeout: 300_000 },
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool<PolishDocumentResult>(
+        "app_polish_document",
+        cleanReq,
+        300_000,
       );
-      return parseToolResult<PolishDocumentResult>(res, "app_polish_document");
     }
     return await this.webFetchJson<PolishDocumentResult>("/api/polish-document", {
       method: "POST",
@@ -486,12 +605,8 @@ export class ReadoutBridge {
       steady_picks: stats.steady_picks ?? 0,
     };
 
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool({
-        name: "app_scorecard",
-        arguments: payload,
-      });
-      return parseToolResult<ScorecardResult>(res, "app_scorecard");
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool<ScorecardResult>("app_scorecard", payload);
     }
 
     return await this.webFetchJson<ScorecardResult>("/api/scorecard", {
@@ -502,12 +617,8 @@ export class ReadoutBridge {
 
   async saveDraft(req: SaveDraftRequest): Promise<SaveDraftResult> {
     const cleanReq = stripUndefined(req);
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool({
-        name: "app_save_draft",
-        arguments: cleanReq,
-      });
-      return parseToolResult<SaveDraftResult>(res, "app_save_draft");
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool<SaveDraftResult>("app_save_draft", cleanReq);
     }
     return await this.webFetchJson<SaveDraftResult>("/api/draft", {
       method: "POST",
@@ -546,7 +657,7 @@ export class ReadoutBridge {
       lines.push("", params.candidatesSummary);
     }
 
-    // Pass Antigravity UI metadata alongside standard MCP updateModelContext payload
+    // Standard SEP-1865 updateModelContext payload; optional host UI hint is ignored by other hosts.
     const requestPayload = {
       content: [{ type: "text" as const, text: lines.join("\n") }],
       structuredContent: {
@@ -570,16 +681,23 @@ export class ReadoutBridge {
   }
 
   async sendToChat(messageText: string): Promise<void> {
-    if (!this.app || !this.capabilities.canSendMessage) {
-      throw new Error("Host does not support sendMessage.");
+    if (this.mode === "mcp" && this.app && this.capabilities.canSendMessage) {
+      const result = await this.app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: messageText }],
+      });
+      if (result.isError) {
+        throw new Error("Host rejected sending message to chat.");
+      }
+      return;
     }
-    const result = await this.app.sendMessage({
-      role: "user",
-      content: [{ type: "text", text: messageText }],
-    });
-    if (result.isError) {
-      throw new Error("Host rejected sending message to chat.");
+
+    if (this.mode === "openai" && this.openaiHost?.sendFollowUpMessage) {
+      await this.openaiHost.sendFollowUpMessage({ prompt: messageText });
+      return;
     }
+
+    throw new Error("Host does not support sendMessage.");
   }
 
   async exportMarkdownFile(filename: string, markdown: string): Promise<void> {

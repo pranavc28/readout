@@ -1,8 +1,8 @@
 {
   "name": "readout",
   "displayName": "Readout",
-  "version": "1.0.0",
-  "description": "Sharpen technical docs, RFCs, academic papers, student essays, and clinical notes with Readout's dual-take Inkling engine (Crisp Rewrite + Steady Edit), direct chat-to-Readout inline highlighter, audience-aware defaults, actionable Where to Tighten coaching, personalized voice.md memory, and Slop, Voice & Clarity Scorecards.",
+  "version": "1.1.0",
+  "description": "Sharpen technical docs, RFCs, academic papers, student essays, and clinical notes with Readout's two plain-language editing modes (Full Rewrite + Light Edit), direct chat-to-Readout inline highlighter, audience-aware defaults, actionable Where to Tighten coaching, personalized voice.md memory, and Slop, Voice & Clarity Scorecards.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Route the draft we just wrote in chat into Readout for PhD students in engineering with targeted tightening suggestions",

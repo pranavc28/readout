@@ -39,7 +39,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         print("\nSections:")
         for sec in report["sections"]:
             flags = ", ".join(sec["flags"]) if sec["flags"] else "clean"
-            label = "Crisp Rewrite" if sec["recommended_adapter"] == "ai_deslop" else "Steady Edit"
+            label = "Full Rewrite" if sec["recommended_adapter"] == "ai_deslop" else "Light Edit"
             print(
                 f"  [{sec['sec_idx']}] {sec['heading']} ({sec['words']}w) -> "
                 f"{label} ({sec['recommended_adapter']}) | voice={sec['voice_directness']:.1f}/100 "
@@ -260,8 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("before_file", help="Path to original Markdown file (or '-' for stdin).")
     p_score.add_argument("after_file", help="Path to revised Markdown file (or '-' for stdin).")
     p_score.add_argument("--edits-accepted", type=int, default=0, help="Count of accepted edits for headline summary.")
-    p_score.add_argument("--crisp-picks", type=int, default=0, help="Count of Crisp Rewrite picks for headline summary.")
-    p_score.add_argument("--steady-picks", type=int, default=0, help="Count of Steady Edit picks for headline summary.")
+    p_score.add_argument("--crisp-picks", type=int, default=0, help="Count of Full Rewrite picks for headline summary.")
+    p_score.add_argument("--steady-picks", type=int, default=0, help="Count of Light Edit picks for headline summary.")
     p_score.add_argument("--json", action="store_true", help="Emit full JSON scorecard.")
     p_score.set_defaults(func=_cmd_scorecard)
 
@@ -271,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("best_of_2", "routed", "ai_deslop", "v3_champion"),
         default="best_of_2",
-        help="Execution mode: best_of_2, routed, ai_deslop (Crisp Rewrite), or v3_champion (Steady Edit).",
+        help="Execution mode: best_of_2, routed, ai_deslop (Full Rewrite), or v3_champion (Light Edit).",
     )
     p_polish.add_argument(
         "--origin",
