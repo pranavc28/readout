@@ -49,16 +49,6 @@ import {
   type VoiceRuleCategory,
 } from "./types";
 
-const TASTE_PRESETS = [
-  "Tighter prose",
-  "Direct engineering voice",
-  "Staff-eng rigor",
-  "Cut bullet soup",
-  "Keep metrics verbatim",
-  "Gentle copyedit",
-  "Shorten by 30%",
-] as const;
-
 const DEFAULT_AUDIENCE_VALUE = DEFAULT_AUDIENCE_PRESETS[0].value;
 const ADD_CUSTOM_AUDIENCE_VALUE = "__readout_add_custom_audience__";
 
@@ -484,6 +474,9 @@ class ReadoutApp {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private flashTimer: ReturnType<typeof setTimeout> | null = null;
   private inspectRequestSeq = 0;
+  private prefetchCache = new Map<string, { selectionText: string; result: PolishSelectionResult }>();
+  private prefetchGeneration = 0;
+  private prefetchInFlight = new Set<string>();
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -545,7 +538,7 @@ class ReadoutApp {
       selectedPresets: new Set<string>(),
       audience: DEFAULT_AUDIENCE_VALUE,
       audienceTouchedByUser: false,
-      selectionMode: "best_of_2",
+      selectionMode: "v3_champion",
       includeContext: true,
 
       polishingSelection: false,
@@ -1326,6 +1319,9 @@ class ReadoutApp {
       this.maybeAutoFocusSuggestionsTab();
     }
     this.renderAll();
+    if (this.state.markdown.trim() && this.getAllSuggestions().length > 0) {
+      this.schedulePrefetchTopSuggestions();
+    }
   }
 
   private loadDocument(
@@ -1989,11 +1985,8 @@ class ReadoutApp {
 
     const STRONG_REWRITE_KINDS = new Set([
       "slop",
-      "long_sentences",
       "dense_paragraphs",
       "bullet_heavy",
-      "question_heading",
-      "agent",
     ]);
 
     const rawTargets: BatchTarget[] = [];
@@ -2002,7 +1995,10 @@ class ReadoutApp {
       if (!surgical) continue;
       const { sel } = surgical;
       const note = (s.suggested_note || s.title).trim();
-      const needsStrong = s.severity === "high" || STRONG_REWRITE_KINDS.has(s.kind);
+      const selWords = countWords(sel.text);
+      const needsStrong =
+        s.kind === "bullet_heavy" ||
+        (selWords >= 120 && (s.severity === "high" || STRONG_REWRITE_KINDS.has(s.kind)));
       rawTargets.push({
         startOffset: sel.startOffset,
         endOffset: sel.endOffset,
@@ -2072,7 +2068,7 @@ class ReadoutApp {
               return;
             }
             try {
-              const targetMode: SelectionPolishMode = item.needsStrongRewrite ? "ai_deslop" : "routed";
+              const targetMode: SelectionPolishMode = item.needsStrongRewrite ? "ai_deslop" : "v3_champion";
               const res = await this.bridge.polishSelection({
                 selection: sel.text,
                 surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
@@ -2385,9 +2381,29 @@ class ReadoutApp {
         ? loc.primaryBlock
         : null;
 
-    // 1. Surgical match: exact sentence/passage span inside the matched prose block (or section)
+    const isListWideCue = (blk: IndexedBlock): boolean => {
+      if (blk.type !== "list") return false;
+      const combined = `${s.title} ${s.detail} ${s.suggested_note}`.toLowerCase();
+      return (
+        s.kind === "slop" ||
+        s.kind === "bullet_heavy" ||
+        /\b(bold|lead[- ]?in|bullet|list|four|items|regimes)\b/.test(combined) ||
+        /^(?:[-*+]|\d+\.)\s+\*\*/.test((s.excerpt || "").trim())
+      );
+    };
+
+    // 1. Surgical match: exact sentence/passage span inside the matched prose block (or whole list for list-level cues)
     if (s.kind !== "bullet_heavy" && s.excerpt && s.excerpt.trim().length >= 6) {
       if (primaryBlock) {
+        if (isListWideCue(primaryBlock)) {
+          const sel = createActiveSelection(md, primaryBlock.startOffset, primaryBlock.endOffset, {
+            granularity: "paragraph",
+            label: s.heading || "List",
+            secIdx: primaryBlock.secIdx,
+            blockId: primaryBlock.id,
+          });
+          if (sel) return { sel, scrollBlockId: primaryBlock.id };
+        }
         const span = this.findSpanInRawMarkdown(primaryBlock.raw, primaryBlock.startOffset, s.excerpt);
         if (span && span.end > span.start) {
           const blockLen = Math.max(1, primaryBlock.raw.trim().length);
@@ -2418,6 +2434,15 @@ class ReadoutApp {
       for (const blk of scopeBlocks) {
         const span = this.findSpanInRawMarkdown(blk.raw, blk.startOffset, s.excerpt);
         if (span && span.end > span.start) {
+          if (isListWideCue(blk)) {
+            const sel = createActiveSelection(md, blk.startOffset, blk.endOffset, {
+              granularity: "paragraph",
+              label: s.heading || "List",
+              secIdx: blk.secIdx,
+              blockId: blk.id,
+            });
+            if (sel) return { sel, scrollBlockId: blk.id };
+          }
           const blockLen = Math.max(1, blk.raw.trim().length);
           const gran: SelectionGranularity =
             span.end - span.start >= blockLen * 0.85 ? "paragraph" : "sentence";
@@ -2471,6 +2496,88 @@ class ReadoutApp {
     return fallbackSel ? { sel: fallbackSel, scrollBlockId: this.parsed.blocks[0]?.id } : null;
   }
 
+  private computePrefetchKey(suggestionId: string): string {
+    const md = this.state.markdown;
+    let hash = 2166136261;
+    for (let i = 0; i < md.length; i++) {
+      hash ^= md.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${hash >>> 0}::${this.state.audience}::${suggestionId}`;
+  }
+
+  private getPrefetchedResult(suggestionId: string, selectionText: string): PolishSelectionResult | null {
+    const entry = this.prefetchCache.get(this.computePrefetchKey(suggestionId));
+    if (!entry) return null;
+    if (entry.selectionText !== selectionText) return null;
+    return entry.result;
+  }
+
+  private isSuggestionPrefetched(suggestionId: string): boolean {
+    return this.prefetchCache.has(this.computePrefetchKey(suggestionId));
+  }
+
+  private schedulePrefetchTopSuggestions(): void {
+    const md = this.state.markdown;
+    if (!md.trim() || this.state.polishingDoc || this.state.applyingBatch) return;
+    if (this.state.status && this.state.status.has_api_key === false) return;
+
+    const gen = ++this.prefetchGeneration;
+    const candidates = [...this.getAllSuggestions()]
+      .sort((a, b) => {
+        const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+        if (sevDiff !== 0) return sevDiff;
+        return Boolean(a.isAgent) === Boolean(b.isAgent) ? 0 : a.isAgent ? -1 : 1;
+      })
+      .slice(0, 6);
+
+    if (candidates.length === 0) return;
+
+    const runQueue = async () => {
+      const concurrency = 3;
+      for (let i = 0; i < candidates.length; i += concurrency) {
+        if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+        const slice = candidates.slice(i, i + concurrency);
+        await Promise.all(
+          slice.map(async (s) => {
+            if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+            const key = this.computePrefetchKey(s.id);
+            if (this.prefetchCache.has(key) || this.prefetchInFlight.has(key)) return;
+            const surgical = this.findSurgicalSelectionForSuggestion(s);
+            if (!surgical) return;
+            const { sel } = surgical;
+            this.prefetchInFlight.add(key);
+            try {
+              const res = await this.bridge.polishSelection({
+                selection: sel.text,
+                surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
+                surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
+                doc_title: this.state.title,
+                user_guidance: (s.suggested_note || s.title).trim() || undefined,
+                audience: this.state.audience,
+                mode: "v3_champion",
+                det_retry: true,
+                use_voice_profile: this.state.useVoiceProfile,
+                remember_preference: false,
+              });
+              if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+              this.prefetchCache.set(key, { selectionText: sel.text, result: res });
+              if (this.state.inspectorTab === "refine" && !this.state.selection) {
+                this.renderSuggestionsInspector();
+              }
+            } catch {
+              // Silent background prefetch — never interrupt editing
+            } finally {
+              this.prefetchInFlight.delete(key);
+            }
+          }),
+        );
+      }
+    };
+
+    void runQueue();
+  }
+
   private highlightAndTightenSuggestion(s: TighteningSuggestion): void {
     const md = this.state.markdown;
     if (!md.trim()) return;
@@ -2491,10 +2598,16 @@ class ReadoutApp {
     if (!surgical) return;
     const { sel, scrollBlockId } = surgical;
 
+    const cached = this.getPrefetchedResult(s.id, sel.text);
+
     this.state.userGuidance = (s.suggested_note || s.title).trim();
     this.state.activeSuggestionCueTitle = s.title;
     this.state.saveNoteToVoice = false;
-    this.state.selectionResult = null;
+    this.state.selectionResult = cached;
+    if (cached) {
+      this.state.narrowActiveCandidate =
+        cached.auto_winner ?? (cached.candidates.v3_champion ? "v3_champion" : "ai_deslop");
+    }
     this.state.errorBanner = null;
     this.state.selection = sel;
     this.state.floatingPill = null;
@@ -2519,8 +2632,10 @@ class ReadoutApp {
       this.inspectorScrollEl.scrollTop = 0;
     });
 
-    // 1-click Tighten: immediately generate Full Rewrite & Light Edit inline diff!
-    void this.runPolishSelection();
+    // 0 ms instant if prefetched; otherwise run 1x slim Inkling immediately!
+    if (!cached) {
+      void this.runPolishSelection("v3_champion");
+    }
   }
 
   // ========================================================================
@@ -2746,6 +2861,7 @@ class ReadoutApp {
         this.renderCanvasPaper();
         this.renderInspector();
         this.renderMobileTabs();
+        this.schedulePrefetchTopSuggestions();
       }
     }
   }
@@ -2771,7 +2887,7 @@ class ReadoutApp {
     }
   }
 
-  private async runPolishSelection(): Promise<void> {
+  private async runPolishSelection(overrideMode?: SelectionPolishMode): Promise<void> {
     const sel = this.state.selection;
     if (!sel || this.state.polishingSelection || this.state.polishingDoc) return;
 
@@ -2780,6 +2896,8 @@ class ReadoutApp {
     if (shouldRemember) {
       this.state.saveNoteToVoice = false;
     }
+
+    const activeMode: SelectionPolishMode = overrideMode ?? this.state.selectionMode ?? "v3_champion";
 
     this.state.floatingPill = null;
     this.renderFloatingPill();
@@ -2803,7 +2921,7 @@ class ReadoutApp {
         user_guidance: trimmedNote || undefined,
         taste_presets: Array.from(this.state.selectedPresets),
         audience: this.state.audience,
-        mode: this.state.selectionMode,
+        mode: activeMode,
         det_retry: true,
         use_voice_profile: this.state.useVoiceProfile,
         remember_preference: shouldRemember,
@@ -2811,11 +2929,11 @@ class ReadoutApp {
 
       this.state.selectionResult = result;
       this.state.narrowActiveCandidate =
-        result.auto_winner ?? (result.candidates.ai_deslop ? "ai_deslop" : "v3_champion");
+        result.auto_winner ?? (result.candidates.v3_champion ? "v3_champion" : "ai_deslop");
       this.updateWorkspaceWidthClass();
       if (shouldRemember) {
         void this.refreshVoiceProfile(true);
-        this.showToast("Saved note to voice.md");
+        this.showToast("Saved note to My Voice");
       }
     } catch (err) {
       this.state.errorBanner = err instanceof Error ? err.message : String(err);
@@ -2827,6 +2945,53 @@ class ReadoutApp {
       this.renderCanvasPaper();
       this.renderInspector();
       this.renderMobileTabs();
+    }
+  }
+
+  private async runTryStrongerRewrite(): Promise<void> {
+    const sel = this.state.selection;
+    const existing = this.state.selectionResult;
+    if (!sel || !existing || this.state.polishingSelection || this.state.polishingDoc) return;
+
+    const trimmedNote = this.state.userGuidance.trim();
+    this.state.errorBanner = null;
+    this.state.polishingSelection = true;
+    this.startElapsedTimer();
+    this.renderCanvasPaper();
+    this.renderInspector();
+
+    try {
+      const stronger = await this.bridge.polishSelection({
+        selection: sel.text,
+        surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
+        surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
+        doc_title: this.state.title,
+        user_guidance: trimmedNote || undefined,
+        audience: this.state.audience,
+        mode: "ai_deslop",
+        det_retry: true,
+        use_voice_profile: this.state.useVoiceProfile,
+        remember_preference: false,
+      });
+      const merged: PolishSelectionResult = {
+        ...existing,
+        mode: "best_of_2",
+        candidates: {
+          ...existing.candidates,
+          ...(stronger.candidates.ai_deslop ? { ai_deslop: stronger.candidates.ai_deslop } : {}),
+        },
+      };
+      this.state.selectionResult = merged;
+      if (merged.candidates.ai_deslop) {
+        this.state.narrowActiveCandidate = "ai_deslop";
+      }
+    } catch (err) {
+      this.state.errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.state.polishingSelection = false;
+      this.stopElapsedTimer();
+      this.renderCanvasPaper();
+      this.renderInspector();
     }
   }
 
@@ -2893,8 +3058,8 @@ class ReadoutApp {
       }
       this.showToast(
         shouldRemember
-          ? `All-sections pass ready in ${result.wall_latency_s.toFixed(1)}s · saved note to voice.md`
-          : `All-sections pass ready in ${result.wall_latency_s.toFixed(1)}s`,
+          ? `Full Rewrite ready in ${result.wall_latency_s.toFixed(1)}s · saved note to My Voice`
+          : `Full Rewrite ready in ${result.wall_latency_s.toFixed(1)}s`,
       );
     } catch (err) {
       this.state.errorBanner = err instanceof Error ? err.message : String(err);
@@ -2959,7 +3124,7 @@ class ReadoutApp {
     const docRes = this.state.docResult;
     if (!docRes) return;
 
-    this.pushUndo("Applied All Sections pass");
+    this.pushUndo("Applied Full Rewrite");
 
     let hasCustomOverride = false;
     let crispDelta = 0;
@@ -3499,7 +3664,7 @@ class ReadoutApp {
           ${
             this.state.polishingDoc
               ? `<span class="spinner"></span><span>Polishing… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
-              : `${ICONS.sparkle}<span>Polish All</span>`
+              : `${ICONS.sparkle}<span>Full Rewrite</span>`
           }
         </button>
       `;
@@ -3516,7 +3681,7 @@ class ReadoutApp {
           </div>
 
           <button type="button" class="more-menu-item" role="menuitem" data-action="polish-doc" ${!hasDoc || busy ? "disabled" : ""}>
-            <span class="more-menu-item-left">${ICONS.sparkle}<span>${this.state.polishingDoc ? `Polishing… ${this.state.elapsedSeconds.toFixed(1)}s` : "Polish All Sections"}</span></span>
+            <span class="more-menu-item-left">${ICONS.sparkle}<span>${this.state.polishingDoc ? `Rewriting… ${this.state.elapsedSeconds.toFixed(1)}s` : "Full Rewrite"}</span></span>
             <kbd class="kbd-badge">⌘⇧P</kbd>
           </button>
 
@@ -3606,7 +3771,7 @@ class ReadoutApp {
             data-action="toggle-more-menu"
             aria-label="More document options"
             aria-expanded="${this.state.moreMenuOpen}"
-            title="Polish All, Undo, Export, Settings"
+            title="Full Rewrite, Undo, Export, Settings"
           >
             ${ICONS.more}
           </button>
@@ -3742,7 +3907,7 @@ class ReadoutApp {
     if (this.state.inspectorTab === "voice") {
       inspectorLabel = "My Voice";
     } else if (this.state.inspectorTab === "document") {
-      inspectorLabel = "All Sections";
+      inspectorLabel = "Full Rewrite";
     } else if (this.state.selection) {
       inspectorLabel = `Passage · ${this.state.selection.granularity}`;
     } else if (suggestionsCount > 0) {
@@ -4179,7 +4344,7 @@ class ReadoutApp {
             ${scopeExpanderHtml}
             <span class="doc-inline-loading-note">
               <span class="spinner spinner-dark"></span>
-              <span>Generating Full Rewrite &amp; Light Edit… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+              <span>Tightening passage… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
             </span>
           </div>
           <div class="doc-inline-diff-actions">
@@ -4215,7 +4380,9 @@ class ReadoutApp {
               .join("")}
           </div>
         `
-        : `<span class="inline-diff-label">${escapeHtml(adapterLabel(activeId))}</span>`;
+        : !res.candidates.ai_deslop
+          ? `<button type="button" class="inline-diff-pill inline-stronger-btn" data-try-stronger title="Run a bolder rewrite with ai_deslop_rpo" ${this.state.polishingSelection ? "disabled" : ""}>${this.state.polishingSelection ? "Running…" : "Try stronger"}</button>`
+          : "";
 
     const isSurgicalSubspan =
       Boolean(enclosingBlock) &&
@@ -4292,6 +4459,11 @@ class ReadoutApp {
     frame.querySelector<HTMLButtonElement>("[data-inline-accept]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.acceptSelectionCandidate(activeId);
+    });
+
+    frame.querySelector<HTMLButtonElement>("[data-try-stronger]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void this.runTryStrongerRewrite();
     });
 
     return frame;
@@ -4579,7 +4751,7 @@ class ReadoutApp {
         ${refineBadgeHtml}
       </button>
       <button class="inspector-tab ${this.state.inspectorTab === "document" ? "active" : ""}" data-tab="document">
-        All Sections
+        Full Rewrite
         ${
           docRes
             ? `<span class="btn-badge">${tiebreakCount > 0 ? `${tiebreakCount} pick` : `${docRes.sections.length}`}</span>`
@@ -4670,6 +4842,11 @@ class ReadoutApp {
         ? `${rawExcerpt.slice(0, 200).replace(/\s+\S*$/, "").trim()}…`
         : rawExcerpt;
 
+    const isReady = this.isSuggestionPrefetched(s.id);
+    const readyPillHtml = isReady
+      ? `<span class="pill-badge ready-pill" title="Pre-computed in background — instant diff">⚡ Ready</span>`
+      : "";
+
     return `
       <article
         class="${cardCls}"
@@ -4688,6 +4865,7 @@ class ReadoutApp {
             <span class="sev-dot ${sevClass}" title="${sevLabel} priority"></span>
             <span class="suggestion-sev-text ${sevClass}">${sevLabel}</span>
             <span class="${categoryPillClass}">${escapeHtml(categoryLabel)}</span>
+            ${readyPillHtml}
           </span>
           <span class="suggestion-sec-tag" title="${escapeHtml(secLabel)}">${escapeHtml(secLabel)}</span>
         </div>
@@ -5198,7 +5376,6 @@ class ReadoutApp {
     const busy = this.state.polishingSelection || this.state.polishingDoc;
     const allSuggestions = this.getAllSuggestions();
     const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
-    const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
 
     // Unified Suggestions passage breadcrumb + active cue tag
     const cueTagHtml = this.state.activeSuggestionCueTitle
@@ -5249,121 +5426,38 @@ class ReadoutApp {
         </div>
       `;
 
-    // 2. Taste & Context Composer (with Voice Memory toggle + Save to voice.md)
-    const chipsHtml = TASTE_PRESETS.map((preset) => {
-      const active = this.state.selectedPresets.has(preset);
-      return `<button type="button" class="preset-chip ${active ? "active" : ""}" data-preset="${escapeHtml(preset)}">${escapeHtml(preset)}</button>`;
-    }).join("");
-
-    const resolvedAudiences = this.getResolvedAudiences();
-    const audienceOptsHtml = buildAudienceSelectOptionsHtml(resolvedAudiences, this.state.audience);
-    const customAudienceInlineHtml = this.buildCustomAudienceInlineHtml("refine");
-    const audienceDefaultsHtml = this.buildAudienceDefaultsHtml(this.state.audience, "refine");
-
-    const hostActionsHtml =
-      caps.canUpdateModelContext || caps.canSendMessage
-        ? `
-          <div class="host-actions-row">
-            ${
-              caps.canUpdateModelContext
-                ? `<button class="btn btn-sm" data-action="attach-chat" ${!sel ? "disabled" : ""}>Attach Highlight to Chat</button>`
-                : ""
-            }
-            ${
-              caps.canSendMessage
-                ? `<button class="btn btn-sm" data-action="send-chat">Send to Chat</button>`
-                : ""
-            }
-          </div>
-        `
-        : "";
-
-    const voicePillLabel = this.state.useVoiceProfile
-      ? `Voice memory active (${voiceRulesCount} rule${voiceRulesCount === 1 ? "" : "s"})`
-      : `Voice memory off (${voiceRulesCount} rule${voiceRulesCount === 1 ? "" : "s"})`;
-
+    // 2. Minimal Taste & Notes Composer (Toolbar Audience + My Voice apply quietly underneath)
     const hasNoteText = this.state.userGuidance.trim().length > 0;
+    const sendChatBtnHtml = caps.canSendMessage
+      ? `<button type="button" class="btn btn-sm" data-action="send-chat" ${busy ? "disabled" : ""}>Send to Chat</button>`
+      : "";
 
     const composerHtml = `
       <div class="card">
         <div class="card-header">
           <span class="card-title">Taste &amp; Notes</span>
           ${
-            hasNoteText || this.state.selectedPresets.size > 0
-              ? `<button class="btn btn-ghost btn-sm" data-action="clear-taste">Reset notes</button>`
+            hasNoteText
+              ? `<button class="btn btn-ghost btn-sm" data-action="clear-taste">Reset</button>`
               : ""
           }
-        </div>
-
-        <div class="voice-active-bar">
-          <button
-            type="button"
-            class="voice-toggle-pill ${this.state.useVoiceProfile ? "is-on" : ""}"
-            data-action="toggle-use-voice"
-            title="Toggle whether your personal voice.md preferences apply to rewrites"
-          >
-            <span class="voice-check-box" aria-hidden="true">${this.state.useVoiceProfile ? "✓" : ""}</span>
-            <span>${escapeHtml(voicePillLabel)}</span>
-          </button>
-          <button type="button" class="readout-link-btn" data-action="open-voice-from-refine">
-            Edit My Voice
-          </button>
         </div>
 
         <textarea
           id="taste-guidance-input"
           class="taste-textarea"
-          placeholder="Add your taste, constraints, or editorial notes for Readout… (e.g., &quot;Make this punchier for Staff Engineers&quot;, &quot;Remove salesy framing, keep exact numbers&quot;, &quot;Turn bullet soup into 2 crisp paragraphs&quot;)"
+          placeholder="Optional note on what to change… (e.g., &quot;Split into two crisp sentences&quot;, &quot;Cut hedging, keep numbers&quot;)"
         >${escapeHtml(this.state.userGuidance)}</textarea>
 
-        <div class="save-voice-row">
-          <label class="checkbox-row">
-            <input type="checkbox" id="save-voice-checkbox" ${this.state.saveNoteToVoice && hasNoteText ? "checked" : ""} ${!hasNoteText ? "disabled" : ""} />
-            <span>Save note to My Voice</span>
-          </label>
-          ${
-            hasNoteText
-              ? `<button type="button" class="btn btn-ghost btn-sm" data-action="save-note-now" ${this.state.voiceSaving ? "disabled" : ""}>Save now</button>`
-              : ""
-          }
-        </div>
-
-        <div class="preset-chips" role="group" aria-label="Taste presets">
-          ${chipsHtml}
-        </div>
-
-        <div class="controls-grid">
-          <label class="field-label">
-            Audience
-            <select class="field-select" id="audience-select">${audienceOptsHtml}</select>
-          </label>
-          <label class="field-label">
-            Editorial Mode
-            <select class="field-select" id="mode-select">
-              <option value="best_of_2" ${this.state.selectionMode === "best_of_2" ? "selected" : ""}>Compare Both (Recommended)</option>
-              <option value="ai_deslop" ${this.state.selectionMode === "ai_deslop" ? "selected" : ""}>Full Rewrite — cut filler &amp; rewrite</option>
-              <option value="v3_champion" ${this.state.selectionMode === "v3_champion" ? "selected" : ""}>Light Edit — keep phrasing, polish flow</option>
-            </select>
-          </label>
-        </div>
-
-        ${customAudienceInlineHtml}
-        ${audienceDefaultsHtml}
-
-        <label class="checkbox-row">
-          <input type="checkbox" id="context-checkbox" ${this.state.includeContext ? "checked" : ""} />
-          <span>Pass surrounding context (read-only)</span>
-        </label>
-
-        <div class="cta-row">
-          <button class="btn btn-primary btn-lg btn-full" data-action="run-polish-selection" ${!sel || busy ? "disabled" : ""}>
+        <div class="cta-row cta-row-inline">
+          <button class="btn btn-primary btn-lg" style="flex:1;" data-action="run-polish-selection" ${!sel || busy ? "disabled" : ""}>
             ${
               this.state.polishingSelection
-                ? `<span class="spinner"></span><span>Generating rewrites… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
+                ? `<span class="spinner"></span><span>Tightening… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
                 : `<span>${this.state.selectionResult ? "✦ Re-run Rewrite" : "✦ Polish Highlight"}</span>`
             }
           </button>
-          ${hostActionsHtml}
+          ${sendChatBtnHtml}
         </div>
       </div>
     `;
@@ -5381,50 +5475,29 @@ class ReadoutApp {
       `
       : "";
 
-    // 4. Candidate Comparison Panel (or inline generating state)
+    // 4. Rewrite Result Panel (or inline generating state)
     const resultsHtml = this.state.selectionResult
       ? this.buildSelectionResultsHtml(this.state.selectionResult)
       : this.state.polishingSelection
         ? `
-          <div class="card" style="text-align:center;padding:22px 14px;">
+          <div class="card" style="text-align:center;padding:20px 14px;">
             <div style="display:inline-flex;align-items:center;gap:8px;font-weight:600;color:var(--text-primary);">
               <span class="spinner spinner-dark"></span>
-              <span>Generating Full Rewrite &amp; Light Edit… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+              <span>Tightening passage… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
             </div>
             <p class="settings-note" style="margin-top:6px;">Inline diff will appear directly on this passage in the document.</p>
           </div>
         `
         : "";
 
-    // When results exist (or are generating), put Synced Takes FIRST above a collapsible Taste & Notes drawer
     const hasActiveResultsOrLoading = Boolean(this.state.selectionResult || this.state.polishingSelection);
-    const wrappedComposerHtml = hasActiveResultsOrLoading
-      ? `
-        <details class="taste-notes-drawer">
-          <summary>
-            <span>Taste &amp; Notes · Style Guide</span>
-            <span class="taste-drawer-meta">${escapeHtml(findAudiencePreset(this.state.audience, resolvedAudiences)?.label ?? this.state.audience)} ▾</span>
-          </summary>
-          <div class="taste-notes-drawer-body">${composerHtml}</div>
-        </details>
-      `
-      : composerHtml;
-
     this.inspectorScrollEl.innerHTML = hasActiveResultsOrLoading
-      ? `${topCoachingHtml}${selectionCardHtml}${errorHtml}${resultsHtml}${wrappedComposerHtml}`
+      ? `${topCoachingHtml}${selectionCardHtml}${errorHtml}${resultsHtml}${composerHtml}`
       : `${topCoachingHtml}${selectionCardHtml}${composerHtml}${errorHtml}${resultsHtml}`;
     this.bindSelectionInspectorEvents(allSuggestions);
   }
 
   private buildSelectionResultsHtml(res: PolishSelectionResult): string {
-    const simPct = Math.round((res.pair_similarity ?? 0) * 100);
-    const bannerClass = res.needs_tiebreak ? "tiebreak" : "auto";
-    const bannerTitle = res.needs_tiebreak
-      ? "Compare Both — Pick Your Favorite"
-      : res.auto_winner
-        ? `Recommended: ${adapterLabel(res.auto_winner)}`
-        : "Rewrite Ready";
-
     const entries = this.orderedCandidates(res.candidates);
     const isPair = entries.length > 1;
     const sourceWords = countWords(res.selection);
@@ -5456,36 +5529,29 @@ class ReadoutApp {
           sourceText: res.selection,
           sourceWords,
           viewMode: this.state.selectionResultView,
-          isRecommended: res.auto_winner === id,
+          isRecommended: isPair && res.auto_winner === id,
           isPicked: false,
           hiddenOnNarrow: isPair && this.state.narrowActiveCandidate !== id,
           actionAttr: `data-accept-selection="${id}"`,
-          actionLabel: "Accept & Splice",
+          actionLabel: "Accept",
         });
       })
       .join("");
 
-    const engineRows = entries
-      .map(([id, cand]) => {
-        const meta = EDITORIAL_MODE_META[id];
-        return `<div>${escapeHtml(meta.label)} · slop ${cand.prose_slop.toFixed(2)} · ${cand.latency_s.toFixed(1)}s${cand.retry_triggered ? " · fidelity retry" : ""}</div>`;
-      })
-      .join("");
+    const tryStrongerBtnHtml =
+      !isPair && !res.candidates.ai_deslop
+        ? `<button type="button" class="btn btn-ghost btn-sm" data-try-stronger ${this.state.polishingSelection ? "disabled" : ""}>${this.state.polishingSelection ? "Running…" : "Try stronger"}</button>`
+        : "";
 
     return `
-      <div class="decision-banner ${bannerClass}">
-        <div class="decision-banner-head">
-          <span>${escapeHtml(bannerTitle)}</span>
-          <span class="pill-badge neutral">${res.latency_s.toFixed(1)}s</span>
-        </div>
-        <div class="decision-banner-reason">${escapeHtml(humanizeEditorialCopy(res.reason) || "Compare options below and pick the version that fits your voice.")}</div>
-      </div>
-
       <div class="results-toolbar">
-        <span class="results-toolbar-title">Dual-Take Comparison</span>
-        <div class="segmented" role="tablist" aria-label="Candidate preview mode">
-          <button class="segmented-btn ${this.state.selectionResultView === "diff" ? "active" : ""}" data-sel-res-view="diff">Inline Diff</button>
-          <button class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">Clean</button>
+        <span class="results-toolbar-title">${isPair ? "Compare Takes" : "Suggested Rewrite"}</span>
+        <div style="display:inline-flex;align-items:center;gap:6px;">
+          ${tryStrongerBtnHtml}
+          <div class="segmented" role="tablist" aria-label="Candidate preview mode">
+            <button class="segmented-btn ${this.state.selectionResultView === "diff" ? "active" : ""}" data-sel-res-view="diff">Diff</button>
+            <button class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">Preview</button>
+          </div>
         </div>
       </div>
 
@@ -5494,21 +5560,6 @@ class ReadoutApp {
       <div class="candidates-grid ${isPair ? "" : "single-candidate"}">
         ${cardsHtml}
       </div>
-
-      <div class="shortcut-hint" aria-label="Keyboard shortcuts">
-        <span>Shortcuts:</span>
-        ${res.candidates.ai_deslop ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">1</kbd> Full Rewrite</span>` : ""}
-        ${res.candidates.v3_champion ? `<span class="shortcut-hint-item"><kbd class="kbd-badge">2</kbd> Light Edit</span>` : ""}
-        <span class="shortcut-hint-item"><kbd class="kbd-badge">D</kbd> Diff</span>
-      </div>
-
-      <details class="engine-details">
-        <summary>Run details</summary>
-        <div class="engine-details-body">
-          ${engineRows}
-          ${isPair ? `<div>Pair agreement: ${simPct}% · Wall latency: ${res.latency_s.toFixed(1)}s</div>` : ""}
-        </div>
-      </details>
     `;
   }
 
@@ -5819,6 +5870,12 @@ class ReadoutApp {
             this.renderCanvasPaper();
           }
         });
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-try-stronger]')
+      ?.addEventListener("click", () => {
+        void this.runTryStrongerRewrite();
       });
 
     this.inspectorScrollEl
@@ -6316,7 +6373,7 @@ class ReadoutApp {
   }
 
   // ========================================================================
-  // All-Sections Pass Inspector
+  // Full Rewrite Pass Inspector
   // ========================================================================
 
   private renderDocumentQueueInspector(): void {
@@ -6325,10 +6382,10 @@ class ReadoutApp {
         <div class="card" style="text-align:center;padding:28px 16px;">
           <div style="display:inline-flex;align-items:center;gap:8px;font-weight:600;margin-bottom:8px;">
             <span class="spinner spinner-dark"></span>
-            <span>Polishing All Sections… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+            <span>Running Full Rewrite… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
           </div>
           <p class="settings-note">
-            Comparing <strong>Full Rewrite</strong> and <strong>Light Edit</strong> across every section while keeping code blocks, tables, and diagrams intact.
+            Running both Inkling models across every section while keeping code blocks, tables, and diagrams intact.
           </p>
         </div>
       `;
@@ -6339,7 +6396,7 @@ class ReadoutApp {
       ? `
         <div class="decision-banner error">
           <div class="decision-banner-head">
-            <span>All-sections polish failed</span>
+            <span>Full Rewrite failed</span>
             <button class="btn btn-ghost btn-sm" data-action="dismiss-error">✕</button>
           </div>
           <div class="decision-banner-reason">${escapeHtml(this.state.errorBanner)}</div>
@@ -6353,11 +6410,11 @@ class ReadoutApp {
       this.inspectorScrollEl.innerHTML = `
         ${errorHtml}
         <div class="empty-selection-box">
-          <h3>All-Sections Pass</h3>
+          <h3>Full Rewrite</h3>
           <p class="settings-note">
-            Run <strong>Polish All Sections</strong> to compare <strong>Full Rewrite</strong> and <strong>Light Edit</strong> across every <code>##</code> section in parallel. Clear winners are pre-selected automatically, and any divergent sections queue up here for quick side-by-side selection.
+            Run <strong>Full Rewrite</strong> to compare both Inkling models across every <code>##</code> section in parallel. Clear winners are pre-selected automatically, and any divergent sections queue up here for quick side-by-side selection.
           </p>
-          <button class="btn btn-primary" data-action="trigger-doc-polish" ${!hasDoc ? "disabled" : ""}>✦ Polish All Sections</button>
+          <button class="btn btn-primary" data-action="trigger-doc-polish" ${!hasDoc ? "disabled" : ""}>✦ Full Rewrite</button>
         </div>
       `;
       this.inspectorScrollEl
@@ -6518,7 +6575,7 @@ class ReadoutApp {
       <div class="card">
         <div class="card-header">
           <span class="card-title">
-            All-Sections Summary
+            Full Rewrite Summary
             <span class="pill-badge ${ver.masked_det_pass ? "clean" : "danger"}">${ver.masked_det_pass ? "Fidelity Pass" : "Check Fidelity"}</span>
           </span>
           <span class="pill-badge neutral">${docRes.wall_latency_s.toFixed(1)}s</span>

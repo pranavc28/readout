@@ -512,6 +512,19 @@ function buildMarkdownToPlainMap(raw: string): PlainMapping {
  * Expands a raw slice offset outward if it sits directly inside balanced inline
  * markdown markers like **bold**, `code`, or _italic_.
  */
+function expandToWordBoundaries(raw: string, start: number, end: number): [number, number] {
+  let s = start;
+  let e = end;
+  const isWordChar = (ch: string) => /[A-Za-z0-9_-]/.test(ch);
+  while (s > 0 && isWordChar(raw[s - 1]) && s < raw.length && isWordChar(raw[s])) {
+    s--;
+  }
+  while (e < raw.length && e > 0 && isWordChar(raw[e - 1]) && isWordChar(raw[e])) {
+    e++;
+  }
+  return [s, e];
+}
+
 function expandInlineDelimiters(raw: string, start: number, end: number): [number, number] {
   let s = start;
   let e = end;
@@ -660,7 +673,8 @@ export function resolveDomSelectionToMarkdown(
   if (plainMatchIdx !== -1 && plainMatchEnd > plainMatchIdx && plainMatchEnd <= mapped.rawEndAt.length) {
     const localStart = mapped.rawStartAt[plainMatchIdx];
     const localEnd = mapped.rawEndAt[plainMatchEnd - 1];
-    const [expStart, expEnd] = expandInlineDelimiters(rawSlice, localStart, localEnd);
+    const [wordStart, wordEnd] = expandToWordBoundaries(rawSlice, localStart, localEnd);
+    const [expStart, expEnd] = expandInlineDelimiters(rawSlice, wordStart, wordEnd);
     rawStart = sliceStart + expStart;
     rawEnd = sliceStart + expEnd;
 

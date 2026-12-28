@@ -3298,6 +3298,30 @@ mark.readout-cue-mark.sev-low:hover {
   box-shadow: none;
 }
 
+.cta-row-inline {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.pill-badge.ready-pill {
+  background: rgba(15, 118, 110, 0.12);
+  color: var(--accent-tertiary, #0f766e);
+  font-weight: 650;
+}
+
+.inline-stronger-btn {
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+}
+
+.inline-stronger-btn:hover:not(:disabled) {
+  border-color: var(--brand-amber);
+  color: var(--accent-crisp);
+}
+
 .readout-inline-toggle {
   appearance: none;
   border: 1px solid var(--border-primary);

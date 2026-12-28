@@ -1492,6 +1492,8 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
         self.assertIn("doc-inline-action-bar", html)
         self.assertIn("post-batch-banner", html)
         self.assertIn("Undo batch", html)
+        self.assertIn("Try stronger", html)
+        self.assertIn("ready-pill", html)
         self.assertIn("readout-cue-mark", html)
         self.assertIn("Style Guide", html)
         self.assertIn("Apply All", html)

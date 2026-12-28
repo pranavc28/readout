@@ -162,14 +162,14 @@ def build_grounded_prompt(
     return prompt
 
 
-def _clip_before(text: str, max_chars: int = 1200) -> str:
+def _clip_before(text: str, max_chars: int = 240) -> str:
     s = (text or "").strip()
     if len(s) <= max_chars:
         return s
     return "..." + s[-max_chars:].lstrip()
 
 
-def _clip_after(text: str, max_chars: int = 1200) -> str:
+def _clip_after(text: str, max_chars: int = 240) -> str:
     s = (text or "").strip()
     if len(s) <= max_chars:
         return s
@@ -195,28 +195,20 @@ def build_selection_prompt(
     aud = resolved_aud["value"]
     if resolved_aud["group"] == "Engineering":
         lead_line = (
-            f"Rewrite ONLY the highlighted excerpt in `## Highlighted Selection to Rewrite` for {aud}. "
-            "Preserve every technical fact, identifier, code block, CLI flag, number, constraint, "
-            "and modality from the highlighted selection."
+            f"Rewrite ONLY the excerpt in `## Highlighted Selection to Rewrite` for {aud}. "
+            "Preserve every technical fact, identifier, code block, CLI flag, and number."
         )
-        aim_line = AIM_BOTH
     else:
         lead_line = (
-            f"Rewrite ONLY the highlighted excerpt in `## Highlighted Selection to Rewrite` for {aud}. "
-            "Preserve every fact, citation, metric, unit, equation, identifier, code block, "
-            "constraint, and qualifier from the highlighted selection."
+            f"Rewrite ONLY the excerpt in `## Highlighted Selection to Rewrite` for {aud}. "
+            "Preserve every fact, citation, metric, unit, equation, code block, and qualifier."
         )
-        aim_line = AIM_AUDIENCE_CALIBRATED
 
     parts: list[str] = [
         lead_line,
-        aim_line,
-        GROUNDING_RULE,
         (
-            "Output Contract: Return ONLY the rewritten text for the highlighted selection. "
-            "Do NOT repeat any text from the surrounding context, do NOT add commentary or "
-            "explanations before or after your rewrite, and do NOT wrap the entire answer "
-            "in outer markdown code fences."
+            "Return ONLY the rewritten excerpt—do not repeat surrounding context, "
+            "add commentary, or wrap the answer in outer code fences."
         ),
     ]
 
@@ -227,20 +219,15 @@ def build_selection_prompt(
     before_clean = _clip_before(surrounding_before)
     after_clean = _clip_after(surrounding_after)
     if before_clean or after_clean:
-        ctx_lines = [
-            "## Surrounding Context (Read-Only — Do Not Repeat)",
-            "",
-            "Use this surrounding text ONLY to match terminology, voice, and sentence transitions. "
-            "Do not copy or repeat it in your output.",
-        ]
+        ctx_lines = ["## Surrounding Context (Read-Only — Do Not Repeat)"]
         if before_clean:
-            ctx_lines.extend(["", "### Preceding Text (Read-Only)", before_clean])
+            ctx_lines.append(f"Preceding: {before_clean}")
         if after_clean:
-            ctx_lines.extend(["", "### Following Text (Read-Only)", after_clean])
+            ctx_lines.append(f"Following: {after_clean}")
         parts.append("\n".join(ctx_lines))
 
     if not resolved_aud["is_custom"]:
-        audience_block = format_audience_guidance(aud)
+        audience_block = format_audience_guidance(aud, max_chars=260)
         if audience_block:
             parts.append(f"{audience_block}\n\n{AUDIENCE_PRECEDENCE_NOTE}")
 

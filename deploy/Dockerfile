@@ -1,15 +1,8 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Build single-file Readout UI bundle
-FROM node:22-alpine AS ui-builder
-WORKDIR /build/studio_ui
-ENV NODE_OPTIONS="--max-old-space-size=1536"
-COPY studio_ui/package.json studio_ui/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
-COPY studio_ui/ ./
-RUN npm run build && (cp dist/readout.html dist/app.html 2>/dev/null || cp dist/index.html dist/app.html)
-
-# Stage 2: Minimal Python 3.13 runtime for FastAPI + Streamable HTTP MCP + OAI Tinker backend
+# Single-stage minimal Python 3.13 runtime for FastAPI + Streamable HTTP MCP + OAI Tinker backend.
+# Ships the CI-verified single-file Readout UI bundle (serving/assets/readout.html) so Render
+# deploys finish in ~20s without Node/Vite OOM pressure on free-tier build hosts.
 FROM python:3.13-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -26,7 +19,7 @@ COPY deploy/README.md ./deploy/README.md
 COPY serving/ ./serving/
 COPY mcp_server/ ./mcp_server/
 COPY specs/routed_mcp_server.md ./specs/routed_mcp_server.md
-COPY --from=ui-builder /build/studio_ui/dist/app.html ./studio_ui/dist/readout.html
+COPY serving/assets/readout.html ./studio_ui/dist/readout.html
 
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir .
