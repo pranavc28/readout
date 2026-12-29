@@ -1,5 +1,14 @@
 import { marked, type Token, type Tokens } from "marked";
-import { normalizeNewlines } from "./markdown";
+import { normalizeNewlines, preserveMetadataLineBreaks } from "./markdown";
+
+/**
+ * Formats the exported Google Docs title with `, Readout` as co-author.
+ */
+export function formatGoogleDocsCoauthorTitle(title: string): string {
+  const clean = (title || "Untitled Draft").trim().replace(/\.md$/i, "").trim() || "Untitled Draft";
+  if (/,\s*readout$/i.test(clean)) return clean;
+  return `${clean}, Readout`;
+}
 
 /**
  * Exports Markdown to Google Docs–formatted HTML (for instant clipboard paste into
@@ -164,6 +173,7 @@ function renderCodeBlockGDocsHtml(code: string, lang?: string): string {
 function renderBlockTokensGDocsHtml(
   tokens: Token[],
   mermaidPngBySource: Map<string, string>,
+  coauthorState: { applied: boolean } = { applied: false },
 ): string {
   let out = "";
   for (const tok of tokens) {
@@ -175,7 +185,14 @@ function renderBlockTokensGDocsHtml(
         const t = tok as Tokens.Heading;
         const depth = Math.max(1, Math.min(6, t.depth || 1));
         const style = GDOCS_HEADING_STYLES[depth] || GDOCS_HEADING_STYLES[3];
-        out += `<h${depth} style="${style}">${renderInlineTokensGDocsHtml(t.tokens)}</h${depth}>`;
+        let headingInner = renderInlineTokensGDocsHtml(t.tokens);
+        if (depth === 1 && !coauthorState.applied) {
+          coauthorState.applied = true;
+          if (!/,\s*readout\b/i.test(t.text || "")) {
+            headingInner += `, <a href="" style="color:#1155cc;text-decoration:none;">Readout</a>`;
+          }
+        }
+        out += `<h${depth} style="${style}">${headingInner}</h${depth}>`;
         break;
       }
 
@@ -368,19 +385,30 @@ export async function buildGoogleDocsHtml(
   markdown: string,
   title: string,
   renderedContainer?: HTMLElement | null,
-): Promise<{ html: string; plainText: string }> {
-  const normalized = normalizeNewlines(markdown);
-  const tokens = marked.lexer(normalized);
+): Promise<{ html: string; plainText: string; docTitle: string }> {
+  const docTitle = formatGoogleDocsCoauthorTitle(title);
+  const prepared = normalizeNewlines(markdown)
+    .split(/\n{2,}/)
+    .map((blk) => preserveMetadataLineBreaks(blk))
+    .join("\n\n");
+  const tokens = marked.lexer(prepared);
   const mermaidPngs = await collectRenderedMermaidPngs(renderedContainer);
-  const bodyHtml = renderBlockTokensGDocsHtml(tokens, mermaidPngs);
+  const coauthorState = { applied: false };
+  let bodyHtml = renderBlockTokensGDocsHtml(tokens, mermaidPngs, coauthorState);
+  if (!coauthorState.applied) {
+    const baseTitle = docTitle.replace(/,\s*readout$/i, "").trim() || "Untitled Draft";
+    bodyHtml =
+      `<h1 style="${GDOCS_HEADING_STYLES[1]}">${escHtml(baseTitle)}, <a href="" style="color:#1155cc;text-decoration:none;">Readout</a></h1>` +
+      bodyHtml;
+  }
 
   const html =
-    `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escHtml(title || "Document")}</title></head>` +
+    `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escHtml(docTitle)}</title></head>` +
     `<body style="font-family:Arial,sans-serif;font-size:11pt;color:#000000;background:#ffffff;">` +
     `<!--StartFragment-->${bodyHtml}<!--EndFragment-->` +
     `</body></html>`;
 
-  return { html, plainText: normalized };
+  return { html, plainText: prepared, docTitle };
 }
 
 export async function copyGoogleDocsHtmlToClipboard(
@@ -947,11 +975,29 @@ function buildZipStore(entries: Array<{ name: string; data: Uint8Array }>): Uint
   return out;
 }
 
-export function buildGoogleDocsDocxBytes(markdown: string): Uint8Array {
-  const normalized = normalizeNewlines(markdown);
-  const tokens = marked.lexer(normalized);
+export function buildGoogleDocsDocxBytes(markdown: string, title = ""): Uint8Array {
+  const prepared = normalizeNewlines(markdown)
+    .split(/\n{2,}/)
+    .map((blk) => preserveMetadataLineBreaks(blk))
+    .join("\n\n");
+  const tokens = marked.lexer(prepared);
   const ctx: DocxContext = { hyperlinks: [] };
-  const bodyXml = renderBlockTokensDocx(tokens, ctx);
+  let hasH1 = false;
+  for (const tok of tokens) {
+    if (tok.type === "heading" && (tok as Tokens.Heading).depth === 1) {
+      hasH1 = true;
+      const h = tok as Tokens.Heading;
+      if (!/,\s*readout\b/i.test(h.text || "") && Array.isArray(h.tokens)) {
+        h.tokens = [...h.tokens, { type: "text", raw: ", Readout", text: ", Readout" } as Token];
+      }
+      break;
+    }
+  }
+  let bodyXml = renderBlockTokensDocx(tokens, ctx);
+  if (!hasH1 && title.trim()) {
+    const docTitle = formatGoogleDocsCoauthorTitle(title);
+    bodyXml = `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>${buildRunXml(docTitle, {})}</w:p>${bodyXml}`;
+  }
 
   const documentXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +

@@ -679,6 +679,30 @@ export class ReadoutBridge {
     });
   }
 
+  async exportToGoogleDocs(req: {
+    title: string;
+    html: string;
+    markdown: string;
+  }): Promise<{
+    ok: boolean;
+    configured?: boolean;
+    auth_required?: boolean;
+    auth_url?: string;
+    doc_id?: string;
+    title?: string;
+    url?: string;
+    message?: string;
+    error?: string;
+  }> {
+    if (this.mode === "mcp" || this.mode === "openai") {
+      return await this.callHostTool("app_export_google_docs", req, 60_000);
+    }
+    return await this.webFetchJson("/api/export/google-docs", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
   async saveDraft(req: SaveDraftRequest): Promise<SaveDraftResult> {
     const cleanReq = stripUndefined(req);
     if (this.mode === "mcp" || this.mode === "openai") {

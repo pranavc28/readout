@@ -19,6 +19,7 @@ from serving.fidelity import (
     URL_RE,
     extract_fences,
     extract_proposal_status,
+    find_bold_pseudo_headings,
     mask_structured_blocks,
     strip_fences,
     strip_html_comments_outside_fences,
@@ -367,7 +368,7 @@ def compute_prose_slop(text: str, *, masked_text: str | None = None) -> float:
     prose = strip_fences(masked)
     prose_no_code = strip_inline_code(prose)
 
-    bold_pseudo = len(BOLD_PSEUDO_HEADING_RE.findall(prose))
+    bold_pseudo = len(find_bold_pseudo_headings(prose))
     bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
     subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
@@ -392,7 +393,7 @@ def _compute_s_ai_masked(masked_text: str) -> float:
     prose_no_code = strip_inline_code(prose)
     words_tokens = re.findall(r'[a-z-]+', prose_no_code.lower())
 
-    bold_pseudo = len(BOLD_PSEUDO_HEADING_RE.findall(prose))
+    bold_pseudo = len(find_bold_pseudo_headings(prose))
     bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
     subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
@@ -449,7 +450,7 @@ def score_input_signals(text: str) -> dict[str, Any]:
     flags: list[str] = []
 
     # 1. Structural & lexical AI signals (S_ai)
-    bold_pseudo = len(BOLD_PSEUDO_HEADING_RE.findall(prose))
+    bold_pseudo = len(find_bold_pseudo_headings(prose))
     bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
     subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
@@ -609,7 +610,8 @@ def build_unit_suggestions(
 
     # 1. AI slop signals (hedges, buzzwords, bold-leadin bullet soup, bold pseudo-headings, recap headings)
     hedge_count, hedge_matches = _unique_ordered_matches(SUBTLE_AI_HEDGES_RE, prose_no_code)
-    bold_pseudo = len(BOLD_PSEUDO_HEADING_RE.findall(prose))
+    bold_pseudo_lines = find_bold_pseudo_headings(prose)
+    bold_pseudo = len(bold_pseudo_lines)
     bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
     recap_matches = [m.group(0).strip() for m in GENERIC_RECAP_HEADING_RE.finditer(prose)]
     words_tokens = re.findall(r"[a-z-]+", prose_no_code.lower())
@@ -640,12 +642,8 @@ def build_unit_suggestions(
         if not slop_excerpt and buzz_unique:
             buzz_re = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in buzz_unique) + r")\b", re.I)
             slop_excerpt = _find_sentence_excerpt(sentences, buzz_re)
-        if not slop_excerpt and bold_pseudo:
-            m_bp = BOLD_PSEUDO_HEADING_RE.search(prose)
-            if m_bp:
-                line_start = prose.rfind("\n", 0, m_bp.start()) + 1
-                line_end = prose.find("\n", m_bp.end())
-                slop_excerpt = _clip_excerpt(prose[line_start : (line_end if line_end != -1 else len(prose))])
+        if not slop_excerpt and bold_pseudo_lines:
+            slop_excerpt = _clip_excerpt(bold_pseudo_lines[0])
         if not slop_excerpt and bold_bullets >= 4:
             m_bb = BOLD_LEADIN_BULLET_RE.search(prose)
             if m_bb:

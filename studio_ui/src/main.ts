@@ -5,7 +5,7 @@ import { ICONS, readoutLogoSvg } from "./icons";
 import {
   buildGoogleDocsDocxBytes,
   buildGoogleDocsHtml,
-  copyGoogleDocsHtmlToClipboard,
+  formatGoogleDocsCoauthorTitle,
   sanitizeExportFilename,
 } from "./gdocsExport";
 import {
@@ -238,8 +238,10 @@ interface ReadoutState {
   moreMenuOpen: boolean;
   gdocsMenuOpen: boolean;
   gdocsExporting: boolean;
-  gdocsLastCopied: boolean | null;
-  gdocsLastOpened: boolean | null;
+  gdocsExportStatus: "idle" | "exported" | "auth_required" | "sent_to_agent" | "needs_config" | "error";
+  gdocsExportUrl: string | null;
+  gdocsExportTitle: string | null;
+  gdocsExportMessage: string | null;
   settingsOpen: boolean;
   showByokPlaintext: boolean;
   floatingPill: { x: number; y: number } | null;
@@ -619,8 +621,10 @@ class ReadoutApp {
       moreMenuOpen: false,
       gdocsMenuOpen: false,
       gdocsExporting: false,
-      gdocsLastCopied: null,
-      gdocsLastOpened: null,
+      gdocsExportStatus: "idle",
+      gdocsExportUrl: null,
+      gdocsExportTitle: null,
+      gdocsExportMessage: null,
       settingsOpen: false,
       showByokPlaintext: false,
       floatingPill: null,
@@ -4122,64 +4126,93 @@ class ReadoutApp {
   private async handleExportToGoogleDocs(): Promise<void> {
     if (!this.state.markdown.trim() || this.state.gdocsExporting) return;
     this.state.gdocsExporting = true;
+    this.state.gdocsExportMessage = null;
     this.renderToolbar();
 
     try {
-      const { html, plainText } = await buildGoogleDocsHtml(
+      const { html, docTitle } = await buildGoogleDocsHtml(
         this.state.markdown,
         this.state.title,
         this.renderedPaperEl,
       );
-      const copied = await copyGoogleDocsHtmlToClipboard(html, plainText);
-      const opened = await this.bridge.openExternalUrl("https://docs.new");
+      this.state.gdocsExportTitle = docTitle;
 
-      this.state.gdocsLastCopied = copied;
-      this.state.gdocsLastOpened = opened;
-      this.state.gdocsMenuOpen = true;
+      const res = await this.bridge.exportToGoogleDocs({
+        title: docTitle,
+        html,
+        markdown: this.state.markdown,
+      });
 
-      const isMac =
-        typeof navigator !== "undefined" &&
-        /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
-      const pasteKey = isMac ? "⌘V" : "Ctrl+V";
-      if (copied) {
-        this.showToast(`Copied with Google Docs styling — press ${pasteKey} in Google Docs`);
-      } else {
-        this.showToast("Google Docs export ready — download .docx or click Copy Styled Doc");
+      if (res.ok && res.url) {
+        this.state.gdocsExportStatus = "exported";
+        this.state.gdocsExportUrl = res.url;
+        this.state.gdocsExportTitle = res.title || docTitle;
+        this.state.gdocsExportMessage = `Created "${this.state.gdocsExportTitle}" directly in Google Docs.`;
+        this.state.gdocsMenuOpen = true;
+        await this.bridge.openExternalUrl(res.url);
+        this.showToast(`Exported "${this.state.gdocsExportTitle}" to Google Docs`);
+        return;
       }
-    } catch (err) {
-      this.state.gdocsLastCopied = false;
+
+      if (res.auth_required && res.auth_url) {
+        this.state.gdocsExportStatus = "auth_required";
+        this.state.gdocsExportUrl = res.auth_url;
+        this.state.gdocsExportMessage =
+          res.message || "Sign in with Google once to export directly to Google Docs.";
+        this.state.gdocsMenuOpen = true;
+        await this.bridge.openExternalUrl(res.auth_url);
+        this.showToast("Sign in with Google once, then click Export Now");
+        return;
+      }
+
+      // Direct Google Drive OAuth is not configured on the Render server yet.
+      // Inside Antigravity/Claude hosts, hand off directly to the chat agent so the
+      // Google Docs / Google Drive plugin creates the styled doc directly (no copy-paste!).
+      if (!res.configured && this.bridge.hasCapability("message")) {
+        const prompt = [
+          `Export this polished document directly to Google Docs (do not ask me to copy-paste).`,
+          `- **Google Doc Title:** ${docTitle}`,
+          `- **Co-author in Title:** Include ", Readout" as co-author in the title (leave the Readout link empty for now).`,
+          `- **Formatting:** Preserve all Google Docs native styles — Heading 1–6, bold, italics, strikethrough, inline code, shaded code blocks, tables, blockquotes, links, lists, and separate lines for opening metadata (Status, Date, Base Model, Scope).`,
+          ``,
+          "```markdown",
+          this.state.markdown,
+          "```",
+        ].join("\n");
+        await this.bridge.sendToChat(prompt);
+        this.state.gdocsExportStatus = "sent_to_agent";
+        this.state.gdocsExportUrl = null;
+        this.state.gdocsExportMessage = `Sent "${docTitle}" to Antigravity to create directly in Google Docs.`;
+        this.state.gdocsMenuOpen = true;
+        this.showToast(`Exporting "${docTitle}" to Google Docs via agent…`);
+        return;
+      }
+
+      this.state.gdocsExportStatus = "needs_config";
+      this.state.gdocsExportUrl = null;
+      this.state.gdocsExportMessage =
+        res.error ||
+        "Connect Google Drive OAuth (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET) on the server for 1-click cloud export, or download a Google Docs–styled .docx below.";
       this.state.gdocsMenuOpen = true;
-      this.showToast(
-        `Google Docs export fallback: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      this.showToast("Google Drive OAuth not configured yet — you can download .docx or connect Google Drive");
+    } catch (err) {
+      this.state.gdocsExportStatus = "error";
+      this.state.gdocsExportUrl = null;
+      this.state.gdocsExportMessage = this.formatRequestError(err);
+      this.state.gdocsMenuOpen = true;
+      this.showToast(`Google Docs export failed: ${this.state.gdocsExportMessage}`);
     } finally {
       this.state.gdocsExporting = false;
       this.renderToolbar();
     }
   }
 
-  private async handleCopyGoogleDocsHtmlOnly(): Promise<void> {
-    if (!this.state.markdown.trim()) return;
-    const { html, plainText } = await buildGoogleDocsHtml(
-      this.state.markdown,
-      this.state.title,
-      this.renderedPaperEl,
-    );
-    const copied = await copyGoogleDocsHtmlToClipboard(html, plainText);
-    this.state.gdocsLastCopied = copied;
-    this.renderToolbar();
-    if (copied) {
-      this.showToast("Copied Google Docs–styled document to clipboard");
-    } else {
-      this.showToast("Clipboard blocked — use Download .docx instead");
-    }
-  }
-
   private async handleDownloadGoogleDocsDocx(): Promise<void> {
     if (!this.state.markdown.trim()) return;
     try {
-      const bytes = buildGoogleDocsDocxBytes(this.state.markdown);
-      const filename = sanitizeExportFilename(this.state.title, ".docx");
+      const docTitle = formatGoogleDocsCoauthorTitle(this.state.title);
+      const bytes = buildGoogleDocsDocxBytes(this.state.markdown, docTitle);
+      const filename = sanitizeExportFilename(docTitle, ".docx");
       await this.bridge.exportBinaryFile(
         filename,
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -4437,8 +4470,10 @@ class ReadoutApp {
       `
       : "";
 
-    const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
-    const pasteKey = isMac ? "⌘V" : "Ctrl+V";
+    const gdocsTitlePreview = this.state.gdocsExportTitle || formatGoogleDocsCoauthorTitle(this.state.title);
+    const gdocsIsSuccess =
+      this.state.gdocsExportStatus === "exported" ||
+      this.state.gdocsExportStatus === "sent_to_agent";
     const gdocsPopoverHtml = this.state.gdocsMenuOpen
       ? `
         <div class="gdocs-popover" role="dialog" aria-label="Export to Google Docs">
@@ -4448,30 +4483,46 @@ class ReadoutApp {
               ${ICONS.closeSm}
             </button>
           </div>
-          <div class="gdocs-popover-status ${this.state.gdocsLastCopied === true ? "is-copied" : ""}">
-            ${
-              this.state.gdocsLastCopied === true
-                ? `<strong>Styled doc copied!</strong> Paste with <kbd class="kbd-badge">${pasteKey}</kbd> in your new Google Doc.`
-                : this.state.gdocsLastCopied === false
-                  ? `Clipboard access was blocked in this frame. Click <strong>Copy Styled Doc</strong> or download a native <strong>.docx</strong> file.`
-                  : `Exports with native Google Docs styling.`
-            }
+          <div class="gdocs-popover-status ${gdocsIsSuccess ? "is-copied" : ""}">
+            ${escapeHtml(
+              this.state.gdocsExportMessage ||
+                `Exports "${gdocsTitlePreview}" directly to Google Docs with native styling.`,
+            )}
           </div>
           <div class="gdocs-popover-styles">
+            Title: <strong>${escapeHtml(gdocsTitlePreview)}</strong><br/>
             Headings H1–H6 · Bold &amp; Italic · Lists · Tables · Code · Links
           </div>
           <div class="gdocs-popover-actions">
-            <button type="button" class="btn btn-primary btn-sm" data-action="gdocs-open-new" ${!hasDoc ? "disabled" : ""}>
-              ${ICONS.externalLink}
-              <span>Open docs.new</span>
-            </button>
+            ${
+              this.state.gdocsExportStatus === "exported" && this.state.gdocsExportUrl
+                ? `
+                  <button type="button" class="btn btn-primary btn-sm" data-action="gdocs-open-doc">
+                    ${ICONS.externalLink}
+                    <span>Open Google Doc</span>
+                  </button>
+                `
+                : this.state.gdocsExportStatus === "auth_required" && this.state.gdocsExportUrl
+                  ? `
+                    <button type="button" class="btn btn-primary btn-sm" data-action="gdocs-open-doc">
+                      ${ICONS.externalLink}
+                      <span>Sign in with Google</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" data-action="gdocs-retry-export" ${!hasDoc ? "disabled" : ""}>
+                      ${ICONS.googleDocs}
+                      <span>Export Now</span>
+                    </button>
+                  `
+                  : `
+                    <button type="button" class="btn btn-primary btn-sm" data-action="gdocs-retry-export" ${!hasDoc ? "disabled" : ""}>
+                      ${ICONS.googleDocs}
+                      <span>Export Directly to Google Docs</span>
+                    </button>
+                  `
+            }
             <button type="button" class="btn btn-sm" data-action="export-docx" ${!hasDoc ? "disabled" : ""}>
               ${ICONS.download}
               <span>Download .docx</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="gdocs-copy-html" ${!hasDoc ? "disabled" : ""}>
-              ${ICONS.copy}
-              <span>Copy Styled Doc</span>
             </button>
           </div>
         </div>
@@ -4637,12 +4688,14 @@ class ReadoutApp {
       this.renderToolbar();
     });
 
-    this.toolbarEl.querySelector('[data-action="gdocs-open-new"]')?.addEventListener("click", () => {
-      void this.bridge.openExternalUrl("https://docs.new");
+    this.toolbarEl.querySelector('[data-action="gdocs-open-doc"]')?.addEventListener("click", () => {
+      if (this.state.gdocsExportUrl) {
+        void this.bridge.openExternalUrl(this.state.gdocsExportUrl);
+      }
     });
 
-    this.toolbarEl.querySelector('[data-action="gdocs-copy-html"]')?.addEventListener("click", () => {
-      void this.handleCopyGoogleDocsHtmlOnly();
+    this.toolbarEl.querySelector('[data-action="gdocs-retry-export"]')?.addEventListener("click", () => {
+      void this.handleExportToGoogleDocs();
     });
 
     this.toolbarEl.querySelectorAll('[data-action="export-docx"]').forEach((btn) => {
@@ -7833,7 +7886,12 @@ class ReadoutApp {
         this.showToast("Downloaded readout-polished.md");
       });
 
-    const remaining = this.state.scorecardResult?.remaining_suggestions ?? [];
+    const remaining = (this.state.scorecardResult?.remaining_suggestions ?? []).filter(
+      (s) =>
+        !this.state.dismissedSuggestionIds.has(s.id) &&
+        !this.state.noOpSuggestionIds.has(s.id) &&
+        !this.state.acceptedSuggestionIds.has(s.id),
+    );
     if (remaining.length > 0) {
       const remById = new Map<string, TighteningSuggestion>();
       for (const s of remaining) {
@@ -7854,7 +7912,12 @@ class ReadoutApp {
 
   private buildScorecardBodyHtml(sc: ScorecardResult): string {
     const h = sc.headline;
-    const remaining = sc.remaining_suggestions ?? [];
+    const remaining = (sc.remaining_suggestions ?? []).filter(
+      (s) =>
+        !this.state.dismissedSuggestionIds.has(s.id) &&
+        !this.state.noOpSuggestionIds.has(s.id) &&
+        !this.state.acceptedSuggestionIds.has(s.id),
+    );
 
     // Hero KPI 1: Voice Directness Boost
     let voiceKpiVal = "0.0%";

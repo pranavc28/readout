@@ -36,8 +36,35 @@ MERMAID_FENCE_RE = re.compile(
 )
 HTML_COMMENT_RE = re.compile(r'<!--.*?-->', re.S)
 HEADING_LINE_RE = re.compile(r'^(#{1,6})\s+(.+?)\s*$', re.M)
-BOLD_PSEUDO_HEADING_RE = re.compile(r'^\*\*[A-Z][^*\n]{1,50}:\*\*\s+\S', re.M)
-BOLD_LEADIN_BULLET_RE = re.compile(r'^\s*[-*]\s+\*\*[^*\n]{2,50}[:.]?\*\*\s*:?\s*\S', re.M)
+BOLD_PSEUDO_HEADING_RE = re.compile(r'^\*\*[A-Z][^*\n]{1,50}:\*\*[ \t]+\S', re.M)
+BOLD_LEADIN_BULLET_RE = re.compile(r'^[ \t]*[-*][ \t]+\*\*[^*\n]{2,50}[:.]?\*\*[ \t]*:?[ \t]*\S', re.M)
+DOC_METADATA_LABEL_RE = re.compile(
+    r'^\*\*(?:'
+    r'Status|Date|Updated|Last\s+Updated|Created|Author(?:s|\(s\))?|Co-?[Aa]uthor(?:s|\(s\))?|'
+    r'Owner(?:s|\(s\))?|Reviewers?|Approvers?|Sponsor|Team|Audience|Scope|Base\s+Model|Model|'
+    r'Version|Target|Release|Link|Doc|Document|PR|Issue|Tracking(?:\s+Issue)?|Repo|Repository|'
+    r'Summary|TL;DR'
+    r'):\*\*[ \t]+\S',
+    re.I,
+)
+
+
+def find_bold_pseudo_headings(prose: str) -> list[str]:
+    """Return genuine bold pseudo-heading lines, excluding standard opening doc metadata lines."""
+    if not prose:
+        return []
+    matches: list[str] = []
+    seen_h2 = False
+    for line in prose.splitlines():
+        if re.match(r'^##\s+', line):
+            seen_h2 = True
+        if BOLD_PSEUDO_HEADING_RE.match(line):
+            # Ignore standard front-matter metadata lines (**Date:**, **Base Model:**, **Scope:**, etc.)
+            # appearing in the opening header before the first ## section.
+            if not seen_h2 and DOC_METADATA_LABEL_RE.match(line):
+                continue
+            matches.append(line)
+    return matches
 GENERIC_RECAP_HEADING_RE = re.compile(
     r'^#{2,3}\s+(?:Conclusion|Final Thoughts|Key Takeaways|Executive Summary|Summary and Next Steps)\s*$',
     re.M | re.I,
@@ -468,7 +495,7 @@ def check_pair(
                     )
 
     # 8. AI-slop structural & subtle-hedge diagnostics
-    bold_pseudo = BOLD_PSEUDO_HEADING_RE.findall(cand_prose)
+    bold_pseudo = find_bold_pseudo_headings(cand_prose)
     if bold_pseudo:
         warnings.append(f'bold_pseudo_headings: {len(bold_pseudo)} paragraph(s) start with **Label:** instead of ### heading')
         ai_slop_flags.append(f'bold_pseudo_headings:{len(bold_pseudo)}')

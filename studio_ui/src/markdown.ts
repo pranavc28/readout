@@ -125,8 +125,38 @@ export function renderInlineSnippetHtml(rawInlineMarkdown: string): string {
   return `${leading}${sanitized}${trailing}`;
 }
 
+const METADATA_LINE_RE =
+  /^\s*(?:\*{0,2}(?:Status|Date|Updated|Last\s+Updated|Created|Author(?:s|\(s\))?|Co-?[Aa]uthor(?:s|\(s\))?|Owner(?:s|\(s\))?|Reviewers?|Approvers?|Sponsor|Team|Audience|Scope|Base\s+Model|Model|Version|Target|Release|Link|Doc|Document|PR|Issue|Tracking(?:\s+Issue)?|Repo|Repository|Summary|TL;DR)\*{0,2}\s*:\*{0,2})\s+\S/i;
+
+/**
+ * Ensures consecutive front-matter / metadata lines (e.g. `Status: ...`, `**Date:** ...`,
+ * `**Base Model:** ...`, `**Scope:** ...`) render on distinct lines even when a line omits
+ * two trailing spaces, without altering the underlying Markdown offsets.
+ */
+export function preserveMetadataLineBreaks(raw: string): string {
+  if (!raw.includes("\n")) return raw;
+  const lines = raw.split("\n");
+  const metaCount = lines.filter((ln) => METADATA_LINE_RE.test(ln)).length;
+  if (metaCount < 2) return raw;
+  return lines
+    .map((ln, idx) => {
+      if (idx >= lines.length - 1) return ln;
+      const curIsMeta = METADATA_LINE_RE.test(ln);
+      const nextIsMeta = METADATA_LINE_RE.test(lines[idx + 1]);
+      if ((curIsMeta || nextIsMeta) && !ln.endsWith("  ") && ln.trim().length > 0) {
+        return `${ln}  `;
+      }
+      return ln;
+    })
+    .join("\n");
+}
+
 export function renderInlineMarkdownHtml(markdown: string, lockIconHtml = ""): string {
-  const html = marked.parse(normalizeNewlines(markdown), { async: false });
+  const prepared = normalizeNewlines(markdown)
+    .split(/\n{2,}/)
+    .map((blk) => preserveMetadataLineBreaks(blk))
+    .join("\n\n");
+  const html = marked.parse(prepared, { async: false });
   const sanitized = sanitizeRenderedHtml(typeof html === "string" ? html : "");
   return sanitized.replace(
     /<pre><code class="language-mermaid">([\s\S]*?)<\/code><\/pre>/gi,
@@ -217,7 +247,11 @@ export function parseMarkdownDocument(rawMarkdown: string): ParsedDocument {
       }
     }
 
-    const htmlRaw = marked.parser([token]);
+    const rawSlice = md.slice(trimmedStart, trimmedEnd);
+    const htmlRaw =
+      token.type === "paragraph" && rawSlice.includes("\n")
+        ? (marked.parse(preserveMetadataLineBreaks(rawSlice), { async: false }) as string)
+        : marked.parser([token]);
     const html = sanitizeRenderedHtml(htmlRaw);
 
     blocks.push({
@@ -229,7 +263,7 @@ export function parseMarkdownDocument(rawMarkdown: string): ParsedDocument {
       mermaidSource,
       startOffset: trimmedStart,
       endOffset: trimmedEnd,
-      raw: md.slice(trimmedStart, trimmedEnd),
+      raw: rawSlice,
       html,
       secIdx: currentSecIdx,
     });

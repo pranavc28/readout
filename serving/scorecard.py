@@ -13,6 +13,7 @@ from serving.fidelity import (
     SUBTLE_AI_HEDGES_RE,
     check_pair,
     extract_fences,
+    find_bold_pseudo_headings,
     mask_structured_blocks,
     normalize_code,
     strip_fences,
@@ -43,7 +44,7 @@ def _measure_prose_signals(raw_text: str, masked_text: str) -> dict[str, Any]:
     prose_slop = compute_prose_slop(raw_text)
 
     bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
-    bold_pseudo = len(BOLD_PSEUDO_HEADING_RE.findall(prose))
+    bold_pseudo = len(find_bold_pseudo_headings(prose))
     subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose_no_code))
     buzzwords = sum(1 for w in words_tokens if w in _BUZZWORD_SET)
     question_headings = len(QUESTION_HEADING_RE.findall(prose))

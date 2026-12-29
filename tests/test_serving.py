@@ -1506,7 +1506,8 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
         self.assertIn("#0038FF", html)
         self.assertIn('<span class="brand-name">readout</span>', html)
         self.assertIn("Export to Google Docs", html)
-        self.assertIn("https://docs.new", html)
+        self.assertIn("app_export_google_docs", html)
+        self.assertIn(", Readout", html)
         self.assertIn("Download .docx", html)
         self.assertIn("word/document.xml", html)
         self.assertIn("readout-cue-mark", html)
@@ -2405,6 +2406,27 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
         # Pre-existing status icon in selection should not block when kept
         det_icon = check_pair("✅ Ready to ship.", "✅ Ready to launch.", is_selection=True)
         self.assertTrue(det_icon["pass"], f"Unexpected icon blockers: {det_icon['blockers']}")
+
+    def test_opening_doc_metadata_not_flagged_as_bold_pseudo_headings(self) -> None:
+        doc = (
+            "# Design Doc: Routed Polishing\n\n"
+            "Status: Draft\n"
+            "**Date:** 2026-12-27\n"
+            "**Base Model:** `Inkling-2-Mini`\n"
+            "**Scope:** Production routing\n\n"
+            "## 1. Context\n\n"
+            "**Goals:**\n"
+            "- Keep latency under 3 seconds.\n\n"
+            "**Non-Goals:**\n"
+            "- Rewrite code blocks.\n"
+        )
+        sig = score_input_signals(doc)
+        self.assertEqual(sig["prose_slop"], 0.0)
+        self.assertGreaterEqual(compute_voice_directness(doc), 95.0)
+        sc = compute_scorecard(doc, doc)
+        by_id = {m["id"]: m for m in sc["metrics"]}
+        self.assertEqual(by_id["bold_pseudo_headings"]["before"], 0)
+        self.assertEqual(by_id["bold_pseudo_headings"]["after"], 0)
 
 
 if __name__ == "__main__":

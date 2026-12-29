@@ -9,7 +9,7 @@ from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 from starlette.routing import Route
@@ -18,6 +18,12 @@ from mcp_server.server import create_mcp_server
 from serving.audiences import list_audiences
 from serving.engine import ReadoutEngine, get_default_engine
 from serving.fidelity import check_pair
+from serving.gdocs_api import (
+    build_google_auth_url,
+    exchange_google_code,
+    export_html_to_google_docs,
+    is_google_oauth_configured,
+)
 from serving.registry import (
     DraftStore,
     get_draft_store,
@@ -138,6 +144,12 @@ class SaveDraftRequest(BaseModel):
     title: str = "Untitled Draft"
     draft_id: str = ""
     metadata: dict[str, Any] | None = None
+
+
+class GoogleDocsExportRequest(BaseModel):
+    title: str = "Untitled Draft"
+    html: str = Field(..., min_length=1)
+    markdown: str = ""
 
 
 def _client_ip(request: Request) -> str:
@@ -424,6 +436,67 @@ def create_app(
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Draft {draft_id!r} not found")
         return rec
+
+    @app.get("/auth/google")
+    def auth_google_start(request: Request) -> Any:
+        if not is_google_oauth_configured():
+            return HTMLResponse(
+                "<html><body style='font-family:system-ui;padding:32px;max-width:520px;margin:auto'>"
+                "<h2>Google Docs Direct Export Not Configured</h2>"
+                "<p>Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> in your Readout server environment, "
+                "with redirect URI <code>/auth/google/callback</code>.</p></body></html>",
+                status_code=501,
+            )
+        base_url = str(request.base_url).rstrip("/")
+        if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
+            base_url = "https://" + base_url[len("http://") :]
+        redirect_uri = f"{base_url}/auth/google/callback"
+        return RedirectResponse(url=build_google_auth_url(redirect_uri=redirect_uri))
+
+    @app.get("/auth/google/callback")
+    def auth_google_callback(request: Request, code: str = "", state: str = "", error: str = "") -> HTMLResponse:
+        if error:
+            return HTMLResponse(
+                f"<html><body style='font-family:system-ui;padding:32px'><h2>Google Sign-In Cancelled</h2><p>{error}</p></body></html>",
+                status_code=400,
+            )
+        if not code:
+            return HTMLResponse(
+                "<html><body style='font-family:system-ui;padding:32px'><h2>Missing authorization code</h2></body></html>",
+                status_code=400,
+            )
+        base_url = str(request.base_url).rstrip("/")
+        if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
+            base_url = "https://" + base_url[len("http://") :]
+        redirect_uri = f"{base_url}/auth/google/callback"
+        try:
+            exchange_google_code(code=code, state=state, fallback_redirect_uri=redirect_uri)
+        except Exception as exc:
+            return HTMLResponse(
+                f"<html><body style='font-family:system-ui;padding:32px'><h2>Google Connection Failed</h2><p>{exc}</p></body></html>",
+                status_code=500,
+            )
+        return HTMLResponse(
+            "<html><body style='font-family:system-ui;padding:36px;text-align:center'>"
+            "<h2>Connected to Google Docs!</h2>"
+            "<p>You can close this tab and click <strong>Google Docs</strong> in readout to export directly.</p>"
+            "<script>setTimeout(() => { try { window.close(); } catch(e) {} }, 1200);</script>"
+            "</body></html>"
+        )
+
+    @app.post("/api/export/google-docs")
+    def api_export_google_docs(req: GoogleDocsExportRequest, request: Request) -> dict[str, Any]:
+        base_url = str(request.base_url).rstrip("/")
+        if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
+            base_url = "https://" + base_url[len("http://") :]
+        try:
+            return export_html_to_google_docs(
+                title=req.title,
+                html=req.html,
+                public_base_url=base_url,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # Attach Streamable HTTP MCP routes directly at /mcp and /mcp/ without 307 redirect
     for route in mcp_http_app.routes:

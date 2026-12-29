@@ -14,6 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from serving.audiences import list_audiences, resolve_audience
 from serving.engine import ReadoutEngine, get_default_engine
 from serving.fidelity import check_pair
+from serving.gdocs_api import export_html_to_google_docs
 from serving.registry import (
     DraftStore,
     get_draft_store,
@@ -844,6 +845,29 @@ def create_mcp_server(
         except Exception as exc:
             logger.exception("app_list_audiences failed")
             return _tool_result(f"app_list_audiences failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @srv.tool(
+        name="app_export_google_docs",
+        title="App: Export Directly to Google Docs",
+        description="App-only direct Google Drive export converting styled HTML to a native Google Doc with Readout co-author title.",
+        meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
+    )
+    def app_export_google_docs_tool(
+        title: str = "Untitled Draft",
+        html: str = "",
+        markdown: str = "",
+    ) -> types.CallToolResult:
+        try:
+            public_url = os.environ.get("READOUT_PUBLIC_URL", "").strip() or "https://readout-mcp.onrender.com"
+            result = export_html_to_google_docs(
+                title=title,
+                html=html,
+                public_base_url=public_url,
+            )
+            return _tool_result(json.dumps(result), result)
+        except Exception as exc:
+            logger.exception("app_export_google_docs failed")
+            return _tool_result(f"app_export_google_docs failed: {exc}", {"error": str(exc)}, is_error=True)
 
     return srv
 
