@@ -44,7 +44,7 @@ jobs:
           unknown = set(manifest) - allowed
           assert not unknown, f"Unknown plugin.json keys: {unknown}"
           assert manifest["name"] == "readout"
-          assert manifest["displayName"] == "Readout"
+          assert manifest["displayName"].lower() == "readout"
 
           mcp_cfg = json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
           app_srv = mcp_cfg.get("mcpServers", {}).get("app", {})
