@@ -257,6 +257,13 @@ def create_mcp_server(
     @srv.tool(
         name="polish_document",
         title="Polish Document",
+        annotations=types.ToolAnnotations(
+            title="Polish Document",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
         description=(
             "Polish any Markdown document—whether generated directly in chat (no file on disk required) or read from "
             "the workspace—across ## sections with Readout using Best-of-2 (Full Rewrite + Light Edit), routed 1x "
@@ -300,6 +307,13 @@ def create_mcp_server(
     @srv.tool(
         name="polish_selection",
         title="Polish Selection",
+        annotations=types.ToolAnnotations(
+            title="Polish Selection",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
         description=(
             "Polish a highlighted or chat-generated Markdown passage (phrase, sentence, paragraph, or section) with "
             "Readout using Full Rewrite and/or Light Edit, read-only surrounding context, persistent voice.md "
@@ -344,6 +358,13 @@ def create_mcp_server(
     @srv.tool(
         name="open_readout",
         title="readout",
+        annotations=types.ToolAnnotations(
+            title="Open Readout",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description=(
             "Open Readout in the side pane. Pass `markdown` directly to route a draft generated in chat into Readout "
             "(no file on disk required), pass `file_path` for a workspace file, or omit both for a clean blank "
@@ -485,6 +506,13 @@ def create_mcp_server(
     @srv.tool(
         name="list_audiences",
         title="List Audiences",
+        annotations=types.ToolAnnotations(
+            title="List Audiences",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description=(
             "List Readout's 7 built-in audience profiles grouped into Engineering (peer software engineers, "
             "staff & principal engineers, engineering leadership, external OSS contributors) and Academic & Clinical "
@@ -514,6 +542,13 @@ def create_mcp_server(
     @srv.tool(
         name="inspect_routing",
         title="Inspect Routing & Tightening Diagnostics",
+        annotations=types.ToolAnnotations(
+            title="Inspect Routing & Tightening Diagnostics",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description=(
             "Offline zero-cost (<5 ms) Readout document inspection computing routing signals, "
             "prose slop, Voice Directness, actionable 'Where to Tighten' suggestions, and per-section "
@@ -541,6 +576,13 @@ def create_mcp_server(
     @srv.tool(
         name="check_fidelity",
         title="Check Deterministic Fidelity",
+        annotations=types.ToolAnnotations(
+            title="Check Deterministic Fidelity",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description=(
             "Offline zero-cost Readout deterministic fidelity and editorial hygiene check comparing "
             "candidate_markdown against source_markdown."
@@ -565,6 +607,13 @@ def create_mcp_server(
     @srv.tool(
         name="compute_scorecard",
         title="Compute Slop & Voice Scorecard",
+        annotations=types.ToolAnnotations(
+            title="Compute Slop & Voice Scorecard",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description=(
             "Offline zero-cost Readout scorecard comparing before_markdown and after_markdown across "
             "Voice Directness, Prose Slop Score, Bold-Leadin Bullet Soup, Bold Pseudo-Headings, "
@@ -587,6 +636,13 @@ def create_mcp_server(
     @srv.tool(
         name="get_voice_profile",
         title="Get Voice Profile",
+        annotations=types.ToolAnnotations(
+            title="Get Voice Profile",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description=(
             "Read the author's persistent platform-aware voice.md memory file (reporting exact file path, "
             "detected platform, parsed preferences, and distilled prompt summary)."
@@ -605,6 +661,13 @@ def create_mcp_server(
     @srv.tool(
         name="update_voice_profile",
         title="Update Voice Profile",
+        annotations=types.ToolAnnotations(
+            title="Update Voice Profile",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description=(
             "Append a deduplicated writing preference, avoid rule, preserve rule, taste note, default or custom "
             "audience, or take pick to the persistent voice.md file—or save full edited raw_markdown directly. "
@@ -646,6 +709,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_polish_selection",
         title="App: Polish Selection",
+        annotations=types.ToolAnnotations(
+            title="App: Polish Selection",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
         description="App-only selection polishing endpoint for Readout (Full Rewrite / Light Edit).",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -685,6 +755,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_polish_document",
         title="App: Polish Document",
+        annotations=types.ToolAnnotations(
+            title="App: Polish Document",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
         description="App-only full-document polishing endpoint for Readout (Full Rewrite / Light Edit).",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -722,6 +799,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_inspect_document",
         title="App: Inspect Document",
+        annotations=types.ToolAnnotations(
+            title="App: Inspect Document",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description="App-only offline routing, prose-craft, and tightening suggestion inspection for Readout.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -739,6 +823,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_save_draft",
         title="App: Save Draft",
+        annotations=types.ToolAnnotations(
+            title="App: Save Draft",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description="App-only draft persistence tool for Readout.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -763,6 +854,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_scorecard",
         title="App: Compute Scorecard",
+        annotations=types.ToolAnnotations(
+            title="App: Compute Scorecard",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description="App-only Slop & Voice Scorecard computation for Readout.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -789,6 +887,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_get_voice_profile",
         title="App: Get Voice Profile",
+        annotations=types.ToolAnnotations(
+            title="App: Get Voice Profile",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description="App-only reader for the persistent voice.md memory file.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -803,6 +908,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_update_voice_profile",
         title="App: Update Voice Profile",
+        annotations=types.ToolAnnotations(
+            title="App: Update Voice Profile",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description="App-only writer for updating or saving the persistent voice.md memory file.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -835,6 +947,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_list_audiences",
         title="App: List Audiences",
+        annotations=types.ToolAnnotations(
+            title="App: List Audiences",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         description="App-only reader returning Readout's built-in audience profiles and saved custom audiences.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
@@ -855,6 +974,13 @@ def create_mcp_server(
     @srv.tool(
         name="app_export_google_docs",
         title="App: Export Directly to Google Docs",
+        annotations=types.ToolAnnotations(
+            title="App: Export Directly to Google Docs",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
         description="App-only direct Google Drive export converting styled HTML to a native Google Doc with Readout co-author title.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )

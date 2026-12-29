@@ -265,6 +265,112 @@ class RequestContextMiddleware:
             reset_request_context(tokens)
 
 
+PRIVACY_POLICY_HTML = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — readout</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --surface: #f5f7fb;
+        --ink: #111318;
+        --muted: #4e5668;
+        --blue: #0038ff;
+        --border: rgba(15, 23, 42, 0.08);
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--ink);
+        line-height: 1.65;
+      }
+      main {
+        max-width: 740px;
+        margin: 0 auto;
+        padding: 56px 24px 80px;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-weight: 800;
+        font-size: 20px;
+        color: var(--blue);
+        text-decoration: none;
+        margin-bottom: 28px;
+      }
+      h1 { font-size: 36px; line-height: 1.1; letter-spacing: -0.03em; margin: 0 0 8px; }
+      .updated { color: var(--muted); font-size: 14px; margin: 0 0 32px; }
+      h2 { font-size: 20px; letter-spacing: -0.02em; margin: 30px 0 10px; }
+      p, li { color: #2b3242; font-size: 15.5px; }
+      ul { padding-left: 20px; }
+      li { margin-bottom: 8px; }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13.5px;
+        background: var(--surface);
+        padding: 2px 6px;
+        border-radius: 6px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 18px 20px;
+        margin: 24px 0;
+      }
+      a { color: var(--blue); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <a class="brand" href="https://pranavc28.github.io/readout/">readout</a>
+      <h1>Privacy Policy</h1>
+      <p class="updated">Last updated: December 29, 2026</p>
+
+      <div class="card">
+        <strong>Summary:</strong> Readout processes only the Markdown text and optional style preferences you explicitly submit. We do not sell your data, show ads, or train models on your private documents.
+      </div>
+
+      <h2>1. Data Processed</h2>
+      <ul>
+        <li><strong>Document content:</strong> Markdown drafts, passages, titles, and optional revision notes you send through MCP tools (<code>open_readout</code>, <code>polish_document</code>, <code>polish_selection</code>, <code>inspect_routing</code>, <code>check_fidelity</code>, <code>compute_scorecard</code>) or the web API.</li>
+        <li><strong>Style preferences (<code>voice.md</code>):</strong> Short, distilled, reusable writing preferences (for example, default audience or tone rules). Readout is designed never to store raw document excerpts, credentials, secrets, or clinical PHI in <code>voice.md</code>.</li>
+        <li><strong>Operational telemetry:</strong> Standard HTTP request headers (such as IP address for per-IP rate limiting) processed transiently in memory.</li>
+      </ul>
+
+      <h2>2. How Your Text Is Processed</h2>
+      <ul>
+        <li><strong>Offline analysis tools:</strong> <code>inspect_routing</code>, <code>check_fidelity</code>, <code>compute_scorecard</code>, and <code>list_audiences</code> run deterministically without sending your text to any external model provider.</li>
+        <li><strong>Rewriting &amp; tightening tools:</strong> <code>polish_document</code> and <code>polish_selection</code> mask Markdown pipe tables and Mermaid diagrams locally before sending prose sections over HTTPS to Tinker's OpenAI-compatible inference API (<code>thinkingmachines/Inkling-2-Mini</code> public LoRA adapters).</li>
+        <li><strong>Optional BYOK keys:</strong> If you supply your own <code>X-Tinker-API-Key</code> header, it is used solely for the active request and is never logged or persisted to disk.</li>
+        <li><strong>Optional Google Docs export:</strong> Runs only when you explicitly click <strong>Google Docs</strong> and exports only the active draft you chose to export.</li>
+      </ul>
+
+      <h2>3. Retention &amp; Deletion</h2>
+      <p>
+        On the hosted multi-tenant MCP server (<code>readout-mcp.onrender.com</code>), active session drafts and scoped voice state are held ephemerally in temporary container storage (<code>/tmp/readout-data</code>) and cleared whenever the service restarts. Your local <code>voice.md</code> file lives on your own machine and can be viewed, edited, or deleted at any time.
+      </p>
+
+      <h2>4. Open Source &amp; Self-Hosting</h2>
+      <p>
+        Readout is MIT-licensed open source (<a href="https://github.com/pranavc28/readout">github.com/pranavc28/readout</a>). Teams with strict data-residency requirements can self-host the Docker container on their own infrastructure.
+      </p>
+
+      <h2>5. Contact</h2>
+      <p>
+        For privacy questions or removal requests, open an issue at <a href="https://github.com/pranavc28/readout/issues">github.com/pranavc28/readout/issues</a> or email <a href="mailto:pranavc@umich.edu">pranavc@umich.edu</a>.
+      </p>
+    </main>
+  </body>
+</html>
+"""
+
+
 def create_app(
     *,
     engine: ReadoutEngine | None = None,
@@ -359,6 +465,10 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     def serve_app() -> HTMLResponse:
         return HTMLResponse(content=_get_app_html())
+
+    @app.get("/privacy", response_class=HTMLResponse)
+    def serve_privacy() -> HTMLResponse:
+        return HTMLResponse(content=PRIVACY_POLICY_HTML)
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:

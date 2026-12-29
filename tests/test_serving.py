@@ -2915,6 +2915,25 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
                 os.environ["TINKER_API_KEY"] = prev_key
             eng3.close()
 
+    def test_directory_readiness_tool_annotations_and_privacy_route(self) -> None:
+        srv = create_mcp_server()
+        tools = asyncio.run(srv.list_tools())
+        self.assertGreaterEqual(len(tools), 18)
+        for tool in tools:
+            ann = tool.annotations
+            self.assertIsNotNone(ann, f"Missing ToolAnnotations on MCP tool {tool.name!r}")
+            dumped = ann.model_dump(by_alias=True, exclude_none=True)
+            for key in ("title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                self.assertIn(key, dumped, f"Missing {key} on {tool.name!r}")
+            self.assertFalse(dumped["destructiveHint"], f"Unexpected destructiveHint=True on {tool.name!r}")
+
+        app = create_app()
+        with TestClient(app) as client:
+            r = client.get("/privacy")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("Privacy Policy", r.text)
+            self.assertIn("voice.md", r.text)
+
 
 if __name__ == "__main__":
     unittest.main()
