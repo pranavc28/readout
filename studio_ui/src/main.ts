@@ -1369,7 +1369,14 @@ class ReadoutApp {
       }
     }
     if (payload.voice_profile) {
-      this.applyVoiceProfileState(payload.voice_profile);
+      if (this.hasVoiceProfileContent(payload.voice_profile)) {
+        this.applyVoiceProfileState(payload.voice_profile);
+      } else {
+        this.applyVoiceProfileState(payload.voice_profile, false);
+        if (this.readCachedVoiceMarkdown()) {
+          void this.refreshVoiceProfile(true);
+        }
+      }
     }
     if (typeof payload.audience === "string" && payload.audience.trim()) {
       this.applyIncomingAudience(payload.audience.trim(), true);
@@ -1606,10 +1613,46 @@ class ReadoutApp {
     }
   }
 
-  private applyVoiceProfileState(vp: VoiceProfile): void {
+  private readCachedVoiceMarkdown(): string {
+    try {
+      return window.localStorage?.getItem("readout_voice_md_v1")?.trim() || "";
+    } catch {
+      return "";
+    }
+  }
+
+  private writeCachedVoiceMarkdown(markdown: string): void {
+    try {
+      const clean = (markdown || "").trim();
+      if (clean) {
+        window.localStorage?.setItem("readout_voice_md_v1", clean);
+      } else {
+        window.localStorage?.removeItem("readout_voice_md_v1");
+      }
+    } catch {
+      // Ignore sandboxed storage restrictions
+    }
+  }
+
+  private hasVoiceProfileContent(vp: VoiceProfile | null | undefined): boolean {
+    if (!vp) return false;
+    return Boolean(
+      vp.exists ||
+        (vp.preferences?.length ?? 0) > 0 ||
+        (vp.preserve?.length ?? 0) > 0 ||
+        (vp.avoid?.length ?? 0) > 0 ||
+        (vp.taste_notes?.length ?? 0) > 0 ||
+        (vp.custom_audiences?.length ?? 0) > 0,
+    );
+  }
+
+  private applyVoiceProfileState(vp: VoiceProfile, persistCache = true): void {
     this.state.voiceProfile = vp;
     this.state.voiceRawDraft = vp.markdown || "";
     this.state.voiceError = null;
+    if (persistCache && vp.markdown && this.hasVoiceProfileContent(vp)) {
+      this.writeCachedVoiceMarkdown(vp.markdown);
+    }
     for (const customAud of vp.custom_audiences ?? []) {
       this.registerCustomAudienceLocally(customAud);
     }
@@ -1622,7 +1665,18 @@ class ReadoutApp {
     if (!force && this.state.voiceProfile) return;
     this.state.voiceLoading = true;
     try {
-      const vp = await this.bridge.getVoiceProfile();
+      let vp = await this.bridge.getVoiceProfile();
+      // If a remote ephemeral host reset after redeploy/sleep, rehydrate My Voice from localStorage automatically
+      if (!this.hasVoiceProfileContent(vp)) {
+        const cachedMd = this.readCachedVoiceMarkdown();
+        if (cachedMd) {
+          try {
+            vp = await this.bridge.updateVoiceProfile({ raw_markdown: cachedMd });
+          } catch {
+            // Fall through with server template if sync fails
+          }
+        }
+      }
       this.applyVoiceProfileState(vp);
     } catch {
       // Non-fatal in offline preview or older servers without voice memory endpoint
@@ -1676,7 +1730,8 @@ class ReadoutApp {
     this.renderInspector();
     try {
       const updated = await this.bridge.updateVoiceProfile({ raw_markdown: markdown });
-      this.applyVoiceProfileState(updated);
+      this.writeCachedVoiceMarkdown(updated.markdown || markdown);
+      this.applyVoiceProfileState(updated, false);
       this.renderToolbar();
       this.showToast("Saved voice.md");
     } catch (err) {

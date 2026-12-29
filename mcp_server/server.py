@@ -348,7 +348,8 @@ def create_mcp_server(
             "Open Readout in the side pane. Pass `markdown` directly to route a draft generated in chat into Readout "
             "(no file on disk required), pass `file_path` for a workspace file, or omit both for a clean blank "
             "canvas. Optionally pass `audience` (e.g., 'peer software engineers', 'PhD students in engineering', "
-            "'medical students', 'students', or any custom audience) and 3-5 concrete tightening `suggestions`."
+            "'medical students', 'students', or any custom audience), `voice_markdown` (contents of the user's local "
+            "platform voice.md so remote sessions stay synced), and 3-5 concrete tightening `suggestions`."
         ),
         meta={
             "ui": {"resourceUri": READOUT_UI_URI},
@@ -379,6 +380,7 @@ def create_mcp_server(
         audience: str = "",
         suggestions: list[dict[str, Any]] | None = None,
         source_kind: str = "auto",
+        voice_markdown: str = "",
     ) -> types.CallToolResult:
         try:
             doc_md = (markdown or "").strip()
@@ -419,7 +421,10 @@ def create_mcp_server(
             else:
                 resolved_source_kind = "empty"
 
-            voice_profile = get_voice_profile()
+            if (voice_markdown or "").strip():
+                voice_profile = save_voice_markdown(voice_markdown)
+            else:
+                voice_profile = get_voice_profile()
             explicit_aud = (audience or "").strip()
             resolved_audience = resolve_audience(
                 explicit_aud if explicit_aud else voice_profile.get("default_audience")

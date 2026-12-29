@@ -204,10 +204,11 @@ class RequestContextMiddleware:
 
         client_ip = _client_ip_from_scope(scope, headers)
         req_api_key = _extract_request_api_key_from_headers(headers)
+        # Never key voice_scope on ephemeral `mcp-session-id` (changes on every reconnect/redeploy);
+        # use stable user/client/API-key/IP identity so My Voice persists across sessions.
         user_hint = (
             headers.get("x-readout-user", "").strip()
             or headers.get("x-client-id", "").strip()
-            or headers.get("mcp-session-id", "").strip()
         )
         voice_scope = derive_voice_scope(
             user_id=user_hint or None,

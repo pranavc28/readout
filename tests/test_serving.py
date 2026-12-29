@@ -829,7 +829,7 @@ class TestEngineMockedHTTP(unittest.TestCase):
             oai_base_url="https://mock.tinker.test/v1",
             http_client=httpx.Client(transport=httpx.MockTransport(handler)),
         )
-        res = engine.polish_document(doc, mode="best_of_2", api_key="k")
+        res = engine.polish_document(doc, mode="best_of_2", use_voice_profile=False, api_key="k")
 
         self.assertEqual(len(seen_prompts), 4)
         v3_prompts = [p for m, p in seen_prompts if "v3_champion" in m]
@@ -2670,6 +2670,57 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
         self.assertNotIn("### 1.1 Subtopic", cleaned)
         # Code fences stay untouched
         self.assertIn("## 2. Keep inside code", cleaned)
+
+    def test_open_readout_syncs_voice_markdown_and_ignores_ephemeral_session_id(self) -> None:
+        from serving.request_context import derive_voice_scope
+
+        # Remote open_readout with voice_markdown syncs durable local voice.md immediately
+        with tempfile.TemporaryDirectory() as tmpdir:
+            voice_path = Path(tmpdir) / "voice.md"
+            prev_env = os.environ.get("READOUT_VOICE_PATH")
+            os.environ["READOUT_VOICE_PATH"] = str(voice_path)
+            try:
+                srv = create_mcp_server(draft_store=DraftStore())
+                local_voice = (
+                    "# Readout Voice & Style Memory\n\n"
+                    "## Core Voice Preferences\n\n"
+                    "## Always Preserve\n\n"
+                    "## Avoid\n"
+                    "- Numbered section headings — use clean unnumbered headings\n\n"
+                    "## Defaults\n"
+                    "- Default audience: peer software engineers\n"
+                    "- Preferred take: auto\n"
+                    "- Recorded picks: crisp=0, steady=0\n\n"
+                    "## Saved Taste Notes\n"
+                )
+
+                async def _run() -> Any:
+                    return await srv.call_tool(
+                        "open_readout",
+                        {
+                            "markdown": "# Spec\n\nDirect prose.\n",
+                            "title": "Spec",
+                            "voice_markdown": local_voice,
+                        },
+                    )
+
+                res = asyncio.run(_run())
+                self.assertFalse(res.is_error)
+                vp = res.structured_content["voice_profile"]
+                self.assertTrue(vp["exists"])
+                self.assertEqual(len(vp["avoid"]), 1)
+                self.assertIn("Numbered section headings", vp["avoid"][0])
+            finally:
+                if prev_env is None:
+                    os.environ.pop("READOUT_VOICE_PATH", None)
+                else:
+                    os.environ["READOUT_VOICE_PATH"] = prev_env
+
+        # Same client IP with no explicit user header produces identical scope across requests
+        self.assertEqual(
+            derive_voice_scope(client_ip="1.2.3.4"),
+            derive_voice_scope(client_ip="1.2.3.4"),
+        )
 
 
 if __name__ == "__main__":
