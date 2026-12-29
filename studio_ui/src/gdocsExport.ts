@@ -1,5 +1,6 @@
 import { marked, type Token, type Tokens } from "marked";
 import { normalizeNewlines, preserveMetadataLineBreaks } from "./markdown";
+import { formatLatexToReadableText } from "./math";
 
 /**
  * Formats the exported Google Docs title with `, Readout` as co-author.
@@ -107,6 +108,11 @@ function renderInlineTokensGDocsHtml(tokens: Token[] | undefined): string {
         out += `<code style="${GDOCS_INLINE_CODE_STYLE}">${escHtml(t.text)}</code>`;
         break;
       }
+      case "inlineMath": {
+        const tex = "text" in tok && typeof tok.text === "string" ? tok.text : tok.raw || "";
+        out += `<span style="font-family:'Times New Roman',Georgia,serif;font-style:italic;">${escHtml(formatLatexToReadableText(tex))}</span>`;
+        break;
+      }
       case "link": {
         const t = tok as Tokens.Link;
         const href = safeHref(t.href);
@@ -206,6 +212,12 @@ function renderBlockTokensGDocsHtml(
         const t = tok as Tokens.Text;
         const inner = t.tokens ? renderInlineTokensGDocsHtml(t.tokens) : escHtml(t.text);
         out += `<p style="${GDOCS_P_STYLE}">${inner}</p>`;
+        break;
+      }
+
+      case "blockMath": {
+        const tex = "text" in tok && typeof tok.text === "string" ? tok.text : tok.raw || "";
+        out += `<p style="font-family:'Times New Roman',Georgia,serif;font-style:italic;font-size:11.5pt;text-align:center;margin:8pt 0 10pt 0;color:#000000;">${escHtml(formatLatexToReadableText(tex))}</p>`;
         break;
       }
 
@@ -556,6 +568,11 @@ function renderInlineTokensDocx(
         out += buildRunXml((tok as Tokens.Codespan).text, { ...style, code: true });
         break;
       }
+      case "inlineMath": {
+        const tex = "text" in tok && typeof tok.text === "string" ? tok.text : tok.raw || "";
+        out += buildRunXml(formatLatexToReadableText(tex), { ...style, italic: true });
+        break;
+      }
       case "link": {
         const t = tok as Tokens.Link;
         const href = safeHref(t.href);
@@ -672,6 +689,14 @@ function renderBlockTokensDocx(tokens: Token[], ctx: DocxContext, inQuote = fals
     switch (tok.type) {
       case "space":
         break;
+
+      case "blockMath": {
+        const tex = "text" in tok && typeof tok.text === "string" ? tok.text : tok.raw || "";
+        out +=
+          `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="120" w:after="140"/></w:pPr>` +
+          `${buildRunXml(formatLatexToReadableText(tex), { italic: true })}</w:p>`;
+        break;
+      }
 
       case "heading": {
         const t = tok as Tokens.Heading;

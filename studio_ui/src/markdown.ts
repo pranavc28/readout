@@ -1,9 +1,64 @@
-import { marked, type Token } from "marked";
+import { marked, type Token, type TokenizerAndRendererExtension } from "marked";
+import { renderLatexToMathMl } from "./math";
 import type { ActiveSelection, InspectSection, SelectionGranularity } from "./types";
 
-marked.setOptions({
+const blockMathExtension: TokenizerAndRendererExtension = {
+  name: "blockMath",
+  level: "block",
+  start(src: string) {
+    return src.match(/\$\$/)?.index;
+  },
+  tokenizer(src: string) {
+    const match = src.match(/^[ \t]*\$\$([\s\S]+?)\$\$[ \t]*(?:\n+|$)/);
+    if (!match) return undefined;
+    return {
+      type: "blockMath",
+      raw: match[0],
+      text: match[1].trim(),
+    };
+  },
+  renderer(token) {
+    return renderLatexToMathMl(String(token.text ?? ""), true);
+  },
+};
+
+const inlineMathExtension: TokenizerAndRendererExtension = {
+  name: "inlineMath",
+  level: "inline",
+  start(src: string) {
+    return src.match(/\$/)?.index;
+  },
+  tokenizer(src: string) {
+    const dispMatch = src.match(/^\$\$([^$\n]+?)\$\$/);
+    if (dispMatch) {
+      return {
+        type: "inlineMath",
+        raw: dispMatch[0],
+        text: dispMatch[1].trim(),
+        displayMode: true,
+      };
+    }
+    const inlineMatch = src.match(/^\$(?!\s)(?!\$)([^$\n]+?)(?<!\s)(?<!\\)\$(?!\$)(?![0-9])/);
+    if (!inlineMatch) return undefined;
+    return {
+      type: "inlineMath",
+      raw: inlineMatch[0],
+      text: inlineMatch[1].trim(),
+      displayMode: false,
+    };
+  },
+  renderer(token) {
+    return renderLatexToMathMl(
+      String(token.text ?? ""),
+      Boolean((token as { displayMode?: boolean }).displayMode),
+    );
+  },
+};
+
+marked.use({
   gfm: true,
   breaks: false,
+  extensions: [blockMathExtension, inlineMathExtension],
 });
 
 export interface IndexedBlock {
@@ -575,7 +630,7 @@ function expandInlineDelimiters(raw: string, start: number, end: number): [numbe
   let s = start;
   let e = end;
 
-  const pairs = ["**", "__", "~~", "`", "*", "_"];
+  const pairs = ["$$", "**", "__", "~~", "`", "*", "_", "$"];
   let expanded = true;
   while (expanded) {
     expanded = false;
@@ -772,6 +827,8 @@ export function applyInlineDomHighlight(
   let node: Node | null;
   while ((node = walker.nextNode())) {
     if (node.nodeValue && node.nodeValue.length > 0) {
+      const parentEl = node.parentElement;
+      if (parentEl && parentEl.closest("math, annotation, [data-math]")) continue;
       textNodes.push(node as Text);
     }
   }

@@ -509,7 +509,7 @@ class TestScorecard(unittest.TestCase):
         for forbidden in ("S_ai", "S_rfc", "S_adj", "ai_signal"):
             self.assertNotIn(forbidden, serialized)
 
-        # Verify exact 13 human-meaningful metrics (including Clarity & Voice tightness rows)
+        # Verify exact 15 human-meaningful metrics (including Clarity & Voice tightness rows)
         metric_ids = [m["id"] for m in sc["metrics"]]
         self.assertEqual(
             metric_ids,
@@ -523,6 +523,8 @@ class TestScorecard(unittest.TestCase):
                 "passive_voice",
                 "long_sentences",
                 "wordy_phrases",
+                "dense_paragraphs",
+                "vague_qualifiers",
                 "question_headings",
                 "generic_recaps",
                 "word_count",
@@ -536,6 +538,10 @@ class TestScorecard(unittest.TestCase):
         self.assertEqual(by_id["long_sentences"]["category"], "Clarity")
         self.assertEqual(by_id["wordy_phrases"]["label"], "Wordy Phrases")
         self.assertEqual(by_id["wordy_phrases"]["category"], "Clarity")
+        self.assertEqual(by_id["dense_paragraphs"]["label"], "Dense Paragraphs (>110w)")
+        self.assertEqual(by_id["dense_paragraphs"]["category"], "Clarity")
+        self.assertEqual(by_id["vague_qualifiers"]["label"], "Vague Qualifiers")
+        self.assertEqual(by_id["vague_qualifiers"]["category"], "Clarity")
         self.assertIn("remaining_suggestions", sc)
         self.assertIsInstance(sc["remaining_suggestions"], list)
 
@@ -543,7 +549,8 @@ class TestScorecard(unittest.TestCase):
         self.assertLess(by_id["voice_directness"]["before"], 60.0)
         self.assertEqual(by_id["voice_directness"]["after"], 100.0)
         self.assertEqual(by_id["voice_directness"]["status"], "improved")
-        self.assertIn("pts)", by_id["voice_directness"]["display_boost"])
+        self.assertIn("pts", by_id["voice_directness"]["display_boost"])
+        self.assertGreater(sc["headline"]["voice_delta_pts"], 0.0)
 
         # All slop dimensions eliminated
         for mid in (
@@ -575,10 +582,10 @@ class TestScorecard(unittest.TestCase):
         self.assertEqual(sc["headline"]["crisp_picks"], 2)
         self.assertEqual(sc["headline"]["steady_picks"], 1)
 
-        # Markdown GFM table has exact header & 13 rows
+        # Markdown GFM table has exact header & 15 rows
         table_lines = sc["markdown_table"].splitlines()
         self.assertEqual(table_lines[0], "| Metric | Category | Before | After | Improvement |")
-        self.assertEqual(len(table_lines), 15)
+        self.assertEqual(len(table_lines), 17)
 
     def test_scorecard_clean_document_and_table_masking(self) -> None:
         clean_with_table = (
@@ -2499,6 +2506,58 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
         self.assertIsInstance(payload, dict)
         self.assertEqual(payload.get("title"), "Architecture Spec, Readout")
         self.assertIn("configured", payload)
+
+    def test_sentence_splitter_emphasis_latex_word_count_and_inline_hedge_parity(self) -> None:
+        # Closing emphasis delimiters (*, _) after sentence punctuation must split sentences cleanly
+        doc_emphasis = (
+            "# Spec\n\n"
+            "## 1. Workflow\n\n"
+            'A lightweight workspace rule can instruct coding agents: *"After drafting a design doc '
+            'or RFC, call `polish_document` with `origin=\'ai_raw\'` before presenting the final draft."* '
+            "Because all routing and inference live in `serving/`, a thin CLI (`doc-polish <file>`) "
+            "can reuse the exact same code for manual terminal runs or PR checks.\n"
+        )
+        craft = analyze_prose_craft(doc_emphasis)
+        self.assertEqual(craft["long_sentences"]["count"], 0)
+
+        # Inline LaTeX math spans should count as 1 token, not inflate prose word counts
+        doc_math = (
+            "# Spec\n\n"
+            "## 1. Routing\n\n"
+            "Section-level routing triggers when the doc has $\\ge 2$ headings, falls in the gray zone, "
+            "or shows high section spread ($\\max_i S_{\\text{ai}}(i) \\ge 0.85$ and "
+            "$\\min_i S_{\\text{ai}}(i) \\le 0.25$).\n"
+        )
+        craft_math = analyze_prose_craft(doc_math)
+        self.assertEqual(craft_math["long_sentences"]["count"], 0)
+
+        # Backticked AI hedge example must NOT trigger phantom prose_slop or voice penalty
+        doc_code_hedge = (
+            "# Spec\n\n"
+            "## 1. Rules\n\n"
+            "Strip phrases like `it's worth noting` from drafts.\n"
+        )
+        self.assertEqual(score_input_signals(doc_code_hedge)["prose_slop"], 0.0)
+        self.assertEqual(compute_voice_directness(doc_code_hedge), 100.0)
+
+        # Scorecard includes dense_paragraphs + vague_qualifiers and voice_delta_pts
+        dense_words = " ".join(["The service routes requests cleanly across worker pools."] * 16)
+        before_dense = f"# Spec\n\n## 1. Overview\n\n{dense_words} This is basically very simple.\n"
+        after_dense = (
+            "# Spec\n\n## 1. Overview\n\n"
+            "The service routes requests across worker pools.\n\n"
+            "Each worker enforces strict timeout bounds.\n"
+        )
+        sc = compute_scorecard(before_dense, after_dense)
+        by_id = {m["id"]: m for m in sc["metrics"]}
+        self.assertEqual(by_id["dense_paragraphs"]["before"], 1)
+        self.assertEqual(by_id["dense_paragraphs"]["after"], 0)
+        self.assertGreaterEqual(by_id["vague_qualifiers"]["before"], 2)
+        self.assertEqual(by_id["vague_qualifiers"]["after"], 0)
+        self.assertEqual(
+            sc["headline"]["voice_delta_pts"],
+            round(sc["headline"]["voice_directness_after"] - sc["headline"]["voice_directness_before"], 1),
+        )
 
 
 if __name__ == "__main__":

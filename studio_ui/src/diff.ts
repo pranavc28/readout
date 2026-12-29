@@ -1,3 +1,5 @@
+import { renderLatexToMathMl } from "./math";
+
 export type DiffOpType = "eq" | "ins" | "del";
 
 export interface DiffToken {
@@ -33,7 +35,9 @@ export function escapeHtml(text: string): string {
  */
 function tokenizeForDiff(text: string): string[] {
   const normalized = text.replace(/\r\n/g, "\n");
-  const matches = normalized.match(/`[^`\n]+`|\n+|[ \t]+|[A-Za-z0-9_'-]+|[^\sA-Za-z0-9_'-]+/g);
+  const matches = normalized.match(
+    /`[^`\n]+`|\$\$[^$\n]+\$\$|\$(?!\s)(?!\$)[^$\n]+?(?<!\s)(?<!\\)\$(?!\$)(?![0-9])|\n+|[ \t]+|[A-Za-z0-9_'-]+|[^\sA-Za-z0-9_'-]+/g,
+  );
   return matches ?? [];
 }
 
@@ -204,20 +208,32 @@ function formatInlineEmphasis(escaped: string): string {
 }
 
 function formatDiffText(raw: string): string {
-  // Stash balanced inline backtick code spans before running **bold** / *italic* formatting
-  // so emphasis wrapping inline code (e.g., *"call `polish_document`..."*) renders cleanly
-  // with zero stray asterisks.
-  const codeSpans: string[] = [];
-  const withPlaceholders = raw.replace(/`([^`\n]+)`/g, (_match, inner: string) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code class="diff-inline-code">${escapeHtml(inner)}</code>`);
-    return `\uE000DIFFCODE${idx}\uE001`;
-  });
+  // Stash balanced inline backtick code spans and LaTeX math spans before running
+  // **bold** / *italic* formatting so emphasis wrapping inline code or math renders
+  // cleanly with zero stray asterisks and formatted MathML equations.
+  const protectedSpans: string[] = [];
+  const stash = (html: string): string => {
+    const idx = protectedSpans.length;
+    protectedSpans.push(html);
+    return `\uE000DIFFSPAN${idx}\uE001`;
+  };
+
+  let withPlaceholders = raw.replace(/`([^`\n]+)`/g, (_match, inner: string) =>
+    stash(`<code class="diff-inline-code">${escapeHtml(inner)}</code>`),
+  );
+  withPlaceholders = withPlaceholders.replace(
+    /\$\$([\s\S]+?)\$\$/g,
+    (_match, tex: string) => stash(renderLatexToMathMl(tex, true)),
+  );
+  withPlaceholders = withPlaceholders.replace(
+    /(?<!\\)(?<!\$)\$(?!\s)(?!\$)([^$\n]+?)(?<!\s)(?<!\\)\$(?!\$)(?![0-9])/g,
+    (_match, tex: string) => stash(renderLatexToMathMl(tex, false)),
+  );
 
   const formatted = formatInlineEmphasis(escapeHtml(withPlaceholders));
-  if (codeSpans.length === 0) return formatted;
-  return formatted.replace(/\uE000DIFFCODE(\d+)\uE001/g, (_match, idxStr: string) => {
-    return codeSpans[Number(idxStr)] ?? "";
+  if (protectedSpans.length === 0) return formatted;
+  return formatted.replace(/\uE000DIFFSPAN(\d+)\uE001/g, (_match, idxStr: string) => {
+    return protectedSpans[Number(idxStr)] ?? "";
   });
 }
 

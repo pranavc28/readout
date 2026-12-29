@@ -460,6 +460,7 @@ export interface ScorecardResult {
   headline: {
     voice_directness_before: number;
     voice_directness_after: number;
+    voice_delta_pts?: number;
     voice_boost_pct: number;
     prose_slop_before: number;
     prose_slop_after: number;

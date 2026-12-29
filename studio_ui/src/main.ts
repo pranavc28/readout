@@ -233,6 +233,7 @@ interface ReadoutState {
   scorecardLoading: boolean;
   scorecardError: string | null;
   scorecardResult: ScorecardResult | null;
+  scorecardShowAllMetrics: boolean;
 
   undoStack: UndoSnapshot[];
   moreMenuOpen: boolean;
@@ -617,6 +618,7 @@ class ReadoutApp {
       scorecardLoading: false,
       scorecardError: null,
       scorecardResult: null,
+      scorecardShowAllMetrics: false,
 
       undoStack: [],
       moreMenuOpen: false,
@@ -2000,8 +2002,8 @@ class ReadoutApp {
     let matchedBlock: IndexedBlock | null = null;
     if (needles.length > 0) {
       for (const blk of searchPool) {
-        const low = blk.raw.toLowerCase();
-        if (needles.some((n) => low.includes(n.toLowerCase().slice(0, 60)))) {
+        const low = blk.raw.replace(/\s+/g, " ").toLowerCase();
+        if (needles.some((n) => low.includes(n.replace(/\s+/g, " ").toLowerCase().slice(0, 60)))) {
           matchedBlock = blk;
           break;
         }
@@ -2010,8 +2012,8 @@ class ReadoutApp {
         // Fallback across full doc if excerpt sits slightly outside section bounds
         for (const blk of this.parsed.blocks) {
           if (blk.type === "code" || blk.type === "hr") continue;
-          const low = blk.raw.toLowerCase();
-          if (needles.some((n) => low.includes(n.toLowerCase().slice(0, 60)))) {
+          const low = blk.raw.replace(/\s+/g, " ").toLowerCase();
+          if (needles.some((n) => low.includes(n.replace(/\s+/g, " ").toLowerCase().slice(0, 60)))) {
             matchedBlock = blk;
             break;
           }
@@ -2144,7 +2146,7 @@ class ReadoutApp {
           const parentEl = cur.parentElement;
           if (
             parentEl &&
-            !parentEl.closest("code, pre, mark, [data-inline-diff-ui]") &&
+            !parentEl.closest("code, pre, mark, math, annotation, [data-math], [data-inline-diff-ui]") &&
             (cur.nodeValue?.toLowerCase().includes(needleLow) ?? false)
           ) {
             textNodes.push(cur as Text);
@@ -2223,11 +2225,54 @@ class ReadoutApp {
       asksParaSplit ||
       s.kind === "slop" ||
       s.kind === "bullet_heavy" ||
+      (s.kind === "long_sentences" && countWords(selectionText) >= 36) ||
       (countWords(selectionText) >= 120 && s.severity === "high")
     ) {
       return "ai_deslop";
     }
     return "v3_champion";
+  }
+
+  private missedBatchCraftGoal(
+    kinds: string[],
+    beforeText: string,
+    afterText: string,
+  ): string | null {
+    const cleanAfter = afterText.replace(/\r\n/g, "\n").trim();
+    if (!cleanAfter) return "Rewrite the passage without returning empty output.";
+
+    if (kinds.includes("long_sentences")) {
+      const noLinks = cleanAfter.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+      const sentences = noLinks.split(/(?<=[.!?])(?:["')\]”’*_`]*)\s+/);
+      const maxSentWords = sentences.reduce((mx, sent) => {
+        const collapsed = sent.replace(/(?<!\\)\$[^$\n]+?\$/g, "MATH");
+        const wc = collapsed.split(/\s+/).filter((t) => /[A-Za-z0-9]/.test(t)).length;
+        return Math.max(mx, wc);
+      }, 0);
+      if (maxSentWords > 32) {
+        return "Your rewrite MUST split every sentence over 32 words into 2+ separate sentences of <= 25 words each separated by a period.";
+      }
+    }
+
+    if (kinds.includes("dense_paragraphs")) {
+      const beforeParas = beforeText.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
+      const afterParas = cleanAfter.split(/\n\s*\n/).length;
+      if (beforeParas <= 1 && afterParas <= 1 && countWords(cleanAfter) > 110) {
+        return "Split this dense paragraph into 2-3 separate shorter paragraphs separated by blank lines.";
+      }
+    }
+
+    if (kinds.includes("passive_voice")) {
+      const noCode = cleanAfter.replace(/`[^`\n]+`/g, "");
+      const passiveRe =
+        /\b(?:is|are|was|were|be|been|being)\s+(?:being\s+)?(?:handled|managed|processed|executed|performed|created|generated|stored|passed|returned|checked|verified|validated|enforced|applied|used|utilized|called|invoked|designed|implemented|triggered|evaluated|computed|routed|rewritten|updated|configured|supported|required|expected|considered|determined|maintained)\b/i;
+      const m = passiveRe.exec(noCode);
+      if (m) {
+        return `Eliminate the passive phrase "${m[0]}" and rewrite in active voice naming the acting component.`;
+      }
+    }
+
+    return null;
   }
 
   private requestStopBatch(): void {
@@ -2266,6 +2311,7 @@ class ReadoutApp {
       label: string;
       granularity: SelectionGranularity;
       notes: string[];
+      kinds: string[];
       suggestionIds: string[];
       initialMode: SelectionPolishMode;
     }
@@ -2293,6 +2339,7 @@ class ReadoutApp {
           label: sel.label,
           granularity: sel.granularity,
           notes: note ? [note] : [],
+          kinds: s.kind ? [s.kind] : [],
           suggestionIds: [s.id],
           initialMode,
         });
@@ -2313,12 +2360,20 @@ class ReadoutApp {
         for (const n of item.notes) {
           if (!prev.notes.includes(n)) prev.notes.push(n);
         }
+        for (const k of item.kinds) {
+          if (!prev.kinds.includes(k)) prev.kinds.push(k);
+        }
         prev.suggestionIds.push(...item.suggestionIds);
         if (item.initialMode === "ai_deslop") {
           prev.initialMode = "ai_deslop";
         }
       } else {
-        merged.push({ ...item, notes: [...item.notes], suggestionIds: [...item.suggestionIds] });
+        merged.push({
+          ...item,
+          notes: [...item.notes],
+          kinds: [...item.kinds],
+          suggestionIds: [...item.suggestionIds],
+        });
       }
     }
 
@@ -2422,18 +2477,26 @@ class ReadoutApp {
               res.candidates.ai_deslop ??
               res.candidates.v3_champion;
 
+            const initialHasDiff = Boolean(cand && this.hasMeaningfulChange(sel.text, cand.markdown));
+            const craftMiss = cand
+              ? this.missedBatchCraftGoal(item.kinds, sel.text, cand.markdown)
+              : null;
+
             if (
               item.initialMode === "v3_champion" &&
               !res.candidates.ai_deslop &&
-              (!cand || !this.hasMeaningfulChange(sel.text, cand.markdown))
+              (!initialHasDiff || craftMiss !== null)
             ) {
+              const reinforcedGuidance = craftMiss
+                ? `${item.notes.join(" ")} ${craftMiss}`.trim()
+                : item.notes.join(" ");
               const stronger = await this.bridge.polishSelection(
                 {
                   selection: sel.text,
                   surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
                   surrounding_after: this.state.includeContext ? sel.surroundingAfter : "",
                   doc_title: this.state.title,
-                  user_guidance: item.notes.join(" "),
+                  user_guidance: reinforcedGuidance,
                   taste_presets: Array.from(this.state.selectedPresets),
                   audience: this.state.audience,
                   mode: "ai_deslop",
@@ -2444,10 +2507,14 @@ class ReadoutApp {
                 abortSignal,
               );
               if (this.batchStopRequested || runSeq !== this.batchRunSeq) return;
-              if (stronger.candidates.ai_deslop) {
-                res = stronger;
-                winnerKey = "ai_deslop";
-                cand = stronger.candidates.ai_deslop;
+              const aiCand = stronger.candidates.ai_deslop;
+              if (aiCand && this.hasMeaningfulChange(sel.text, aiCand.markdown)) {
+                const aiMiss = this.missedBatchCraftGoal(item.kinds, sel.text, aiCand.markdown);
+                if (!initialHasDiff || (craftMiss !== null && aiMiss === null)) {
+                  res = stronger;
+                  winnerKey = "ai_deslop";
+                  cand = aiCand;
+                }
               }
             }
 
@@ -2485,11 +2552,21 @@ class ReadoutApp {
 
       const wasStopped = this.batchStopRequested;
       const completedReplacements = [...replacements];
-      const completedNoOps = [...noOpIds];
+      const appliedIdsPreview = new Set<string>();
+      for (const rep of completedReplacements) {
+        for (const sid of rep.suggestionIds) appliedIdsPreview.add(sid);
+      }
+      // Only mark a suggestion as no-op if NONE of its targets succeeded
+      const completedNoOps = Array.from(new Set(noOpIds)).filter(
+        (sid) => !appliedIdsPreview.has(sid),
+      );
+      const agentIdSet = new Set(targets.filter((t) => t.isAgent).map((t) => t.id));
 
       if (completedNoOps.length > 0) {
         for (const sid of completedNoOps) {
-          this.state.noOpSuggestionIds.add(sid);
+          if (agentIdSet.has(sid)) {
+            this.state.noOpSuggestionIds.add(sid);
+          }
           this.state.deselectedSuggestionIds.delete(sid);
         }
         this.state.agentSuggestions = this.state.agentSuggestions.filter(
@@ -2550,18 +2627,13 @@ class ReadoutApp {
       this.state.agentSuggestions = this.state.agentSuggestions.filter(
         (s) => !appliedIds.has(s.id),
       );
-      // Only suppress completed single-hit or full-run IDs; if stopped early, let re-inspect
-      // keep partially-processed multi-hit cards visible so nothing stays silently unfixed.
-      const multiHitIds = new Set(
-        targets
-          .filter((t) => !t.isAgent && (t.excerpts?.length ?? 1) > 1)
-          .map((t) => t.id),
-      );
+      // Only permanently suppress Agent suggestions; deterministic Clarity cues clear
+      // truthfully via runInspectNow() so any surviving issues stay visible in Suggestions & Scorecard.
       for (const sid of appliedIds) {
-        if (!wasStopped || !multiHitIds.has(sid)) {
+        if (agentIdSet.has(sid)) {
           this.state.acceptedSuggestionIds.add(sid);
-          this.state.deselectedSuggestionIds.delete(sid);
         }
+        this.state.deselectedSuggestionIds.delete(sid);
       }
 
       this.state.sessionStats.editsAccepted += completedReplacements.length;
@@ -3947,13 +4019,11 @@ class ReadoutApp {
     if (this.state.activeSuggestionId) {
       const acceptedId = this.state.activeSuggestionId;
       const acceptedSug = this.getAllRawSuggestions().find((s) => s.id === acceptedId);
-      const isMultiHitClarity = Boolean(
-        acceptedSug && !acceptedSug.isAgent && (acceptedSug.excerpts?.length ?? 1) > 1,
-      );
-      if (!isMultiHitClarity) {
+      // Permanently suppress Agent suggestions; deterministic Clarity cues re-evaluate truthfully on re-inspect
+      if (acceptedSug?.isAgent) {
         this.state.acceptedSuggestionIds.add(acceptedId);
-        this.state.deselectedSuggestionIds.delete(acceptedId);
       }
+      this.state.deselectedSuggestionIds.delete(acceptedId);
       this.state.agentSuggestions = this.state.agentSuggestions.filter(
         (s) => s.id !== acceptedId,
       );
@@ -4145,6 +4215,7 @@ class ReadoutApp {
     this.state.scorecardOpen = true;
     this.state.scorecardLoading = true;
     this.state.scorecardError = null;
+    this.state.scorecardShowAllMetrics = false;
     this.state.settingsOpen = false;
     this.state.floatingPill = null;
     this.renderFloatingPill();
@@ -7978,11 +8049,16 @@ class ReadoutApp {
         this.showToast("Downloaded readout-polished.md");
       });
 
+    this.scorecardHostEl
+      .querySelector('[data-action="scorecard-toggle-clean"]')
+      ?.addEventListener("click", () => {
+        this.state.scorecardShowAllMetrics = !this.state.scorecardShowAllMetrics;
+        this.renderScorecardModal();
+      });
+
+    // Show every genuinely surviving suggestion returned by compute_scorecard (only respect user dismissals)
     const remaining = (this.state.scorecardResult?.remaining_suggestions ?? []).filter(
-      (s) =>
-        !this.state.dismissedSuggestionIds.has(s.id) &&
-        !this.state.noOpSuggestionIds.has(s.id) &&
-        !this.state.acceptedSuggestionIds.has(s.id),
+      (s) => !this.state.dismissedSuggestionIds.has(s.id),
     );
     if (remaining.length > 0) {
       const remById = new Map<string, TighteningSuggestion>();
@@ -8004,21 +8080,26 @@ class ReadoutApp {
 
   private buildScorecardBodyHtml(sc: ScorecardResult): string {
     const h = sc.headline;
+    // Show every genuinely surviving suggestion returned by compute_scorecard (only respect user dismissals)
     const remaining = (sc.remaining_suggestions ?? []).filter(
-      (s) =>
-        !this.state.dismissedSuggestionIds.has(s.id) &&
-        !this.state.noOpSuggestionIds.has(s.id) &&
-        !this.state.acceptedSuggestionIds.has(s.id),
+      (s) => !this.state.dismissedSuggestionIds.has(s.id),
     );
 
-    // Hero KPI 1: Voice Directness Boost
-    let voiceKpiVal = "0.0%";
+    // Hero KPI 1: Voice Directness (lead with exact point change on /100 scale, e.g. +11.0 pts)
+    const voiceDeltaPts =
+      typeof h.voice_delta_pts === "number"
+        ? h.voice_delta_pts
+        : Number((h.voice_directness_after - h.voice_directness_before).toFixed(1));
+    let voiceKpiVal = "0.0 pts";
+    let voiceKpiTitle = "";
     let voiceTone: "positive" | "negative" | "neutral" = "neutral";
-    if (h.voice_boost_pct > 0) {
-      voiceKpiVal = `+${h.voice_boost_pct.toFixed(1)}%`;
+    if (voiceDeltaPts > 0) {
+      voiceKpiVal = `+${voiceDeltaPts.toFixed(1)} pts`;
+      voiceKpiTitle = `+${h.voice_boost_pct.toFixed(1)}% relative gain`;
       voiceTone = "positive";
-    } else if (h.voice_boost_pct < 0) {
-      voiceKpiVal = `${h.voice_boost_pct.toFixed(1)}%`;
+    } else if (voiceDeltaPts < 0) {
+      voiceKpiVal = `${voiceDeltaPts.toFixed(1)} pts`;
+      voiceKpiTitle = `${h.voice_boost_pct.toFixed(1)}% relative change`;
       voiceTone = "negative";
     } else if (h.voice_directness_after >= 99.9 && remaining.length === 0) {
       voiceKpiVal = "100 / 100";
@@ -8067,25 +8148,66 @@ class ReadoutApp {
         ? `<strong>${h.edits_accepted}</strong> edit${h.edits_accepted === 1 ? "" : "s"} accepted: <strong>${h.crisp_picks}</strong> Full Rewrite · <strong>${h.steady_picks}</strong> Light Edit`
         : `Previewing baseline vs. current document — accept edits to track session breakdown`;
 
-    // Show all 13 human-meaningful Slop, Voice & Clarity metrics (filter only internal router keys)
+    // Partition metrics: spotlight active/changed/failing checks; tuck 0 -> 0 clean checks into a compact footer
     const visibleMetrics: ScorecardMetric[] = (sc.metrics || []).filter(
       (m) => !HIDDEN_INTERNAL_METRIC_IDS.has(m.id.toLowerCase()),
     );
 
-    const rowsHtml = visibleMetrics
-      .map((m) => {
-        const badgeCls = m.status || "info";
-        return `
-          <tr>
-            <td class="scorecard-metric-name">${escapeHtml(m.label)}</td>
-            <td class="scorecard-cat">${escapeHtml(m.category)}</td>
-            <td class="num num-muted">${escapeHtml(m.display_before)}</td>
-            <td class="num"><strong>${escapeHtml(m.display_after)}</strong></td>
-            <td class="num"><span class="delta-badge ${escapeHtml(badgeCls)}">${escapeHtml(m.display_boost)}</span></td>
-          </tr>
-        `;
-      })
-      .join("");
+    const alwaysShowIds = new Set(["voice_directness", "word_count", "fidelity_gate"]);
+    const spotlightMetrics: ScorecardMetric[] = [];
+    const cleanMetrics: ScorecardMetric[] = [];
+    for (const m of visibleMetrics) {
+      if (alwaysShowIds.has(m.id) || m.direction !== "lower_is_better" || m.status !== "clean") {
+        spotlightMetrics.push(m);
+      } else {
+        cleanMetrics.push(m);
+      }
+    }
+
+    const renderMetricRow = (m: ScorecardMetric, extraClass = ""): string => {
+      const badgeCls = m.status || "info";
+      return `
+        <tr class="${extraClass}">
+          <td class="scorecard-metric-name">${escapeHtml(m.label)}</td>
+          <td class="scorecard-cat">${escapeHtml(m.category)}</td>
+          <td class="num num-muted">${escapeHtml(m.display_before)}</td>
+          <td class="num"><strong>${escapeHtml(m.display_after)}</strong></td>
+          <td class="num"><span class="delta-badge ${escapeHtml(badgeCls)}">${escapeHtml(m.display_boost)}</span></td>
+        </tr>
+      `;
+    };
+
+    const rowsHtml = [
+      ...spotlightMetrics.map((m) => renderMetricRow(m)),
+      ...(this.state.scorecardShowAllMetrics
+        ? cleanMetrics.map((m) => renderMetricRow(m, "scorecard-row-clean"))
+        : []),
+    ].join("");
+
+    const cleanPreviewNames = cleanMetrics
+      .slice(0, 4)
+      .map((m) => m.label)
+      .join(", ");
+    const cleanOverflow = cleanMetrics.length > 4 ? ` +${cleanMetrics.length - 4} more` : "";
+    const cleanSummaryHtml =
+      cleanMetrics.length > 0
+        ? `
+          <div class="scorecard-clean-summary">
+            <div class="scorecard-clean-summary-left">
+              <span class="scorecard-clean-dot">✓</span>
+              <span><strong>${cleanMetrics.length}</strong> check${cleanMetrics.length === 1 ? "" : "s"} already clean (0 issues)</span>
+              ${
+                !this.state.scorecardShowAllMetrics
+                  ? `<span class="scorecard-clean-names">${escapeHtml(cleanPreviewNames)}${escapeHtml(cleanOverflow)}</span>`
+                  : ""
+              }
+            </div>
+            <button type="button" class="scorecard-clean-toggle" data-action="scorecard-toggle-clean">
+              ${this.state.scorecardShowAllMetrics ? "Hide clean checks" : "Show all"}
+            </button>
+          </div>
+        `
+        : "";
 
     const blockersHtml =
       sc.fidelity.blockers.length > 0
@@ -8140,7 +8262,7 @@ class ReadoutApp {
           <span class="kpi-label">Voice Directness</span>
           <div class="kpi-row">
             <span class="kpi-value">${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)}</span>
-            <span class="kpi-delta-pill ${voiceTone}">${escapeHtml(voiceKpiVal)}</span>
+            <span class="kpi-delta-pill ${voiceTone}" ${voiceKpiTitle ? `title="${escapeHtml(voiceKpiTitle)}"` : ""}>${escapeHtml(voiceKpiVal)}</span>
           </div>
         </article>
 
@@ -8181,6 +8303,7 @@ class ReadoutApp {
             ${rowsHtml}
           </tbody>
         </table>
+        ${cleanSummaryHtml}
       </div>
 
       ${blockersHtml}

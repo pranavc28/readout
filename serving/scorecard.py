@@ -36,13 +36,13 @@ def _measure_prose_signals(raw_text: str, masked_text: str) -> dict[str, Any]:
     prose_no_code = strip_inline_code(prose)
     words_tokens = re.findall(r"[a-z-]+", prose_no_code.lower())
 
-    craft = analyze_prose_craft(raw_text)
+    craft = analyze_prose_craft(raw_text, masked_text=masked_text)
     voice_directness = compute_voice_directness(
         raw_text,
         masked_text=masked_text,
         prose_craft=craft,
     )
-    prose_slop = compute_prose_slop(raw_text)
+    prose_slop = compute_prose_slop(raw_text, masked_text=masked_text)
 
     bold_bullets = count_bold_bullet_soup(prose)
     bold_pseudo = len(find_bold_pseudo_headings(prose))
@@ -61,6 +61,8 @@ def _measure_prose_signals(raw_text: str, masked_text: str) -> dict[str, Any]:
         "buzzwords": buzzwords,
         "long_sentences": int(craft["long_sentences"]["count"]),
         "wordy_phrases": int(craft["wordy_phrases"]["count"]),
+        "dense_paragraphs": int(craft["dense_paragraphs"]["count"]),
+        "vague_qualifiers": int(craft["vague_qualifiers"]["count"]),
         "passive_voice": int(craft["passive_voice"]["count"]),
         "question_headings": question_headings,
         "generic_recaps": generic_recaps,
@@ -142,10 +144,10 @@ def _voice_directness_metric(before: float, after: float) -> dict[str, Any]:
         pct = 100.0 if after > 0 else 0.0
 
     if after > before:
-        display_boost = f"+{pct:.1f}% (+{pts:.1f} pts)"
+        display_boost = f"+{pts:.1f} pts (+{pct:.1f}%)"
         status = "improved"
     elif after < before:
-        display_boost = f"{pct:.1f}% ({pts:.1f} pts)"
+        display_boost = f"{pts:.1f} pts ({pct:.1f}%)"
         status = "regressed"
     else:
         pct = 0.0
@@ -338,6 +340,20 @@ def compute_scorecard(
         before=before_sig["wordy_phrases"],
         after=after_sig["wordy_phrases"],
     )
+    dense_paragraphs_metric = _lower_is_better_metric(
+        metric_id="dense_paragraphs",
+        category="Clarity",
+        label="Dense Paragraphs (>110w)",
+        before=before_sig["dense_paragraphs"],
+        after=after_sig["dense_paragraphs"],
+    )
+    vague_qualifiers_metric = _lower_is_better_metric(
+        metric_id="vague_qualifiers",
+        category="Clarity",
+        label="Vague Qualifiers",
+        before=before_sig["vague_qualifiers"],
+        after=after_sig["vague_qualifiers"],
+    )
     question_headings_metric = _lower_is_better_metric(
         metric_id="question_headings",
         category="Structure",
@@ -373,6 +389,8 @@ def compute_scorecard(
         passive_voice_metric,
         long_sentences_metric,
         wordy_phrases_metric,
+        dense_paragraphs_metric,
+        vague_qualifiers_metric,
         question_headings_metric,
         recaps_metric,
         word_count_metric,
@@ -384,6 +402,7 @@ def compute_scorecard(
         "headline": {
             "voice_directness_before": before_sig["voice_directness"],
             "voice_directness_after": after_sig["voice_directness"],
+            "voice_delta_pts": round(after_sig["voice_directness"] - before_sig["voice_directness"], 1),
             "voice_boost_pct": float(voice_metric["improvement_pct"] or 0.0),
             "prose_slop_before": before_sig["prose_slop_score"],
             "prose_slop_after": after_sig["prose_slop_score"],

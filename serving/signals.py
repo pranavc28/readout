@@ -114,7 +114,8 @@ _ABBREV_RE = re.compile(
     r"(?i)\b(?:e\.g\.|i\.e\.|et\s+al\.|"
     r"(?:etc|vs|cf|fig|eq|no|dr|mr|mrs|ms|prof|inc|ltd|corp|approx|est|min|max|ref|sec|vol|st|jr|sr)\.)"
 )
-_SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])(?:["\')\]”’]*)\s+')
+_SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])(?:["\')\]”’*_`]*)\s+')
+_INLINE_MATH_RE = re.compile(r"(?<!\\)\$[^$\n]+?\$")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _BULLET_ITEM_RE = re.compile(r"^\s*[-*+]\s+(\S.*)$")
 _ORDERED_ITEM_RE = re.compile(r"^\s*\d+[.)]\s+(\S.*)$")
@@ -146,6 +147,7 @@ def _clip_excerpt(text: str, max_len: int = 1200) -> str:
 
 def _count_prose_words(text: str) -> int:
     cleaned = _MD_LINK_RE.sub(r"\1", text)
+    cleaned = _INLINE_MATH_RE.sub("MATH", cleaned)
     return sum(1 for tok in cleaned.split() if _WORD_CHAR_RE.search(tok))
 
 
@@ -400,7 +402,7 @@ def compute_prose_slop(text: str, *, masked_text: str | None = None) -> float:
 
     bold_pseudo = len(find_bold_pseudo_headings(prose))
     bold_bullets = count_bold_bullet_soup(prose)
-    subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
+    subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose_no_code))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
     words_list = re.findall(r'[a-z-]+', prose_no_code.lower())
     buzz_unique = sorted({w for w in words_list if w in BUZZWORD_SET})
@@ -425,7 +427,7 @@ def _compute_s_ai_masked(masked_text: str) -> float:
 
     bold_pseudo = len(find_bold_pseudo_headings(prose))
     bold_bullets = count_bold_bullet_soup(prose)
-    subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
+    subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose_no_code))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
     has_pipe_table = bool(PIPE_TABLE_RE.search(prose))
     has_inline_icons = bool(INLINE_ICON_RE.search(prose_no_code))
@@ -482,7 +484,7 @@ def score_input_signals(text: str) -> dict[str, Any]:
     # 1. Structural & lexical AI signals (S_ai)
     bold_pseudo = len(find_bold_pseudo_headings(prose))
     bold_bullets = count_bold_bullet_soup(prose)
-    subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
+    subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose_no_code))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
     has_pipe_table = bool(PIPE_TABLE_RE.search(prose))
     has_inline_icons = bool(INLINE_ICON_RE.search(prose_no_code))
@@ -750,8 +752,9 @@ def build_unit_suggestions(
                     "single-idea statements for faster scanning."
                 ),
                 "suggested_note": (
-                    f"Split sentences over {LONG_SENTENCE_WORD_LIMIT} words into crisp, direct sentences "
-                    "without dropping any technical constraints or numbers."
+                    f"Break every sentence over {LONG_SENTENCE_WORD_LIMIT} words into two shorter, "
+                    "separate sentences (each strictly <= 26 words, separated by a period) without "
+                    "dropping any technical constraints, identifiers, or numbers."
                 ),
                 "excerpt": ls["excerpt"],
                 "excerpts": list(ls.get("excerpts") or ([ls["excerpt"]] if ls["excerpt"] else [])),
@@ -824,8 +827,8 @@ def build_unit_suggestions(
                 "title": f"Flip {n} passive construction{'s' if n != 1 else ''} to active voice",
                 "detail": f"Found {examples} — name the acting component or caller explicitly.",
                 "suggested_note": (
-                    "Convert passive constructions into active voice naming the component or caller "
-                    "performing each action."
+                    f"Rewrite passive constructions ({', '.join(pv['matches'][:4])}) in active voice, "
+                    "explicitly naming the component or caller performing each action."
                 ),
                 "excerpt": pv["excerpt"],
                 "excerpts": list(pv.get("excerpts") or ([pv["excerpt"]] if pv["excerpt"] else [])),
