@@ -1495,7 +1495,10 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
         self.assertIn("doc-inline-action-bar", html)
         self.assertIn("post-batch-banner", html)
         self.assertIn("Undo batch", html)
-        self.assertIn("Try stronger", html)
+        self.assertIn("Try Full Rewrite", html)
+        self.assertIn("Re-suggest Edit", html)
+        self.assertIn("diff-para-break", html)
+        self.assertIn("btn-accept", html)
         self.assertIn("ready-pill", html)
         self.assertIn("#0038FF", html)
         self.assertIn('<span class="brand-name">readout</span>', html)
@@ -1512,6 +1515,7 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
         self.assertNotIn("Audience defaults", html)
         self.assertNotIn("Crisp Rewrite", html)
         self.assertNotIn("Steady Edit", html)
+        self.assertNotIn("Send to Chat", html)
 
         plugin_bundle = repo_root / "plugins" / "readout" / "assets" / "readout.html"
         if plugin_bundle.is_file():
