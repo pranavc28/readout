@@ -251,7 +251,7 @@ class ReadoutEngine:
                     limits=httpx.Limits(
                         max_connections=32,
                         max_keepalive_connections=16,
-                        keepalive_expiry=30.0,
+                        keepalive_expiry=60.0,
                     ),
                 )
                 self._owns_http_client = True
@@ -448,12 +448,18 @@ class ReadoutEngine:
         api_key: str | None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
+        sel_words = len(masked_selection.split())
+        # Dynamic token budget prevents runaway thinking loops on short passages
+        # while giving ample headroom for multi-paragraph rewrites.
+        sel_max_tokens = min(2048, max(640, int(sel_words * 4.5) + 320))
+        grounding_ctx = f"{surrounding_before}\n{surrounding_after}".strip()
+
         raw_out, _ = self._sample(
             adapter_id,
             prompt,
             temperature=0.2,
             top_p=0.95,
-            max_tokens=4096,
+            max_tokens=sel_max_tokens,
             api_key=api_key,
         )
         cand = strip_context_echo(
@@ -464,13 +470,15 @@ class ReadoutEngine:
         )
 
         if det_retry:
+            retry_max_tokens = min(2560, sel_max_tokens + 384)
+
             def _retry(retry_prompt: str) -> str:
                 r_raw, _ = self._sample(
                     adapter_id,
                     retry_prompt,
                     temperature=0.1,
                     top_p=0.95,
-                    max_tokens=4096,
+                    max_tokens=retry_max_tokens,
                     seed=143,
                     api_key=api_key,
                 )
@@ -488,10 +496,18 @@ class ReadoutEngine:
                 prompt_text=prompt,
                 retry_fn=_retry,
                 build_retry_prompt_fn=build_det_retry_prompt,
+                is_selection=True,
+                grounding_context=grounding_ctx,
             )
             retry_triggered = bool(retry_meta["det_retry_triggered"])
         else:
-            det = check_pair(masked_selection, cand, doc_id=f"selection_{adapter_id}")
+            det = check_pair(
+                masked_selection,
+                cand,
+                doc_id=f"selection_{adapter_id}",
+                is_selection=True,
+                grounding_context=grounding_ctx,
+            )
             if len(cand.split()) == 0:
                 det["pass"] = False
                 det["blockers"].append("empty_output_truncated_in_thinking")

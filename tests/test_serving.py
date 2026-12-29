@@ -1494,6 +1494,9 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
         self.assertIn("doc-inline-sentence-diff", html)
         self.assertIn("doc-inline-action-bar", html)
         self.assertIn("post-batch-banner", html)
+        self.assertIn("batch-progress-panel", html)
+        self.assertIn("stop-batch-apply", html)
+        self.assertIn("doc-after-clean", html)
         self.assertIn("Undo batch", html)
         self.assertIn("Try Full Rewrite", html)
         self.assertIn("Re-suggest Edit", html)
@@ -2384,6 +2387,24 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
                     rc_one = cli_main(["audiences", "med"])
                 self.assertEqual(rc_one, 0)
                 self.assertIn("Medical students & clinical trainees", buf_one.getvalue())
+
+
+    def test_selection_fidelity_skips_false_positive_rfc_blockers(self) -> None:
+        # Prose starting with "Status" (without colon) or echoing a CLI flag from surrounding context
+        # must not trigger false-positive --det-retry blockers on short selections.
+        src = "Status codes are returned when retries fail."
+        cand = "Status codes return when --det-retry fails."
+        det_sel = check_pair(
+            src,
+            cand,
+            is_selection=True,
+            grounding_context="Previous sentence mentions --det-retry behavior.",
+        )
+        self.assertTrue(det_sel["pass"], f"Unexpected selection blockers: {det_sel['blockers']}")
+
+        # Pre-existing status icon in selection should not block when kept
+        det_icon = check_pair("✅ Ready to ship.", "✅ Ready to launch.", is_selection=True)
+        self.assertTrue(det_icon["pass"], f"Unexpected icon blockers: {det_icon['blockers']}")
 
 
 if __name__ == "__main__":

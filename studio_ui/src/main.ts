@@ -150,7 +150,7 @@ interface ReadoutState {
   acceptedSuggestionIds: Set<string>;
   noOpSuggestionIds: Set<string>;
   applyingBatch: boolean;
-  batchProgress: { done: number; total: number } | null;
+  batchProgress: { done: number; total: number; applied: number } | null;
   flashedSuggestionSecIdx: number | null;
   flashedSuggestionHeading: string | null;
   flashedSuggestionId: string | null;
@@ -172,6 +172,8 @@ interface ReadoutState {
     editedPassages: number;
     remainingAfter: number | null;
     dismissed: boolean;
+    stopped?: boolean;
+    totalPlanned?: number;
   } | null;
   expandedExcerptIds: Set<string>;
   showDocInlineChanges: boolean;
@@ -506,9 +508,14 @@ class ReadoutApp {
   private flashTimer: ReturnType<typeof setTimeout> | null = null;
   private recentlyAcceptedTimer: ReturnType<typeof setTimeout> | null = null;
   private inspectRequestSeq = 0;
+  private selectionPolishSeq = 0;
+  private batchRunSeq = 0;
+  private batchStopRequested = false;
+  private batchStopResolver: (() => void) | null = null;
+  private batchAbortController: AbortController | null = null;
   private prefetchCache = new Map<string, { selectionText: string; result: PolishSelectionResult }>();
   private prefetchGeneration = 0;
-  private prefetchInFlight = new Set<string>();
+  private prefetchInFlight = new Map<string, Promise<PolishSelectionResult | null>>();
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -916,6 +923,7 @@ class ReadoutApp {
       }
       this.parsed = parseMarkdownDocument(next);
       this.state.selection = null;
+      this.state.docResult = null;
       this.state.floatingPill = null;
       this.renderFloatingPill();
       if (this.state.viewMode === "split") {
@@ -1109,6 +1117,14 @@ class ReadoutApp {
         return;
       }
 
+      if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "p") {
+        if (this.state.markdown.trim()) {
+          ev.preventDefault();
+          void this.runPolishFullDocument();
+        }
+        return;
+      }
+
       if (ev.metaKey || ev.ctrlKey || ev.altKey) {
         return;
       }
@@ -1170,6 +1186,7 @@ class ReadoutApp {
           if (lowerKey === "d") {
             ev.preventDefault();
             this.state.docResultView = this.state.docResultView === "diff" ? "clean" : "diff";
+            this.renderCanvasPaper();
             this.renderInspector();
             return;
           }
@@ -1625,11 +1642,13 @@ class ReadoutApp {
         category,
       });
       this.applyVoiceProfileState(updated);
+      this.state.voiceSaving = false;
       this.renderToolbar();
       this.renderInspector();
       return true;
     } catch (err) {
       this.state.voiceError = err instanceof Error ? err.message : String(err);
+      this.state.voiceSaving = false;
       this.showToast(`Could not save to voice.md: ${this.state.voiceError}`);
       if (this.state.inspectorTab === "voice") {
         this.renderInspector();
@@ -1673,6 +1692,7 @@ class ReadoutApp {
       this.showToast(`Could not update audience: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.state.voiceSaving = false;
+      this.renderToolbar();
       this.renderInspector();
     }
   }
@@ -2135,6 +2155,38 @@ class ReadoutApp {
     }
   }
 
+  private chooseInitialAdapterForSuggestion(
+    s: Pick<TighteningSuggestion, "kind" | "title" | "detail" | "suggested_note" | "severity">,
+    selectionText: string,
+  ): SelectionPolishMode {
+    const guidance = `${s.title || ""} ${s.detail || ""} ${s.suggested_note || ""}`;
+    const asksParaSplit =
+      s.kind === "dense_paragraphs" ||
+      /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(guidance);
+    if (
+      asksParaSplit ||
+      s.kind === "slop" ||
+      s.kind === "bullet_heavy" ||
+      (countWords(selectionText) >= 120 && s.severity === "high")
+    ) {
+      return "ai_deslop";
+    }
+    return "v3_champion";
+  }
+
+  private requestStopBatch(): void {
+    if (!this.state.applyingBatch || this.batchStopRequested) return;
+    this.batchStopRequested = true;
+    try {
+      this.batchAbortController?.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    const resolve = this.batchStopResolver;
+    this.batchStopResolver = null;
+    resolve?.();
+  }
+
   private async runApplySuggestionsBatch(targets: EnrichedSuggestion[]): Promise<void> {
     if (
       targets.length === 0 ||
@@ -2148,6 +2200,9 @@ class ReadoutApp {
     const md = this.state.markdown;
     if (!md.trim()) return;
 
+    // Pause background prefetch immediately so batch gets exclusive transport bandwidth
+    this.prefetchGeneration += 1;
+
     // Group targets onto non-overlapping surgical Markdown spans so overlapping suggestions merge cleanly
     interface BatchTarget {
       startOffset: number;
@@ -2156,14 +2211,8 @@ class ReadoutApp {
       granularity: SelectionGranularity;
       notes: string[];
       suggestionIds: string[];
-      needsStrongRewrite: boolean;
+      initialMode: SelectionPolishMode;
     }
-
-    const STRONG_REWRITE_KINDS = new Set([
-      "slop",
-      "dense_paragraphs",
-      "bullet_heavy",
-    ]);
 
     const rawTargets: BatchTarget[] = [];
     for (const s of targets) {
@@ -2171,10 +2220,7 @@ class ReadoutApp {
       if (!surgical) continue;
       const { sel } = surgical;
       const note = (s.suggested_note || s.title).trim();
-      const selWords = countWords(sel.text);
-      const needsStrong =
-        s.kind === "bullet_heavy" ||
-        (selWords >= 120 && (s.severity === "high" || STRONG_REWRITE_KINDS.has(s.kind)));
+      const initialMode = this.chooseInitialAdapterForSuggestion(s, sel.text);
       rawTargets.push({
         startOffset: sel.startOffset,
         endOffset: sel.endOffset,
@@ -2182,7 +2228,7 @@ class ReadoutApp {
         granularity: sel.granularity,
         notes: note ? [note] : [],
         suggestionIds: [s.id],
-        needsStrongRewrite: needsStrong,
+        initialMode,
       });
     }
 
@@ -2201,17 +2247,28 @@ class ReadoutApp {
           if (!prev.notes.includes(n)) prev.notes.push(n);
         }
         prev.suggestionIds.push(...item.suggestionIds);
-        prev.needsStrongRewrite = prev.needsStrongRewrite || item.needsStrongRewrite;
+        if (item.initialMode === "ai_deslop") {
+          prev.initialMode = "ai_deslop";
+        }
       } else {
         merged.push({ ...item, notes: [...item.notes], suggestionIds: [...item.suggestionIds] });
       }
     }
 
+    const runSeq = ++this.batchRunSeq;
+    this.batchStopRequested = false;
+    this.batchAbortController = new AbortController();
+    const abortSignal = this.batchAbortController.signal;
+    const stopPromise = new Promise<void>((resolve) => {
+      this.batchStopResolver = resolve;
+    });
+
     this.clearHoverSpotlight();
     this.state.hoveredSuggestionId = null;
     this.state.applyingBatch = true;
-    this.state.batchProgress = { done: 0, total: merged.length };
+    this.state.batchProgress = { done: 0, total: merged.length, applied: 0 };
     this.state.errorBanner = null;
+    this.startElapsedTimer();
     this.renderToolbar();
     this.renderInspector();
 
@@ -2225,52 +2282,86 @@ class ReadoutApp {
     const noOpIds: string[] = [];
     let failedCount = 0;
 
-    try {
-      const concurrency = 3;
-      for (let i = 0; i < merged.length; i += concurrency) {
-        const slice = merged.slice(i, i + concurrency);
-        await Promise.all(
-          slice.map(async (item) => {
-            const sel = createActiveSelection(md, item.startOffset, item.endOffset, {
-              granularity: item.granularity,
-              label: item.label,
-            });
-            if (!sel) {
-              if (this.state.batchProgress) {
-                this.state.batchProgress = {
-                  done: this.state.batchProgress.done + 1,
-                  total: this.state.batchProgress.total,
-                };
-              }
-              return;
-            }
-            try {
-              const targetMode: SelectionPolishMode = item.needsStrongRewrite ? "ai_deslop" : "v3_champion";
-              let res = await this.bridge.polishSelection({
-                selection: sel.text,
-                surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
-                surrounding_after: this.state.includeContext ? sel.surroundingAfter : "",
-                doc_title: this.state.title,
-                user_guidance: item.notes.join(" "),
-                taste_presets: Array.from(this.state.selectedPresets),
-                audience: this.state.audience,
-                mode: targetMode,
-                det_retry: true,
-                use_voice_profile: this.state.useVoiceProfile,
-                remember_preference: false,
-              });
-              let winnerKey: AdapterId =
-                res.auto_winner === "v3_champion" ? "v3_champion" : "ai_deslop";
-              let cand =
-                res.candidates[winnerKey] ??
-                res.candidates.ai_deslop ??
-                res.candidates.v3_champion;
+    const refreshBatchProgressUi = () => {
+      const prevScroll = this.inspectorScrollEl.scrollTop;
+      this.renderInspector();
+      this.inspectorScrollEl.scrollTop = prevScroll;
+    };
 
-              if (
-                targetMode === "v3_champion" &&
-                (!cand || !this.hasMeaningfulChange(sel.text, cand.markdown))
-              ) {
-                const stronger = await this.bridge.polishSelection({
+    try {
+      let nextIndex = 0;
+      const workerCount = Math.min(3, merged.length);
+
+      const runWorker = async () => {
+        while (
+          !this.batchStopRequested &&
+          runSeq === this.batchRunSeq &&
+          nextIndex < merged.length
+        ) {
+          const item = merged[nextIndex++];
+          const sel = createActiveSelection(md, item.startOffset, item.endOffset, {
+            granularity: item.granularity,
+            label: item.label,
+          });
+          if (!sel) {
+            if (!this.batchStopRequested && runSeq === this.batchRunSeq && this.state.batchProgress) {
+              this.state.batchProgress = {
+                ...this.state.batchProgress,
+                done: this.state.batchProgress.done + 1,
+              };
+              refreshBatchProgressUi();
+            }
+            continue;
+          }
+
+          try {
+            // Instant 0 ms reuse if already prefetched for single-suggestion target
+            let res: PolishSelectionResult | null = null;
+            if (item.suggestionIds.length === 1) {
+              res = this.getPrefetchedResult(item.suggestionIds[0], sel.text);
+            }
+
+            if (!res) {
+              res = await this.bridge.polishSelection(
+                {
+                  selection: sel.text,
+                  surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
+                  surrounding_after: this.state.includeContext ? sel.surroundingAfter : "",
+                  doc_title: this.state.title,
+                  user_guidance: item.notes.join(" "),
+                  taste_presets: Array.from(this.state.selectedPresets),
+                  audience: this.state.audience,
+                  mode: item.initialMode,
+                  det_retry: true,
+                  use_voice_profile: this.state.useVoiceProfile,
+                  remember_preference: false,
+                },
+                abortSignal,
+              );
+            }
+
+            if (this.batchStopRequested || runSeq !== this.batchRunSeq) return;
+
+            let winnerKey: AdapterId =
+              res.auto_winner === "v3_champion"
+                ? "v3_champion"
+                : res.auto_winner === "ai_deslop"
+                  ? "ai_deslop"
+                  : item.initialMode === "ai_deslop"
+                    ? "ai_deslop"
+                    : "v3_champion";
+            let cand =
+              res.candidates[winnerKey] ??
+              res.candidates.ai_deslop ??
+              res.candidates.v3_champion;
+
+            if (
+              item.initialMode === "v3_champion" &&
+              !res.candidates.ai_deslop &&
+              (!cand || !this.hasMeaningfulChange(sel.text, cand.markdown))
+            ) {
+              const stronger = await this.bridge.polishSelection(
+                {
                   selection: sel.text,
                   surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
                   surrounding_after: this.state.includeContext ? sel.surroundingAfter : "",
@@ -2282,42 +2373,55 @@ class ReadoutApp {
                   det_retry: true,
                   use_voice_profile: this.state.useVoiceProfile,
                   remember_preference: false,
-                });
-                if (stronger.candidates.ai_deslop) {
-                  res = stronger;
-                  winnerKey = "ai_deslop";
-                  cand = stronger.candidates.ai_deslop;
-                }
-              }
-
-              if (cand && this.hasMeaningfulChange(sel.text, cand.markdown)) {
-                replacements.push({
-                  startOffset: item.startOffset,
-                  endOffset: item.endOffset,
-                  replacement: cand.markdown,
-                  suggestionIds: item.suggestionIds,
-                  adapter: winnerKey,
-                });
-              } else {
-                noOpIds.push(...item.suggestionIds);
-              }
-            } catch {
-              failedCount += 1;
-            } finally {
-              if (this.state.batchProgress) {
-                this.state.batchProgress = {
-                  done: this.state.batchProgress.done + 1,
-                  total: this.state.batchProgress.total,
-                };
-                this.renderInspector();
+                },
+                abortSignal,
+              );
+              if (this.batchStopRequested || runSeq !== this.batchRunSeq) return;
+              if (stronger.candidates.ai_deslop) {
+                res = stronger;
+                winnerKey = "ai_deslop";
+                cand = stronger.candidates.ai_deslop;
               }
             }
-          }),
-        );
-      }
 
-      if (noOpIds.length > 0) {
-        for (const sid of noOpIds) {
+            if (this.batchStopRequested || runSeq !== this.batchRunSeq) return;
+
+            if (cand && this.hasMeaningfulChange(sel.text, cand.markdown)) {
+              replacements.push({
+                startOffset: item.startOffset,
+                endOffset: item.endOffset,
+                replacement: cand.markdown,
+                suggestionIds: item.suggestionIds,
+                adapter: winnerKey,
+              });
+            } else {
+              noOpIds.push(...item.suggestionIds);
+            }
+          } catch {
+            if (this.batchStopRequested || runSeq !== this.batchRunSeq) return;
+            failedCount += 1;
+          } finally {
+            if (!this.batchStopRequested && runSeq === this.batchRunSeq && this.state.batchProgress) {
+              this.state.batchProgress = {
+                done: this.state.batchProgress.done + 1,
+                total: this.state.batchProgress.total,
+                applied: replacements.length,
+              };
+              refreshBatchProgressUi();
+            }
+          }
+        }
+      };
+
+      const workers = Array.from({ length: workerCount }, () => runWorker());
+      await Promise.race([Promise.all(workers), stopPromise]);
+
+      const wasStopped = this.batchStopRequested;
+      const completedReplacements = [...replacements];
+      const completedNoOps = [...noOpIds];
+
+      if (completedNoOps.length > 0) {
+        for (const sid of completedNoOps) {
           this.state.noOpSuggestionIds.add(sid);
           this.state.deselectedSuggestionIds.delete(sid);
         }
@@ -2326,19 +2430,21 @@ class ReadoutApp {
         );
       }
 
-      if (replacements.length === 0) {
-        if (noOpIds.length > 0) {
+      if (completedReplacements.length === 0) {
+        if (completedNoOps.length > 0) {
           this.renderReadoutBar();
           this.renderCanvasPaper();
           this.renderInspector();
           this.renderMobileTabs();
         }
         this.showToast(
-          failedCount > 0
-            ? "Could not apply suggestions — check your API key or connection in Settings"
-            : noOpIds.length > 0
-              ? `Removed ${noOpIds.length} no-change suggestion${noOpIds.length === 1 ? "" : "s"} — passages already clean`
-              : "Selected passages already look clean — no changes needed",
+          wasStopped
+            ? "Stopped tightening — no passages modified yet"
+            : failedCount > 0
+              ? "Could not apply suggestions — check your API key or connection in Settings"
+              : completedNoOps.length > 0
+                ? `Removed ${completedNoOps.length} no-change suggestion${completedNoOps.length === 1 ? "" : "s"} — passages already clean`
+                : "Selected passages already look clean — no changes needed",
         );
         return;
       }
@@ -2350,14 +2456,16 @@ class ReadoutApp {
       }
 
       this.pushUndo(
-        `Before applying ${replacements.length} suggestion${replacements.length === 1 ? "" : "s"}`,
+        wasStopped
+          ? `Before applying ${completedReplacements.length} passage${completedReplacements.length === 1 ? "" : "s"} (stopped early)`
+          : `Before applying ${completedReplacements.length} suggestion${completedReplacements.length === 1 ? "" : "s"}`,
       );
 
-      // Splice bottom-to-top so earlier character offsets remain byte-exact
-      replacements.sort((a, b) => b.startOffset - a.startOffset);
+      // Splice bottom-to-top so earlier character offsets remain byte-exact even for partial subsets
+      completedReplacements.sort((a, b) => b.startOffset - a.startOffset);
       let nextMd = md;
       const appliedIds = new Set<string>();
-      for (const rep of replacements) {
+      for (const rep of completedReplacements) {
         nextMd = spliceMarkdown(nextMd, rep.startOffset, rep.endOffset, rep.replacement).markdown;
         for (const sid of rep.suggestionIds) {
           appliedIds.add(sid);
@@ -2376,11 +2484,12 @@ class ReadoutApp {
         (s) => !appliedIds.has(s.id),
       );
       for (const sid of appliedIds) {
+        this.state.acceptedSuggestionIds.add(sid);
         this.state.deselectedSuggestionIds.delete(sid);
       }
 
-      this.state.sessionStats.editsAccepted += replacements.length;
-      for (const rep of replacements) {
+      this.state.sessionStats.editsAccepted += completedReplacements.length;
+      for (const rep of completedReplacements) {
         if (rep.adapter === "ai_deslop") {
           this.state.sessionStats.crispPicks += 1;
         } else {
@@ -2390,21 +2499,31 @@ class ReadoutApp {
 
       this.state.lastBatchSummary = {
         appliedSuggestions: appliedIds.size,
-        editedPassages: replacements.length,
+        editedPassages: completedReplacements.length,
         remainingAfter: null,
         dismissed: false,
+        stopped: wasStopped,
+        totalPlanned: merged.length,
       };
 
       this.renderAll();
       void this.runInspectNow();
+      void this.saveDraftQuietly();
 
-      const skipNote = failedCount > 0 ? ` (${failedCount} skipped)` : "";
+      const skipNote = !wasStopped && failedCount > 0 ? ` (${failedCount} skipped)` : "";
       this.showToast(
-        `Applied ${appliedIds.size} suggestion${appliedIds.size === 1 ? "" : "s"} across ${replacements.length} passage${replacements.length === 1 ? "" : "s"}${skipNote} — ⌘Z to Undo`,
+        wasStopped
+          ? `Stopped — kept ${appliedIds.size} finished suggestion${appliedIds.size === 1 ? "" : "s"} across ${completedReplacements.length} passage${completedReplacements.length === 1 ? "" : "s"}`
+          : `Applied ${appliedIds.size} suggestion${appliedIds.size === 1 ? "" : "s"} across ${completedReplacements.length} passage${completedReplacements.length === 1 ? "" : "s"}${skipNote}`,
+        { undoable: true, durationMs: 6500 },
       );
     } finally {
+      this.stopElapsedTimer();
       this.state.applyingBatch = false;
       this.state.batchProgress = null;
+      this.batchStopRequested = false;
+      this.batchStopResolver = null;
+      this.batchAbortController = null;
       this.renderToolbar();
       this.renderInspector();
     }
@@ -2757,7 +2876,14 @@ class ReadoutApp {
 
   private schedulePrefetchTopSuggestions(): void {
     const md = this.state.markdown;
-    if (!md.trim() || this.state.polishingDoc || this.state.applyingBatch) return;
+    if (
+      !md.trim() ||
+      this.state.polishingDoc ||
+      this.state.polishingSelection ||
+      this.state.applyingBatch
+    ) {
+      return;
+    }
     if (this.state.status && this.state.status.has_api_key === false) return;
 
     const gen = ++this.prefetchGeneration;
@@ -2767,107 +2893,122 @@ class ReadoutApp {
         if (sevDiff !== 0) return sevDiff;
         return Boolean(a.isAgent) === Boolean(b.isAgent) ? 0 : a.isAgent ? -1 : 1;
       })
-      .slice(0, 4);
+      .slice(0, 3);
 
     if (candidates.length === 0) return;
 
     const runQueue = async () => {
-      const concurrency = 2;
-      for (let i = 0; i < candidates.length; i += concurrency) {
-        if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
-        if (i > 0) {
-          await new Promise((r) => setTimeout(r, 250));
-          if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+      // Short idle breather before background prefetch starts so initial load stays snappy
+      await new Promise((r) => setTimeout(r, 600));
+      for (let i = 0; i < candidates.length; i++) {
+        if (
+          gen !== this.prefetchGeneration ||
+          this.state.markdown !== md ||
+          this.state.applyingBatch ||
+          this.state.polishingDoc ||
+          this.state.polishingSelection
+        ) {
+          return;
         }
-        const slice = candidates.slice(i, i + concurrency);
-        await Promise.all(
-          slice.map(async (s) => {
-            if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
-            const key = this.computePrefetchKey(s.id);
-            if (this.prefetchCache.has(key) || this.prefetchInFlight.has(key)) return;
-            const surgical = this.findSurgicalSelectionForSuggestion(s);
-            if (!surgical) return;
-            const { sel } = surgical;
-            this.prefetchInFlight.add(key);
-            try {
-              let res = await this.bridge.polishSelection({
+        const s = candidates[i];
+        const key = this.computePrefetchKey(s.id);
+        if (this.prefetchCache.has(key) || this.prefetchInFlight.has(key)) continue;
+        const surgical = this.findSurgicalSelectionForSuggestion(s);
+        if (!surgical) continue;
+        const { sel } = surgical;
+        const initialMode = this.chooseInitialAdapterForSuggestion(s, sel.text);
+
+        const taskPromise: Promise<PolishSelectionResult | null> = (async () => {
+          try {
+            let res = await this.bridge.polishSelection({
+              selection: sel.text,
+              surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
+              surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
+              doc_title: this.state.title,
+              user_guidance: (s.suggested_note || s.title).trim() || undefined,
+              audience: this.state.audience,
+              mode: initialMode,
+              det_retry: true,
+              use_voice_profile: this.state.useVoiceProfile,
+              remember_preference: false,
+            });
+            if (this.state.markdown !== md) return null;
+
+            const primaryCand = res.candidates[initialMode === "ai_deslop" ? "ai_deslop" : "v3_champion"];
+            const primaryHasDiff = Boolean(
+              primaryCand && this.hasMeaningfulChange(sel.text, primaryCand.markdown),
+            );
+            const guidanceText = `${s.title} ${s.detail} ${s.suggested_note || ""}`;
+            const asksParaSplit =
+              s.kind === "dense_paragraphs" ||
+              /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(
+                guidanceText,
+              );
+            const srcParas = sel.text.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
+            const primaryParas = primaryCand
+              ? primaryCand.markdown.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length
+              : srcParas;
+            const missedParaSplit = asksParaSplit && srcParas === 1 && primaryParas <= 1;
+
+            if (initialMode === "v3_champion" && (!primaryHasDiff || missedParaSplit)) {
+              const stronger = await this.bridge.polishSelection({
                 selection: sel.text,
                 surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
                 surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
                 doc_title: this.state.title,
                 user_guidance: (s.suggested_note || s.title).trim() || undefined,
                 audience: this.state.audience,
-                mode: "v3_champion",
+                mode: "ai_deslop",
                 det_retry: true,
                 use_voice_profile: this.state.useVoiceProfile,
                 remember_preference: false,
               });
-              if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
-
-              const v3Cand = res.candidates.v3_champion;
-              const v3HasDiff = Boolean(v3Cand && this.hasMeaningfulChange(sel.text, v3Cand.markdown));
-              const guidanceText = `${s.title} ${s.detail} ${s.suggested_note || ""}`;
-              const asksParaSplit =
-                s.kind === "dense_paragraphs" ||
-                /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(
-                  guidanceText,
-                );
-              const srcParas = sel.text.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
-              const v3Paras = v3Cand
-                ? v3Cand.markdown.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length
-                : srcParas;
-              const v3MissedParaSplit = asksParaSplit && srcParas === 1 && v3Paras <= 1;
-
-              if (!v3HasDiff || v3MissedParaSplit) {
-                const stronger = await this.bridge.polishSelection({
-                  selection: sel.text,
-                  surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
-                  surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
-                  doc_title: this.state.title,
-                  user_guidance: (s.suggested_note || s.title).trim() || undefined,
-                  audience: this.state.audience,
-                  mode: "ai_deslop",
-                  det_retry: true,
-                  use_voice_profile: this.state.useVoiceProfile,
-                  remember_preference: false,
-                });
-                if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
-                const aiCand = stronger.candidates.ai_deslop;
-                const aiHasDiff = Boolean(aiCand && this.hasMeaningfulChange(sel.text, aiCand.markdown));
-                if (!aiHasDiff && !v3HasDiff) {
-                  // Confirmed zero-change suggestion across both takes — remove from list
-                  this.removeNoOpSuggestion(s.id, false);
-                  return;
-                }
-                if (aiCand) {
-                  const aiParas = aiCand.markdown
-                    .replace(/\r\n/g, "\n")
-                    .trim()
-                    .split(/\n\s*\n/).length;
-                  const preferAi = aiHasDiff && (!v3HasDiff || (v3MissedParaSplit && aiParas > srcParas));
-                  res = {
-                    ...res,
-                    mode: "best_of_2",
-                    auto_winner: preferAi ? "ai_deslop" : (res.auto_winner ?? "v3_champion"),
-                    candidates: {
-                      ...res.candidates,
-                      ai_deslop: aiCand,
-                    },
-                  };
-                }
+              if (this.state.markdown !== md) return null;
+              const aiCand = stronger.candidates.ai_deslop;
+              const aiHasDiff = Boolean(aiCand && this.hasMeaningfulChange(sel.text, aiCand.markdown));
+              if (!aiHasDiff && !primaryHasDiff) {
+                this.removeNoOpSuggestion(s.id, false);
+                return null;
               }
-
-              this.prefetchCache.set(key, { selectionText: sel.text, result: res });
-              if (this.state.inspectorTab === "refine" && !this.state.selection) {
-                this.renderSuggestionsInspector();
+              if (aiCand) {
+                const aiParas = aiCand.markdown
+                  .replace(/\r\n/g, "\n")
+                  .trim()
+                  .split(/\n\s*\n/).length;
+                const preferAi = aiHasDiff && (!primaryHasDiff || (missedParaSplit && aiParas > srcParas));
+                res = {
+                  ...res,
+                  mode: "best_of_2",
+                  auto_winner: preferAi ? "ai_deslop" : (res.auto_winner ?? "v3_champion"),
+                  candidates: {
+                    ...res.candidates,
+                    ai_deslop: aiCand,
+                  },
+                };
               }
-            } catch {
-              // Silent background prefetch — never interrupt editing
-            } finally {
-              this.prefetchInFlight.delete(key);
+            } else if (initialMode === "ai_deslop" && !primaryHasDiff) {
+              this.removeNoOpSuggestion(s.id, false);
+              return null;
             }
-          }),
-        );
+
+            this.prefetchCache.set(key, { selectionText: sel.text, result: res });
+            if (this.state.inspectorTab === "refine" && !this.state.selection) {
+              this.renderSuggestionsInspector();
+            }
+            return res;
+          } catch {
+            // Silent background prefetch — never interrupt editing
+            return null;
+          } finally {
+            this.prefetchInFlight.delete(key);
+          }
+        })();
+
+        this.prefetchInFlight.set(key, taskPromise);
+        await taskPromise;
+        if (i + 1 < candidates.length) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
       }
     };
 
@@ -2876,7 +3017,7 @@ class ReadoutApp {
 
   private highlightAndTightenSuggestion(s: TighteningSuggestion): void {
     const md = this.state.markdown;
-    if (!md.trim()) return;
+    if (!md.trim() || this.state.applyingBatch || this.state.polishingDoc) return;
 
     if (this.state.scorecardOpen) {
       this.state.scorecardOpen = false;
@@ -2953,9 +3094,70 @@ class ReadoutApp {
       this.inspectorScrollEl.scrollTop = 0;
     });
 
-    // 0 ms instant if prefetched with a real diff; otherwise run Inkling immediately!
+    // 0 ms instant if prefetched with a real diff; coalesce with in-flight prefetch if running;
+    // otherwise pick the optimal Inkling adapter on the first call!
     if (!cached) {
-      void this.runPolishSelection("v3_champion");
+      const prefetchKey = this.computePrefetchKey(s.id);
+      const inFlight = this.prefetchInFlight.get(prefetchKey);
+      const chosenMode = this.chooseInitialAdapterForSuggestion(s, sel.text);
+      if (inFlight) {
+        void this.joinInFlightPrefetchOrRun(inFlight, sel.text, chosenMode);
+      } else {
+        void this.runPolishSelection(chosenMode);
+      }
+    }
+  }
+
+  private async joinInFlightPrefetchOrRun(
+    inFlight: Promise<PolishSelectionResult | null>,
+    selectionSnapshotText: string,
+    fallbackMode: SelectionPolishMode,
+  ): Promise<void> {
+    const reqSeq = ++this.selectionPolishSeq;
+    this.prefetchGeneration += 1;
+    this.state.polishingSelection = true;
+    this.startElapsedTimer();
+    this.renderToolbar();
+    this.renderCanvasPaper();
+    this.renderInspector();
+
+    try {
+      const res = await inFlight;
+      if (reqSeq !== this.selectionPolishSeq || this.state.selection?.text !== selectionSnapshotText) {
+        return;
+      }
+      if (res) {
+        const cand =
+          res.candidates[res.auto_winner ?? "v3_champion"] ??
+          res.candidates.v3_champion ??
+          res.candidates.ai_deslop;
+        if (cand && this.hasMeaningfulChange(selectionSnapshotText, cand.markdown)) {
+          this.state.selectionResult = res;
+          this.state.narrowActiveCandidate =
+            res.auto_winner ?? (res.candidates.v3_champion ? "v3_champion" : "ai_deslop");
+          this.updateWorkspaceWidthClass();
+          return;
+        }
+      }
+      // If the joined prefetch returned null (e.g. removed as no-op or failed), fall back cleanly
+      if (this.state.activeSuggestionId && this.state.noOpSuggestionIds.has(this.state.activeSuggestionId)) {
+        this.state.selection = null;
+        this.state.selectionResult = null;
+        return;
+      }
+      this.state.polishingSelection = false;
+      this.stopElapsedTimer();
+      await this.runPolishSelection(fallbackMode);
+    } finally {
+      if (reqSeq === this.selectionPolishSeq) {
+        this.state.polishingSelection = false;
+        this.stopElapsedTimer();
+        this.renderToolbar();
+        this.renderReadoutBar();
+        this.renderCanvasPaper();
+        this.renderInspector();
+        this.renderMobileTabs();
+      }
     }
   }
 
@@ -2987,6 +3189,7 @@ class ReadoutApp {
     this.state.selectionResult = null;
     this.state.floatingPill = null;
     this.state.recentlyAccepted = null;
+    this.state.lastBatchSummary = null;
     this.state.acceptedSuggestionIds.clear();
     this.state.noOpSuggestionIds.clear();
     if (this.recentlyAcceptedTimer !== null) {
@@ -3288,7 +3491,9 @@ class ReadoutApp {
 
   private async runPolishSelection(overrideMode?: SelectionPolishMode): Promise<void> {
     const sel = this.state.selection;
-    if (!sel || this.state.polishingSelection || this.state.polishingDoc) return;
+    if (!sel || this.state.polishingSelection || this.state.polishingDoc || this.state.applyingBatch) {
+      return;
+    }
 
     const customNote = this.state.userGuidance.trim();
     const effectiveGuidance = customNote || this.state.activeSuggestionGuidance.trim();
@@ -3297,8 +3502,21 @@ class ReadoutApp {
       this.state.saveNoteToVoice = false;
     }
 
-    const activeMode: SelectionPolishMode = overrideMode ?? this.state.selectionMode ?? "v3_champion";
+    // If user clicked Suggest Rewrite from Markdown-only view, switch to Split so the inline diff & Accept bar are visible!
+    if (this.state.viewMode === "markdown") {
+      this.state.viewMode = "split";
+      this.renderCanvasLayout();
+    }
+
+    const asksParaSplitGuidance =
+      /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(
+        effectiveGuidance,
+      );
+    const activeMode: SelectionPolishMode =
+      overrideMode ??
+      (asksParaSplitGuidance ? "ai_deslop" : (this.state.selectionMode ?? "v3_champion"));
     const selectionSnapshotText = sel.text;
+    const reqSeq = ++this.selectionPolishSeq;
 
     // Pause background prefetch so interactive user rewrites never contend over HTTP/2
     this.prefetchGeneration += 1;
@@ -3331,8 +3549,8 @@ class ReadoutApp {
         remember_preference: shouldRemember,
       });
 
-      // Guard if user dismissed or switched selection while request was in flight
-      if (this.state.selection?.text !== selectionSnapshotText) return;
+      // Guard if user dismissed, cancelled, or switched selection while request was in flight
+      if (reqSeq !== this.selectionPolishSeq || this.state.selection?.text !== selectionSnapshotText) return;
 
       // Auto-escalate to Full Rewrite (ai_deslop) if Light Edit returned no meaningful change
       // OR if the guidance asked to split a dense paragraph and Light Edit kept it as 1 paragraph.
@@ -3370,7 +3588,7 @@ class ReadoutApp {
             use_voice_profile: this.state.useVoiceProfile,
             remember_preference: false,
           });
-          if (this.state.selection?.text !== selectionSnapshotText) return;
+          if (reqSeq !== this.selectionPolishSeq || this.state.selection?.text !== selectionSnapshotText) return;
           if (stronger.candidates.ai_deslop) {
             result = {
               ...result,
@@ -3420,15 +3638,19 @@ class ReadoutApp {
         this.showToast("Saved note to My Voice");
       }
     } catch (err) {
-      this.state.errorBanner = this.formatRequestError(err);
+      if (reqSeq === this.selectionPolishSeq) {
+        this.state.errorBanner = this.formatRequestError(err);
+      }
     } finally {
-      this.state.polishingSelection = false;
-      this.stopElapsedTimer();
-      this.renderToolbar();
-      this.renderReadoutBar();
-      this.renderCanvasPaper();
-      this.renderInspector();
-      this.renderMobileTabs();
+      if (reqSeq === this.selectionPolishSeq) {
+        this.state.polishingSelection = false;
+        this.stopElapsedTimer();
+        this.renderToolbar();
+        this.renderReadoutBar();
+        this.renderCanvasPaper();
+        this.renderInspector();
+        this.renderMobileTabs();
+      }
     }
   }
 
@@ -3447,8 +3669,17 @@ class ReadoutApp {
   private async runTryStrongerRewrite(): Promise<void> {
     const sel = this.state.selection;
     const existing = this.state.selectionResult;
-    if (!sel || !existing || this.state.polishingSelection || this.state.polishingDoc) return;
+    if (
+      !sel ||
+      !existing ||
+      this.state.polishingSelection ||
+      this.state.polishingDoc ||
+      this.state.applyingBatch
+    ) {
+      return;
+    }
 
+    const reqSeq = ++this.selectionPolishSeq;
     this.prefetchGeneration += 1;
     const effectiveGuidance =
       this.state.userGuidance.trim() || this.state.activeSuggestionGuidance.trim();
@@ -3472,7 +3703,7 @@ class ReadoutApp {
         use_voice_profile: this.state.useVoiceProfile,
         remember_preference: false,
       });
-      if (this.state.selection?.text !== selectionSnapshotText) return;
+      if (reqSeq !== this.selectionPolishSeq || this.state.selection?.text !== selectionSnapshotText) return;
       const merged: PolishSelectionResult = {
         ...existing,
         mode: "best_of_2",
@@ -3500,17 +3731,28 @@ class ReadoutApp {
         this.state.narrowActiveCandidate = "ai_deslop";
       }
     } catch (err) {
-      this.state.errorBanner = this.formatRequestError(err);
+      if (reqSeq === this.selectionPolishSeq) {
+        this.state.errorBanner = this.formatRequestError(err);
+      }
     } finally {
-      this.state.polishingSelection = false;
-      this.stopElapsedTimer();
-      this.renderCanvasPaper();
-      this.renderInspector();
+      if (reqSeq === this.selectionPolishSeq) {
+        this.state.polishingSelection = false;
+        this.stopElapsedTimer();
+        this.renderCanvasPaper();
+        this.renderInspector();
+      }
     }
   }
 
   private async runPolishFullDocument(): Promise<void> {
-    if (!this.state.markdown.trim() || this.state.polishingDoc || this.state.polishingSelection) return;
+    if (
+      !this.state.markdown.trim() ||
+      this.state.polishingDoc ||
+      this.state.polishingSelection ||
+      this.state.applyingBatch
+    ) {
+      return;
+    }
 
     const trimmedNote = this.state.userGuidance.trim();
     const shouldRemember = this.state.saveNoteToVoice && Boolean(trimmedNote);
@@ -3602,7 +3844,10 @@ class ReadoutApp {
     this.parsed = parseMarkdownDocument(spliced.markdown);
     this.markdownEditorEl.value = spliced.markdown;
     this.emptyCanvasTextareaEl.value = spliced.markdown;
-    this.state.title = extractDocTitle(spliced.markdown);
+    const nextExtractedTitle = extractDocTitle(spliced.markdown);
+    if (nextExtractedTitle !== "Untitled Document") {
+      this.state.title = nextExtractedTitle;
+    }
 
     this.state.sessionStats.editsAccepted += 1;
     if (adapter === "ai_deslop") {
@@ -3711,7 +3956,10 @@ class ReadoutApp {
     }
 
     this.state.markdown = finalMarkdown;
-    this.state.title = extractDocTitle(finalMarkdown);
+    const nextDocTitle = extractDocTitle(finalMarkdown);
+    if (nextDocTitle !== "Untitled Document") {
+      this.state.title = nextDocTitle;
+    }
     this.parsed = parseMarkdownDocument(finalMarkdown);
     this.markdownEditorEl.value = finalMarkdown;
     this.emptyCanvasTextareaEl.value = finalMarkdown;
@@ -4054,7 +4302,7 @@ class ReadoutApp {
 
   private renderToolbar(): void {
     const badge = this.computeStatusBadge();
-    const busy = this.state.polishingSelection || this.state.polishingDoc;
+    const busy = this.state.polishingSelection || this.state.polishingDoc || this.state.applyingBatch;
     const hasDoc = this.state.markdown.trim().length > 0;
     const isEmptyLaunch = this.isShowingEmptyCanvas();
     const undoCount = this.state.undoStack.length;
@@ -4319,13 +4567,16 @@ class ReadoutApp {
     );
     toolbarAudSelect?.addEventListener("change", () => {
       if (toolbarAudSelect.value === ADD_CUSTOM_AUDIENCE_VALUE) {
-        this.state.inspectorTab = "refine";
-        this.state.addingCustomAudienceFor = "refine";
+        this.state.inspectorTab = "voice";
+        this.state.addingCustomAudienceFor = "voice";
         this.state.customAudienceDraft = "";
         this.state.narrowPane = "inspector";
         this.workspaceEl.dataset.activePane = "inspector";
         this.renderToolbar();
         this.renderInspector();
+        if (!this.state.voiceProfile && !this.state.voiceLoading) {
+          void this.refreshVoiceProfile();
+        }
         requestAnimationFrame(() => {
           this.inspectorScrollEl.querySelector<HTMLInputElement>("#custom-audience-input")?.focus();
         });
@@ -4979,7 +5230,21 @@ class ReadoutApp {
         `
         : `<span class="pill-badge clean">${ICONS.verified}<span>Already clean</span></span>`;
 
-    const actionBarHtml = `
+    const actionBarHtml = this.state.polishingSelection
+      ? `
+      <div class="${isSurgicalSubspan ? "doc-inline-action-bar" : "doc-inline-diff-bar"}">
+        <div class="doc-inline-diff-left">
+          <span class="doc-inline-loading-note">
+            <span class="spinner spinner-dark"></span>
+            <span>Generating updated rewrite… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+          </span>
+        </div>
+        <div class="doc-inline-diff-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-inline-cancel>Cancel</button>
+        </div>
+      </div>
+    `
+      : `
       <div class="${isSurgicalSubspan ? "doc-inline-action-bar" : "doc-inline-diff-bar"}">
         <div class="doc-inline-diff-left">
           <div class="inline-diff-pills" role="group" aria-label="Diff or after view">
@@ -5050,9 +5315,13 @@ class ReadoutApp {
 
     frame.querySelector<HTMLButtonElement>("[data-inline-cancel]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      this.selectionPolishSeq += 1;
+      this.state.polishingSelection = false;
+      this.stopElapsedTimer();
       this.state.selectionResult = null;
       this.state.activeSuggestionCueTitle = null;
       this.setActiveSelection(null, null);
+      this.renderToolbar();
     });
 
     frame.querySelector<HTMLButtonElement>("[data-inline-dismiss]")?.addEventListener("click", (ev) => {
@@ -5635,12 +5904,45 @@ class ReadoutApp {
       ? `All ${filteredSuggestions.length} selected`
       : `${selectedFiltered.length} of ${filteredSuggestions.length} selected`;
 
+    const batchPct =
+      prog && prog.total > 0 ? Math.min(100, Math.round((prog.done / prog.total) * 100)) : 0;
+    const stopLabel =
+      prog && prog.applied > 0
+        ? `■ Stop &amp; Keep ${prog.applied}`
+        : "■ Stop";
+
     const applyActionButtonsHtml = this.state.applyingBatch
       ? `
-        <button type="button" class="btn btn-primary btn-sm batch-apply-primary" disabled>
-          <span class="spinner"></span>
-          <span>Tightening ${prog ? `${prog.done} of ${prog.total}` : "passages"}…</span>
-        </button>
+        <div class="batch-progress-panel" role="status" aria-live="polite">
+          <div class="batch-progress-head">
+            <span class="batch-progress-label">
+              <span class="spinner spinner-dark"></span>
+              <span>Tightening ${prog ? `${prog.done} of ${prog.total}` : "passages"}…</span>
+            </span>
+            <span class="batch-progress-meta">
+              <span class="batch-progress-timer elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span>
+            </span>
+          </div>
+          <div
+            class="batch-progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="${prog?.total ?? 1}"
+            aria-valuenow="${prog?.done ?? 0}"
+          >
+            <div class="batch-progress-fill ${!prog || prog.done === 0 ? "is-indeterminate" : ""}" style="width:${batchPct}%;"></div>
+          </div>
+          <div class="batch-progress-foot">
+            <span class="batch-progress-sub">${
+              prog && prog.applied > 0
+                ? `${prog.applied} passage${prog.applied === 1 ? "" : "s"} finished so far`
+                : "Stopping keeps any finished edits"
+            }</span>
+            <button type="button" class="btn btn-sm btn-stop-batch" data-action="stop-batch-apply" title="Stop tightening and keep all finished suggestions so far">
+              ${stopLabel}
+            </button>
+          </div>
+        </div>
       `
       : allSelected
         ? `
@@ -5738,7 +6040,11 @@ class ReadoutApp {
               <div class="post-batch-info">
                 <span class="post-batch-icon" aria-hidden="true">${ICONS.verified}</span>
                 <div class="post-batch-text">
-                  <div class="post-batch-title">Applied ${batchSummary.appliedSuggestions} suggestion${batchSummary.appliedSuggestions === 1 ? "" : "s"} across ${batchSummary.editedPassages} passage${batchSummary.editedPassages === 1 ? "" : "s"}</div>
+                  <div class="post-batch-title">${
+                    batchSummary.stopped
+                      ? `Stopped — kept ${batchSummary.appliedSuggestions} finished suggestion${batchSummary.appliedSuggestions === 1 ? "" : "s"} across ${batchSummary.editedPassages} passage${batchSummary.editedPassages === 1 ? "" : "s"}`
+                      : `Applied ${batchSummary.appliedSuggestions} suggestion${batchSummary.appliedSuggestions === 1 ? "" : "s"} across ${batchSummary.editedPassages} passage${batchSummary.editedPassages === 1 ? "" : "s"}`
+                  }</div>
                   <div class="post-batch-sub">${
                     batchSummary.remainingAfter === null
                       ? "Re-scanning updated prose…"
@@ -5808,6 +6114,12 @@ class ReadoutApp {
         this.renderSuggestionsInspector();
       });
     }
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="stop-batch-apply"]')
+      ?.addEventListener("click", () => {
+        this.requestStopBatch();
+      });
 
     this.inspectorScrollEl
       .querySelector('[data-action="apply-selected-suggestions"]')
@@ -6915,7 +7227,7 @@ class ReadoutApp {
                     ? "e.g., Cut marketing adjectives and rhetorical headings"
                     : this.state.voiceNewRuleKind === "preserve"
                       ? "e.g., Keep SLA numbers and SQL snippets verbatim"
-                      : "e.g., Lead with concrete failure modes before design overview"
+                      : "e.g., Lead with concrete failure modes"
                 }"
               />
               <button type="button" class="btn btn-primary btn-sm" data-action="voice-add-rule" ${this.state.voiceSaving ? "disabled" : ""}>Add</button>
@@ -7367,6 +7679,24 @@ class ReadoutApp {
           const secIdx = Number(btn.dataset.pickSec);
           const pick = btn.dataset.pickVal as SectionPick;
           this.pickDocSectionCandidate(secIdx, pick);
+        });
+      });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>('[data-action="refine-again"]')
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const secIdx = this.state.docSelectedSecIdx;
+          const parsedSec =
+            secIdx !== null
+              ? this.parsed.sections.find((s) => s.secIdx === secIdx) ?? this.parsed.sections[secIdx]
+              : undefined;
+          if (parsedSec) {
+            this.selectSection(parsedSec);
+          } else {
+            this.state.inspectorTab = "refine";
+            this.renderInspector();
+          }
         });
       });
   }

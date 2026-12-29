@@ -145,7 +145,10 @@ def build_grounded_prompt(
         if audience_block:
             parts.append(f"{audience_block}\n\n{AUDIENCE_PRECEDENCE_NOTE}")
 
-    voice_block = format_voice_profile(voice_profile_text)
+    voice_compact = (voice_profile_text or "").strip()
+    if len(voice_compact) > 360:
+        voice_compact = voice_compact[:360].rstrip() + "..."
+    voice_block = format_voice_profile(voice_compact)
     if voice_block:
         parts.append(voice_block)
 
@@ -162,14 +165,14 @@ def build_grounded_prompt(
     return prompt
 
 
-def _clip_before(text: str, max_chars: int = 240) -> str:
+def _clip_before(text: str, max_chars: int = 140) -> str:
     s = (text or "").strip()
     if len(s) <= max_chars:
         return s
     return "..." + s[-max_chars:].lstrip()
 
 
-def _clip_after(text: str, max_chars: int = 240) -> str:
+def _clip_after(text: str, max_chars: int = 140) -> str:
     s = (text or "").strip()
     if len(s) <= max_chars:
         return s
@@ -231,7 +234,10 @@ def build_selection_prompt(
         if audience_block:
             parts.append(f"{audience_block}\n\n{AUDIENCE_PRECEDENCE_NOTE}")
 
-    voice_block = format_voice_profile(voice_profile_text)
+    voice_compact = (voice_profile_text or "").strip()
+    if len(voice_compact) > 360:
+        voice_compact = voice_compact[:360].rstrip() + "..."
+    voice_block = format_voice_profile(voice_compact)
     if voice_block:
         parts.append(voice_block)
 

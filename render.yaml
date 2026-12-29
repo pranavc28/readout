@@ -15,7 +15,7 @@ services:
       - key: READOUT_BACKEND
         value: "oai"
       - key: READOUT_RPM
-        value: "30"
+        value: "120"
       - key: READOUT_MULTI_TENANT
         value: "1"
       - key: READOUT_APP_HTML

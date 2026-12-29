@@ -43,7 +43,7 @@ GENERIC_RECAP_HEADING_RE = re.compile(
     re.M | re.I,
 )
 HEADER_STATUS_RE = re.compile(
-    r'^\s*(?:[\*\-]\s*)?\*{0,2}Status\s*:?\*{0,2}\s*:?\s*(.+)$',
+    r'^\s*(?:[\*\-]\s*)?\*{0,2}Status\*{0,2}\s*:\*{0,2}\s*(.+)$',
     re.M | re.I,
 )
 H2_NUMBERED_RE = re.compile(r'^(##[ \t]+)(\d+(?:\.\d+)*[.)][ \t]+)(.+?)[ \t]*$', re.M)
@@ -290,12 +290,20 @@ def extract_proposal_status(source: str) -> dict[str, str] | None:
     return None
 
 
-def check_pair(source: str, candidate: str, doc_id: str = '') -> dict[str, Any]:
+def check_pair(
+    source: str,
+    candidate: str,
+    doc_id: str = '',
+    *,
+    is_selection: bool = False,
+    grounding_context: str = '',
+) -> dict[str, Any]:
     """Run deterministic factual/code fidelity and editorial hygiene checks on ``(source, candidate)``."""
     blockers: list[str] = []
     warnings: list[str] = []
     ai_slop_flags: list[str] = []
 
+    grounding_src = f"{source}\n{grounding_context}" if grounding_context else source
     src_prose = strip_fences(source)
     cand_prose = strip_fences(candidate)
 
@@ -307,6 +315,9 @@ def check_pair(source: str, candidate: str, doc_id: str = '') -> dict[str, Any]:
     for idx, sb in enumerate(src_blocks):
         if sb in cand_pool:
             cand_pool.remove(sb)
+        elif sb.startswith("__READOUT_BLOCK_") and sb in candidate:
+            # Bare placeholder token preserved outside fence will still restore verbatim
+            continue
         else:
             missing_blocks.append(idx)
     if missing_blocks:
@@ -318,21 +329,21 @@ def check_pair(source: str, candidate: str, doc_id: str = '') -> dict[str, Any]:
         warnings.append(f'extra_code_blocks: {len(cand_pool)} candidate code block(s) not matched verbatim to source')
 
     # 2. Ungrounded KEP-NNNN / SE-NNNN identifiers
-    src_ids = set(KEP_SE_RE.findall(source))
+    src_ids = set(KEP_SE_RE.findall(grounding_src))
     cand_ids = set(KEP_SE_RE.findall(candidate))
     invented_ids = sorted(cand_ids - src_ids)
     if invented_ids:
         blockers.append(f'ungrounded_proposal_ids: {invented_ids} present in candidate but absent from pinned source text')
 
     # 3. Ungrounded URLs
-    src_urls = {clean_url(u) for u in URL_RE.findall(source)}
+    src_urls = {clean_url(u) for u in URL_RE.findall(grounding_src)}
     cand_urls = {clean_url(u) for u in URL_RE.findall(candidate)}
     invented_urls = sorted(cand_urls - src_urls)
     if invented_urls:
         blockers.append(f'ungrounded_urls: {invented_urls[:5]}')
 
     # 4. Ungrounded CLI flags (--flag-name)
-    src_flags = set(FLAG_RE.findall(source))
+    src_flags = set(FLAG_RE.findall(grounding_src))
     cand_flags = set(FLAG_RE.findall(candidate))
     invented_flags = sorted(cand_flags - src_flags)
     if invented_flags:
@@ -353,18 +364,26 @@ def check_pair(source: str, candidate: str, doc_id: str = '') -> dict[str, Any]:
 
     # 6. Mechanical editorial hygiene
     q_headings = QUESTION_HEADING_RE.findall(cand_prose)
+    if is_selection:
+        src_q_set = {h.strip().lower() for h in QUESTION_HEADING_RE.findall(src_prose)}
+        q_headings = [h for h in q_headings if h.strip().lower() not in src_q_set]
     if q_headings:
         blockers.append(f'question_clause_headings: {q_headings[:5]}')
 
     if PIPE_TABLE_RE.search(cand_prose):
-        blockers.append('markdown_pipe_table_present')
+        if not (is_selection and PIPE_TABLE_RE.search(src_prose)):
+            blockers.append('markdown_pipe_table_present')
         ai_slop_flags.append('pipe_table')
 
     # Inline-backtick exclusion for INLINE_ICON_RE and HTML_COMMENT_RE
     cand_prose_no_code = strip_inline_code(cand_prose)
     if INLINE_ICON_RE.search(cand_prose_no_code):
         icons = sorted(set(INLINE_ICON_RE.findall(cand_prose_no_code)))
-        blockers.append(f'inline_status_icons_in_prose: {icons}')
+        if is_selection:
+            src_icons = set(INLINE_ICON_RE.findall(strip_inline_code(src_prose)))
+            icons = [ic for ic in icons if ic not in src_icons]
+        if icons:
+            blockers.append(f'inline_status_icons_in_prose: {icons}')
 
     html_comments = HTML_COMMENT_RE.findall(cand_prose_no_code)
     if html_comments:
@@ -393,9 +412,22 @@ def check_pair(source: str, candidate: str, doc_id: str = '') -> dict[str, Any]:
 
     cand_words = set(re.findall(r'[a-z-]+', cand_prose.lower()))
     src_words = set(re.findall(r'[a-z-]+', src_prose.lower()))
-    added_buzz = sorted(w for w in BANNED_BUZZWORDS if w in cand_words and w not in src_words)
+    added_buzz = sorted(
+        w
+        for w in BANNED_BUZZWORDS
+        if w in cand_words
+        and w not in src_words
+        and not (
+            is_selection
+            and len(w) >= 5
+            and any(sw.startswith(w[:5]) or w.startswith(sw[:5]) for sw in src_words if len(sw) >= 5)
+        )
+    )
     if added_buzz:
-        blockers.append(f'added_slop_buzzwords: {added_buzz}')
+        if is_selection and len(added_buzz) == 1:
+            warnings.append(f'added_slop_buzzwords: {added_buzz}')
+        else:
+            blockers.append(f'added_slop_buzzwords: {added_buzz}')
         ai_slop_flags.append(f'buzzwords:{len(added_buzz)}')
 
     src_recaps = {m.group(0).strip().lower() for m in GENERIC_RECAP_HEADING_RE.finditer(src_prose)}
@@ -407,32 +439,33 @@ def check_pair(source: str, candidate: str, doc_id: str = '') -> dict[str, Any]:
         blockers.append(f'added_generic_recap_headings: {added_recaps[:3]}')
         ai_slop_flags.append('generic_recap_heading')
 
-    # 7. Implementation / review status preservation
-    status_info = extract_proposal_status(source)
-    if status_info is not None:
-        h2_matches = list(re.finditer(r'(?m)^##\s+', candidate))
-        opening_end = h2_matches[1].start() if len(h2_matches) >= 2 else len(candidate)
-        opening_low = candidate[:max(opening_end, 1500)].lower()
-        tok_low = status_info['token'].lower()
-        if status_info['kind'] == 'implemented_version':
-            has_ver = tok_low in opening_low
-            has_impl = any(w in opening_low for w in ('implemented', 'shipped', 'released'))
-            if not (has_ver and has_impl):
-                blockers.append(f"dropped_proposal_status: source specifies Status: {status_info['raw']}")
+    # 7. Implementation / review status preservation (whole-doc / RFC metadata only)
+    if not is_selection:
+        status_info = extract_proposal_status(source)
+        if status_info is not None:
+            h2_matches = list(re.finditer(r'(?m)^##\s+', candidate))
+            opening_end = h2_matches[1].start() if len(h2_matches) >= 2 else len(candidate)
+            opening_low = candidate[:max(opening_end, 1500)].lower()
+            tok_low = status_info['token'].lower()
+            if status_info['kind'] == 'implemented_version':
+                has_ver = tok_low in opening_low
+                has_impl = any(w in opening_low for w in ('implemented', 'shipped', 'released'))
+                if not (has_ver and has_impl):
+                    blockers.append(f"dropped_proposal_status: source specifies Status: {status_info['raw']}")
+            else:
+                if tok_low not in opening_low:
+                    blockers.append(f"dropped_proposal_status: source specifies Status: {status_info['raw']}")
         else:
-            if tok_low not in opening_low:
-                blockers.append(f"dropped_proposal_status: source specifies Status: {status_info['raw']}")
-    else:
-        src_head = source.split('\n## ', 1)[0]
-        src_head_lines = '\n'.join(src_head.splitlines()[:35])
-        cand_head = candidate.split('\n## ', 1)[0]
-        cand_head_lines = '\n'.join(cand_head.splitlines()[:25])
-        if not HEADER_STATUS_RE.search(src_head_lines):
-            m_inv = HEADER_STATUS_RE.search(cand_head_lines)
-            if m_inv:
-                blockers.append(
-                    f"invented_status_header: candidate added 'Status: {m_inv.group(1).strip()[:60]}' absent from source header"
-                )
+            src_head = source.split('\n## ', 1)[0]
+            src_head_lines = '\n'.join(src_head.splitlines()[:35])
+            cand_head = candidate.split('\n## ', 1)[0]
+            cand_head_lines = '\n'.join(cand_head.splitlines()[:25])
+            if not HEADER_STATUS_RE.search(src_head_lines):
+                m_inv = HEADER_STATUS_RE.search(cand_head_lines)
+                if m_inv:
+                    blockers.append(
+                        f"invented_status_header: candidate added 'Status: {m_inv.group(1).strip()[:60]}' absent from source header"
+                    )
 
     # 8. AI-slop structural & subtle-hedge diagnostics
     bold_pseudo = BOLD_PSEUDO_HEADING_RE.findall(cand_prose)
@@ -516,13 +549,21 @@ def apply_det_verify_and_retry(
     prompt_text: str,
     retry_fn: Callable[[str], str] | None = None,
     build_retry_prompt_fn: Callable[[str, list[str]], str] | None = None,
+    is_selection: bool = False,
+    grounding_context: str = '',
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Run deterministic check + zero-cost HTML comment cleanup + at most 1 targeted retry.
 
     Includes an explicit empty-output guard so a 0-word retry can never overwrite non-empty output.
     Returns ``(final_md, final_det, retry_meta)``.
     """
-    det = check_pair(source_text, candidate_md, doc_id=doc_id)
+    det = check_pair(
+        source_text,
+        candidate_md,
+        doc_id=doc_id,
+        is_selection=is_selection,
+        grounding_context=grounding_context,
+    )
     if len(candidate_md.split()) == 0:
         det['pass'] = False
         det['blockers'].append('empty_output_truncated_in_thinking')
@@ -539,7 +580,13 @@ def apply_det_verify_and_retry(
     # Fast zero-cost mechanical pass when ONLY leftover_html_comments tripped
     if det['blockers'] and all(b.startswith('leftover_html_comments') for b in det['blockers']):
         cleaned = strip_html_comments_outside_fences(candidate_md)
-        det_clean = check_pair(source_text, cleaned, doc_id=doc_id)
+        det_clean = check_pair(
+            source_text,
+            cleaned,
+            doc_id=doc_id,
+            is_selection=is_selection,
+            grounding_context=grounding_context,
+        )
         if len(cleaned.split()) > 0 and det_clean['pass']:
             meta['det_retry_triggered'] = True
             meta['det_retry_mode'] = 'mechanical_html_strip'
@@ -554,14 +601,26 @@ def apply_det_verify_and_retry(
     prompt_builder = build_retry_prompt_fn or _default_det_retry_prompt
     retry_prompt = prompt_builder(prompt_text, det['blockers'])
     cand2 = retry_fn(retry_prompt)
-    det2 = check_pair(source_text, cand2, doc_id=doc_id)
+    det2 = check_pair(
+        source_text,
+        cand2,
+        doc_id=doc_id,
+        is_selection=is_selection,
+        grounding_context=grounding_context,
+    )
     if len(cand2.split()) == 0:
         det2['pass'] = False
         det2['blockers'].append('empty_output_truncated_in_thinking')
 
     if not det2['pass'] and det2['blockers'] and all(b.startswith('leftover_html_comments') for b in det2['blockers']):
         cand2_clean = strip_html_comments_outside_fences(cand2)
-        det2_clean = check_pair(source_text, cand2_clean, doc_id=doc_id)
+        det2_clean = check_pair(
+            source_text,
+            cand2_clean,
+            doc_id=doc_id,
+            is_selection=is_selection,
+            grounding_context=grounding_context,
+        )
         if len(cand2_clean.split()) > 0 and det2_clean['pass']:
             cand2, det2 = cand2_clean, det2_clean
             meta['det_retry_mode'] = 'targeted_model_retry+html_strip'
@@ -576,7 +635,13 @@ def apply_det_verify_and_retry(
     # Fallback HTML strip on initial candidate if helpful
     if any(b.startswith('leftover_html_comments') for b in det['blockers']):
         cleaned = strip_html_comments_outside_fences(candidate_md)
-        det_clean = check_pair(source_text, cleaned, doc_id=doc_id)
+        det_clean = check_pair(
+            source_text,
+            cleaned,
+            doc_id=doc_id,
+            is_selection=is_selection,
+            grounding_context=grounding_context,
+        )
         if len(cleaned.split()) > 0 and (det_clean['pass'] or len(det_clean['blockers']) < len(det['blockers'])):
             meta['det_retry_helped'] = True
             meta['det_retry_mode'] = 'fallback_html_strip'

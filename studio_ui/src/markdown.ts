@@ -605,12 +605,19 @@ export function resolveDomSelectionToMarkdown(
   const range = selection.getRangeAt(0);
   if (!paperRoot.contains(range.commonAncestorContainer)) return null;
 
-  // Ignore selections inside UI chrome buttons/badges
+  // Ignore selections inside UI chrome buttons/badges or protected verbatim code/Mermaid slabs
   const anchorEl =
     range.startContainer instanceof HTMLElement
       ? range.startContainer
       : range.startContainer.parentElement;
-  if (anchorEl?.closest(".block-gutter-btn, .section-header-actions")) {
+  const focusEl =
+    range.endContainer instanceof HTMLElement
+      ? range.endContainer
+      : range.endContainer.parentElement;
+  if (
+    anchorEl?.closest(".block-gutter-btn, .section-header-actions, .md-protected-slab, .mermaid-slab") ||
+    focusEl?.closest(".md-protected-slab, .mermaid-slab")
+  ) {
     return null;
   }
 

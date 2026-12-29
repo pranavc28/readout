@@ -469,6 +469,9 @@ export class ReadoutBridge {
     const retryDelays = [350, 1000];
     let res: Response | null = null;
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      if (init.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
       try {
         res = await fetch(this.resolveWebUrl(path), {
           ...init,
@@ -483,6 +486,9 @@ export class ReadoutBridge {
         }
         break;
       } catch (err) {
+        if (init.signal?.aborted) {
+          throw err;
+        }
         if (attempt < retryDelays.length && isTransientTransportError(err)) {
           await sleepMs(retryDelays[attempt]);
           continue;
@@ -616,7 +622,10 @@ export class ReadoutBridge {
     });
   }
 
-  async polishSelection(req: PolishSelectionRequest): Promise<PolishSelectionResult> {
+  async polishSelection(
+    req: PolishSelectionRequest,
+    signal?: AbortSignal,
+  ): Promise<PolishSelectionResult> {
     const cleanReq = stripUndefined(req);
     if (this.mode === "mcp" || this.mode === "openai") {
       return await this.callHostTool<PolishSelectionResult>(
@@ -628,6 +637,7 @@ export class ReadoutBridge {
     return await this.webFetchJson<PolishSelectionResult>("/api/polish-selection", {
       method: "POST",
       body: JSON.stringify(cleanReq),
+      signal,
     });
   }
 
