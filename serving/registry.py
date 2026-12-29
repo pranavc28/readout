@@ -136,11 +136,11 @@ def get_queue_timeout_s(default: float = 45.0) -> float:
         return default
 
 
-def get_prefetch_limit(default: int = 1) -> int:
+def get_prefetch_limit(default: int = 50) -> int:
     """Return default number of background suggestion prefetches the UI should run."""
     raw = _get_env("READOUT_PREFETCH_LIMIT", "DOC_POLISH_PREFETCH_LIMIT", str(default))
     try:
-        return max(0, min(5, int(raw)))
+        return max(0, min(100, int(raw)))
     except ValueError:
         return default
 

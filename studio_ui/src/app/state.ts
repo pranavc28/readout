@@ -120,7 +120,7 @@ export interface ReadoutState {
   acceptedSuggestionIds: Set<string>;
   noOpSuggestionIds: Set<string>;
   applyingBatch: boolean;
-  batchProgress: { done: number; total: number; applied: number } | null;
+  batchProgress: { done: number; total: number; applied: number; suggestions: number } | null;
   flashedSuggestionSecIdx: number | null;
   flashedSuggestionHeading: string | null;
   flashedSuggestionId: string | null;

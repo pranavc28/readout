@@ -728,6 +728,7 @@ export async function runPolishSelection(
       ctx.render.renderCanvasPaper();
       ctx.render.renderInspector();
       ctx.render.renderMobileTabs();
+      ctx.actions.schedulePrefetchTopSuggestions();
     }
   }
 }
@@ -811,6 +812,7 @@ export async function runTryStrongerRewrite(ctx: AppContext): Promise<void> {
       stopElapsedTimer(ctx);
       ctx.render.renderCanvasPaper();
       ctx.render.renderInspector();
+      ctx.actions.schedulePrefetchTopSuggestions();
     }
   }
 }

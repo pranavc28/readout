@@ -831,6 +831,21 @@ export function isSuggestionPrefetched(ctx: AppContext, suggestionId: string): b
   return Boolean(cand && hasMeaningfulChange(entry.selectionText, cand.markdown));
 }
 
+function markSuggestionCardReadyInDom(ctx: AppContext, suggestionId: string): void {
+  if (ctx.state.inspectorTab !== "refine" || ctx.state.selection) return;
+  const card = ctx.dom.inspectorScrollEl.querySelector<HTMLElement>(
+    `[data-suggestion-card-id="${CSS.escape(suggestionId)}"]`,
+  );
+  if (!card) return;
+  const meta = card.querySelector<HTMLElement>(".suggestion-card-meta");
+  if (!meta || meta.querySelector(".ready-pill")) return;
+  const pill = document.createElement("span");
+  pill.className = "pill-badge ready-pill";
+  pill.title = "Pre-computed in background — instant diff";
+  pill.textContent = "⚡ Ready";
+  meta.appendChild(pill);
+}
+
 export function schedulePrefetchTopSuggestions(ctx: AppContext): void {
   const md = ctx.state.markdown;
   if (
@@ -843,140 +858,160 @@ export function schedulePrefetchTopSuggestions(ctx: AppContext): void {
   }
   if (ctx.state.status && ctx.state.status.has_api_key === false) return;
 
+  const allCandidates = [...getAllSuggestions(ctx)].sort((a, b) => {
+    const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+    if (sevDiff !== 0) return sevDiff;
+    if (Boolean(a.isAgent) !== Boolean(b.isAgent)) return a.isAgent ? -1 : 1;
+    const secA = a.sec_idx ?? 9999;
+    const secB = b.sec_idx ?? 9999;
+    return secA - secB;
+  });
+  if (allCandidates.length === 0) return;
+
   const rawLimit =
     ctx.state.status?.recommended_prefetch_limit ??
     ctx.state.status?.runtime?.recommended_prefetch_limit ??
-    ctx.state.status?.prefetch_limit ??
-    1;
-  const prefetchLimit = Math.max(0, Math.min(3, Math.floor(rawLimit)));
+    ctx.state.status?.prefetch_limit;
+  const prefetchLimit =
+    typeof rawLimit === "number" ? Math.max(0, Math.floor(rawLimit)) : allCandidates.length;
   if (prefetchLimit <= 0) return;
 
-  const gen = ++ctx.runtime.prefetchGeneration;
-  const candidates = [...getAllSuggestions(ctx)]
-    .sort((a, b) => {
-      const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
-      if (sevDiff !== 0) return sevDiff;
-      return Boolean(a.isAgent) === Boolean(b.isAgent) ? 0 : a.isAgent ? -1 : 1;
-    })
-    .slice(0, prefetchLimit);
-
+  const candidates = allCandidates.slice(0, prefetchLimit).filter((s) => {
+    const key = computePrefetchKey(ctx, s.id);
+    return !ctx.runtime.prefetchCache.has(key) && !ctx.runtime.prefetchInFlight.has(key);
+  });
   if (candidates.length === 0) return;
+
+  const gen = ++ctx.runtime.prefetchGeneration;
 
   const runQueue = async () => {
     // Short idle breather before background prefetch starts so initial load stays snappy
-    await new Promise((r) => setTimeout(r, 600));
-    for (let i = 0; i < candidates.length; i++) {
-      if (
-        gen !== ctx.runtime.prefetchGeneration ||
-        ctx.state.markdown !== md ||
-        ctx.state.applyingBatch ||
-        ctx.state.polishingDoc ||
-        ctx.state.polishingSelection
-      ) {
-        return;
-      }
-      const s = candidates[i];
-      const key = computePrefetchKey(ctx, s.id);
-      if (ctx.runtime.prefetchCache.has(key) || ctx.runtime.prefetchInFlight.has(key)) continue;
-      const surgical = findSurgicalSelectionForSuggestion(ctx, s);
-      if (!surgical) continue;
-      const { sel } = surgical;
-      const initialMode = ctx.actions.chooseInitialAdapterForSuggestion(s, sel.text);
+    await new Promise((r) => setTimeout(r, 450));
+    let nextIdx = 0;
+    let throttled = false;
+    const workerCount = Math.min(2, candidates.length);
 
-      const taskPromise: Promise<PolishSelectionResult | null> = (async () => {
-        try {
-          let res = await ctx.bridge.polishSelection({
-            selection: sel.text,
-            surrounding_before: ctx.state.includeContext ? sel.surroundingBefore : undefined,
-            surrounding_after: ctx.state.includeContext ? sel.surroundingAfter : undefined,
-            doc_title: ctx.state.title,
-            user_guidance: (s.suggested_note || s.title).trim() || undefined,
-            audience: ctx.state.audience,
-            mode: initialMode,
-            det_retry: true,
-            use_voice_profile: ctx.state.useVoiceProfile,
-            remember_preference: false,
-          });
-          if (ctx.state.markdown !== md) return null;
+    const runWorker = async () => {
+      while (!throttled) {
+        if (
+          gen !== ctx.runtime.prefetchGeneration ||
+          ctx.state.markdown !== md ||
+          ctx.state.applyingBatch ||
+          ctx.state.polishingDoc ||
+          ctx.state.polishingSelection
+        ) {
+          return;
+        }
+        const i = nextIdx++;
+        if (i >= candidates.length) return;
 
-          const primaryCand =
-            res.candidates[initialMode === "ai_deslop" ? "ai_deslop" : "v3_champion"];
-          const primaryHasDiff = Boolean(
-            primaryCand && hasMeaningfulChange(sel.text, primaryCand.markdown),
-          );
-          const guidanceText = `${s.title} ${s.detail} ${s.suggested_note || ""}`;
-          const asksParaSplit =
-            s.kind === "dense_paragraphs" ||
-            /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(
-              guidanceText,
-            );
-          const srcParas = sel.text.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
-          const primaryParas = primaryCand
-            ? primaryCand.markdown.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length
-            : srcParas;
-          const missedParaSplit = asksParaSplit && srcParas === 1 && primaryParas <= 1;
+        const s = candidates[i];
+        const key = computePrefetchKey(ctx, s.id);
+        if (ctx.runtime.prefetchCache.has(key) || ctx.runtime.prefetchInFlight.has(key)) continue;
+        const surgical = findSurgicalSelectionForSuggestion(ctx, s);
+        if (!surgical) continue;
+        const { sel } = surgical;
+        const initialMode = ctx.actions.chooseInitialAdapterForSuggestion(s, sel.text);
 
-          if (initialMode === "v3_champion" && (!primaryHasDiff || missedParaSplit)) {
-            const stronger = await ctx.bridge.polishSelection({
+        const taskPromise: Promise<PolishSelectionResult | null> = (async () => {
+          try {
+            let res = await ctx.bridge.polishSelection({
               selection: sel.text,
               surrounding_before: ctx.state.includeContext ? sel.surroundingBefore : undefined,
               surrounding_after: ctx.state.includeContext ? sel.surroundingAfter : undefined,
               doc_title: ctx.state.title,
               user_guidance: (s.suggested_note || s.title).trim() || undefined,
               audience: ctx.state.audience,
-              mode: "ai_deslop",
+              mode: initialMode,
               det_retry: true,
               use_voice_profile: ctx.state.useVoiceProfile,
               remember_preference: false,
             });
             if (ctx.state.markdown !== md) return null;
-            const aiCand = stronger.candidates.ai_deslop;
-            const aiHasDiff = Boolean(aiCand && hasMeaningfulChange(sel.text, aiCand.markdown));
-            if (!aiHasDiff && !primaryHasDiff) {
-              // Never silently remove suggestions during background prefetch — keep counts stable
-              // until the user explicitly acts on or dismisses a card.
+
+            const primaryCand =
+              res.candidates[initialMode === "ai_deslop" ? "ai_deslop" : "v3_champion"];
+            const primaryHasDiff = Boolean(
+              primaryCand && hasMeaningfulChange(sel.text, primaryCand.markdown),
+            );
+            const guidanceText = `${s.title} ${s.detail} ${s.suggested_note || ""}`;
+            const asksParaSplit =
+              s.kind === "dense_paragraphs" ||
+              /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(
+                guidanceText,
+              );
+            const srcParas = sel.text.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
+            const primaryParas = primaryCand
+              ? primaryCand.markdown.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length
+              : srcParas;
+            const missedParaSplit = asksParaSplit && srcParas === 1 && primaryParas <= 1;
+
+            if (initialMode === "v3_champion" && (!primaryHasDiff || missedParaSplit)) {
+              const stronger = await ctx.bridge.polishSelection({
+                selection: sel.text,
+                surrounding_before: ctx.state.includeContext ? sel.surroundingBefore : undefined,
+                surrounding_after: ctx.state.includeContext ? sel.surroundingAfter : undefined,
+                doc_title: ctx.state.title,
+                user_guidance: (s.suggested_note || s.title).trim() || undefined,
+                audience: ctx.state.audience,
+                mode: "ai_deslop",
+                det_retry: true,
+                use_voice_profile: ctx.state.useVoiceProfile,
+                remember_preference: false,
+              });
+              if (ctx.state.markdown !== md) return null;
+              const aiCand = stronger.candidates.ai_deslop;
+              const aiHasDiff = Boolean(aiCand && hasMeaningfulChange(sel.text, aiCand.markdown));
+              if (!aiHasDiff && !primaryHasDiff) {
+                // Never silently remove suggestions during background prefetch — keep counts stable
+                // until the user explicitly acts on or dismisses a card.
+                return null;
+              }
+              if (aiCand) {
+                const aiParas = aiCand.markdown
+                  .replace(/\r\n/g, "\n")
+                  .trim()
+                  .split(/\n\s*\n/).length;
+                const preferAi =
+                  aiHasDiff && (!primaryHasDiff || (missedParaSplit && aiParas > srcParas));
+                res = {
+                  ...res,
+                  mode: "best_of_2",
+                  auto_winner: preferAi ? "ai_deslop" : (res.auto_winner ?? "v3_champion"),
+                  candidates: {
+                    ...res.candidates,
+                    ai_deslop: aiCand,
+                  },
+                };
+              }
+            } else if (initialMode === "ai_deslop" && !primaryHasDiff) {
               return null;
             }
-            if (aiCand) {
-              const aiParas = aiCand.markdown
-                .replace(/\r\n/g, "\n")
-                .trim()
-                .split(/\n\s*\n/).length;
-              const preferAi =
-                aiHasDiff && (!primaryHasDiff || (missedParaSplit && aiParas > srcParas));
-              res = {
-                ...res,
-                mode: "best_of_2",
-                auto_winner: preferAi ? "ai_deslop" : (res.auto_winner ?? "v3_champion"),
-                candidates: {
-                  ...res.candidates,
-                  ai_deslop: aiCand,
-                },
-              };
+
+            ctx.runtime.prefetchCache.set(key, { selectionText: sel.text, result: res });
+            markSuggestionCardReadyInDom(ctx, s.id);
+            return res;
+          } catch (err) {
+            // Stop background queue immediately on rate-limit / overload so interactive calls stay snappy
+            const msg = err instanceof Error ? err.message : String(err ?? "");
+            if (/\b(429|503)\b|rate limit|overloaded|too many requests/i.test(msg)) {
+              throttled = true;
             }
-          } else if (initialMode === "ai_deslop" && !primaryHasDiff) {
             return null;
+          } finally {
+            ctx.runtime.prefetchInFlight.delete(key);
           }
+        })();
 
-          ctx.runtime.prefetchCache.set(key, { selectionText: sel.text, result: res });
-          if (ctx.state.inspectorTab === "refine" && !ctx.state.selection) {
-            ctx.render.renderSuggestionsInspector();
-          }
-          return res;
-        } catch {
-          // Silent background prefetch — never interrupt editing
-          return null;
-        } finally {
-          ctx.runtime.prefetchInFlight.delete(key);
+        ctx.runtime.prefetchInFlight.set(key, taskPromise);
+        await taskPromise;
+        if (!throttled && nextIdx < candidates.length) {
+          await new Promise((r) => setTimeout(r, 150));
         }
-      })();
-
-      ctx.runtime.prefetchInFlight.set(key, taskPromise);
-      await taskPromise;
-      if (i + 1 < candidates.length) {
-        await new Promise((r) => setTimeout(r, 300));
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   };
 
   void runQueue();
@@ -1038,6 +1073,7 @@ async function joinInFlightPrefetchOrRun(
       ctx.render.renderCanvasPaper();
       ctx.render.renderInspector();
       ctx.render.renderMobileTabs();
+      schedulePrefetchTopSuggestions(ctx);
     }
   }
 }

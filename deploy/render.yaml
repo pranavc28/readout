@@ -20,13 +20,13 @@ services:
       - key: READOUT_BACKEND
         value: "oai"
       - key: READOUT_RPM
-        value: "20"
+        value: "60"
       - key: READOUT_GLOBAL_RPM
         value: "180"
       - key: READOUT_MAX_UPSTREAM_CONCURRENCY
         value: "12"
       - key: READOUT_PREFETCH_LIMIT
-        value: "1"
+        value: "50"
       - key: READOUT_MULTI_TENANT
         value: "1"
       - key: READOUT_APP_HTML

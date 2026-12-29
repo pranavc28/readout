@@ -194,10 +194,22 @@ export async function runApplySuggestionsBatch(
     ctx.runtime.batchStopResolver = resolve;
   });
 
+  const plannedSuggestionIds = new Set<string>();
+  for (const item of merged) {
+    for (const sid of item.suggestionIds) {
+      plannedSuggestionIds.add(sid);
+    }
+  }
+
   ctx.actions.clearHoverSpotlight();
   ctx.state.hoveredSuggestionId = null;
   ctx.state.applyingBatch = true;
-  ctx.state.batchProgress = { done: 0, total: merged.length, applied: 0 };
+  ctx.state.batchProgress = {
+    done: 0,
+    total: merged.length,
+    applied: 0,
+    suggestions: plannedSuggestionIds.size,
+  };
   ctx.state.errorBanner = null;
   ctx.actions.startElapsedTimer();
   ctx.render.renderToolbar();
@@ -354,8 +366,8 @@ export async function runApplySuggestionsBatch(
             ctx.state.batchProgress
           ) {
             ctx.state.batchProgress = {
+              ...ctx.state.batchProgress,
               done: ctx.state.batchProgress.done + 1,
-              total: ctx.state.batchProgress.total,
               applied: replacements.length,
             };
             refreshBatchProgressUi();

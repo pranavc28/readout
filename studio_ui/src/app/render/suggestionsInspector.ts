@@ -326,6 +326,11 @@ export function renderSuggestionsInspector(ctx: AppContext): void {
   const batchPct =
     prog && prog.total > 0 ? Math.min(100, Math.round((prog.done / prog.total) * 100)) : 0;
   const stopLabel = prog && prog.applied > 0 ? `■ Stop &amp; Keep ${prog.applied}` : "■ Stop";
+  const batchProgressHeadline = prog
+    ? prog.suggestions > 0 && prog.suggestions !== prog.total
+      ? `Tightening ${prog.suggestions} suggestion${prog.suggestions === 1 ? "" : "s"} · ${prog.done}/${prog.total} passage${prog.total === 1 ? "" : "s"}…`
+      : `Tightening ${prog.done} of ${prog.total} passage${prog.total === 1 ? "" : "s"}…`
+    : "Tightening passages…";
 
   const applyActionButtonsHtml = state.applyingBatch
     ? `
@@ -333,7 +338,7 @@ export function renderSuggestionsInspector(ctx: AppContext): void {
           <div class="batch-progress-head">
             <span class="batch-progress-label">
               <span class="spinner spinner-dark"></span>
-              <span>Tightening ${prog ? `${prog.done} of ${prog.total}` : "passages"}…</span>
+              <span>${batchProgressHeadline}</span>
             </span>
             <span class="batch-progress-meta">
               <span class="batch-progress-timer elapsed-timer">${state.elapsedSeconds.toFixed(1)}s</span>
@@ -418,14 +423,14 @@ export function renderSuggestionsInspector(ctx: AppContext): void {
 
   const severityPillsHtml = `
       <div class="coaching-filters severity-filters" role="group" aria-label="Filter suggestions by priority">
-        <button type="button" class="coaching-filter-pill ${activeSevFilter === "all" ? "active" : ""}" data-sev-filter="all">All (${allSuggestions.length})</button>
-        <button type="button" class="coaching-filter-pill sev-pill-high ${activeSevFilter === "high" ? "active" : ""}" data-sev-filter="high" ${highCount === 0 && activeSevFilter !== "high" ? "disabled" : ""}>
+        <button type="button" class="coaching-filter-pill ${activeSevFilter === "all" ? "active" : ""}" data-sev-filter="all" ${state.applyingBatch ? "disabled" : ""}>All (${allSuggestions.length})</button>
+        <button type="button" class="coaching-filter-pill sev-pill-high ${activeSevFilter === "high" ? "active" : ""}" data-sev-filter="high" ${state.applyingBatch || (highCount === 0 && activeSevFilter !== "high") ? "disabled" : ""}>
           <span class="sev-dot sev-high" aria-hidden="true"></span><span>High (${highCount})</span>
         </button>
-        <button type="button" class="coaching-filter-pill sev-pill-medium ${activeSevFilter === "medium" ? "active" : ""}" data-sev-filter="medium" ${mediumCount === 0 && activeSevFilter !== "medium" ? "disabled" : ""}>
+        <button type="button" class="coaching-filter-pill sev-pill-medium ${activeSevFilter === "medium" ? "active" : ""}" data-sev-filter="medium" ${state.applyingBatch || (mediumCount === 0 && activeSevFilter !== "medium") ? "disabled" : ""}>
           <span class="sev-dot sev-medium" aria-hidden="true"></span><span>Medium (${mediumCount})</span>
         </button>
-        <button type="button" class="coaching-filter-pill sev-pill-low ${activeSevFilter === "low" ? "active" : ""}" data-sev-filter="low" ${lowCount === 0 && activeSevFilter !== "low" ? "disabled" : ""}>
+        <button type="button" class="coaching-filter-pill sev-pill-low ${activeSevFilter === "low" ? "active" : ""}" data-sev-filter="low" ${state.applyingBatch || (lowCount === 0 && activeSevFilter !== "low") ? "disabled" : ""}>
           <span class="sev-dot sev-low" aria-hidden="true"></span><span>Low (${lowCount})</span>
         </button>
       </div>
@@ -435,9 +440,9 @@ export function renderSuggestionsInspector(ctx: AppContext): void {
     agentCount > 0 && clarityCount > 0
       ? `
           <div class="coaching-filters source-filters" role="group" aria-label="Filter suggestions by source">
-            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "all" ? "active" : ""}" data-sug-filter="all">All sources</button>
-            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "agent" ? "active" : ""}" data-sug-filter="agent">Agent (${agentCount})</button>
-            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "clarity" ? "active" : ""}" data-sug-filter="clarity">Clarity (${clarityCount})</button>
+            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "all" ? "active" : ""}" data-sug-filter="all" ${state.applyingBatch ? "disabled" : ""}>All sources</button>
+            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "agent" ? "active" : ""}" data-sug-filter="agent" ${state.applyingBatch ? "disabled" : ""}>Agent (${agentCount})</button>
+            <button type="button" class="coaching-filter-pill is-compact ${activeFilter === "clarity" ? "active" : ""}" data-sug-filter="clarity" ${state.applyingBatch ? "disabled" : ""}>Clarity (${clarityCount})</button>
           </div>
         `
       : "";
@@ -512,7 +517,7 @@ export function renderSuggestionsInspector(ctx: AppContext): void {
           <span class="btn-badge ${highCount > 0 ? "tab-badge-high" : "tab-badge-warn"}">${allSuggestions.length}</span>
         </div>
         <div class="coaching-head-actions">
-          <button type="button" class="btn btn-ghost btn-xs ${selectMode ? "is-active-filter" : ""}" data-action="toggle-batch-select" title="Filter by priority/source or pick specific suggestions">
+          <button type="button" class="btn btn-ghost btn-xs ${selectMode ? "is-active-filter" : ""}" data-action="toggle-batch-select" title="Filter by priority/source or pick specific suggestions" ${state.applyingBatch ? "disabled" : ""}>
             ${selectMode ? "Done" : "Filter & Select"}
           </button>
         </div>
