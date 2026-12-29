@@ -21,6 +21,7 @@ from serving.fidelity import (
     strip_outer_markdown_fence,
 )
 from serving.prompts import (
+    build_craft_retry_prompt,
     build_det_retry_prompt,
     build_grounded_prompt,
     build_selection_prompt,
@@ -34,7 +35,14 @@ from serving.registry import (
 )
 from serving.router import recommend_section_adapter
 from serving.scorecard import compute_scorecard
-from serving.signals import compute_prose_slop, score_input_signals, split_document
+from serving.signals import (
+    DENSE_PARAGRAPH_WORD_LIMIT,
+    LONG_SENTENCE_WORD_LIMIT,
+    analyze_prose_craft,
+    compute_prose_slop,
+    score_input_signals,
+    split_document,
+)
 from serving.voice_memory import DEFAULT_AUDIENCE, get_voice_profile, record_voice_preference
 
 VALID_MODES = frozenset({"best_of_2", "routed", "ai_deslop", "v3_champion"})
@@ -134,6 +142,71 @@ def _ensure_opening_status(candidate: str, status_line: str | None) -> str:
     return status_line + "\n\n" + candidate
 
 
+def _evaluate_selection_craft_defects(source_text: str, candidate_text: str) -> tuple[int, list[str]]:
+    """Measure prose-craft defects targeted in ``source_text`` that remain in ``candidate_text``.
+
+    Also flags newly introduced long sentences (>32w) or passive constructions so a rewrite
+    never fixes one cue by creating another.
+    """
+    src = analyze_prose_craft(source_text)
+    cand = analyze_prose_craft(candidate_text)
+
+    total = 0
+    defects: list[str] = []
+
+    cand_ls = cand["long_sentences"]
+    if int(cand_ls["count"]) > 0 and (int(src["long_sentences"]["count"]) > 0 or int(cand_ls["count"]) > int(src["long_sentences"]["count"])):
+        n = int(cand_ls["count"])
+        total += n
+        max_w = int(cand_ls["max_words"])
+        snippet = (cand_ls["excerpt"] or "")[:160]
+        defects.append(
+            f"Still has {n} sentence(s) over {LONG_SENTENCE_WORD_LIMIT} words (longest is {max_w} words: "
+            f'"{snippet}"). Break it into 2 shorter sentences (<= 24 words each) separated by a period.'
+        )
+
+    cand_pv = cand["passive_voice"]
+    if int(src["passive_voice"]["count"]) > 0 and int(cand_pv["count"]) > 0:
+        n = int(cand_pv["count"])
+        total += n
+        phrases = ", ".join(f'"{m}"' for m in cand_pv["matches"][:4])
+        snippet = (cand_pv.get("excerpt") or "")[:160]
+        where = f' in "{snippet}"' if snippet else ""
+        defects.append(
+            f"Passive construction(s) still present ({phrases}){where} — rewrite that sentence in active voice "
+            f"(remove {phrases} and name the caller, user, or component performing the action)."
+        )
+
+    cand_dp = cand["dense_paragraphs"]
+    if int(src["dense_paragraphs"]["count"]) > 0 and int(cand_dp["count"]) > 0:
+        n = int(cand_dp["count"])
+        total += n
+        max_w = int(cand_dp["max_words"])
+        defects.append(
+            f"Paragraph is still {max_w} words (limit {DENSE_PARAGRAPH_WORD_LIMIT}w) — split into 2-3 shorter paragraphs separated by blank lines."
+        )
+
+    cand_wp = cand["wordy_phrases"]
+    if int(src["wordy_phrases"]["count"]) > 0 and int(cand_wp["count"]) > 0:
+        n = int(cand_wp["count"])
+        total += n
+        phrases = ", ".join(f'"{m}"' for m in cand_wp["matches"][:4])
+        snippet = (cand_wp.get("excerpt") or "")[:160]
+        where = f' in "{snippet}"' if snippet else ""
+        defects.append(f"Wordy phrase(s) still present ({phrases}){where} — replace with concise direct verbs.")
+
+    cand_vq = cand["vague_qualifiers"]
+    if int(src["vague_qualifiers"]["count"]) > 0 and int(cand_vq["count"]) > 0:
+        n = int(cand_vq["count"])
+        total += n
+        phrases = ", ".join(f'"{m}"' for m in cand_vq["matches"][:4])
+        snippet = (cand_vq.get("excerpt") or "")[:160]
+        where = f' in "{snippet}"' if snippet else ""
+        defects.append(f"Vague qualifier(s) still present ({phrases}){where} — drop or replace with concrete bounds.")
+
+    return total, defects
+
+
 def _select_best_of_2(
     candidates: dict[str, dict[str, Any]],
     *,
@@ -183,9 +256,13 @@ def _select_best_of_2(
         )
 
     # Both passed deterministic verification
+    a_craft = int(a.get("craft_defects", 0))
+    b_craft = int(b.get("craft_defects", 0))
     slop_diff = a["prose_slop"] - b["prose_slop"]
     if abs(slop_diff) >= 0.15:
         winner = "ai_deslop" if slop_diff < 0 else "v3_champion"
+    elif a_craft != b_craft:
+        winner = "ai_deslop" if a_craft < b_craft else "v3_champion"
     else:
         winner = preferred_adapter if preferred_adapter in ("ai_deslop", "v3_champion") else "v3_champion"
 
@@ -446,6 +523,7 @@ class ReadoutEngine:
         surrounding_after: str,
         det_retry: bool,
         api_key: str | None,
+        verify_craft: bool = True,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         sel_words = len(masked_selection.split())
@@ -514,6 +592,51 @@ class ReadoutEngine:
             final_masked = cand
             retry_triggered = False
 
+        # Inherent prose-craft verification & targeted repair retry:
+        # if deterministic fidelity passed but targeted craft defects (e.g. >32w sentence,
+        # passive voice, vague qualifier, dense paragraph) still survive, run 1 focused
+        # craft-repair retry and keep it iff it passes fidelity and strictly reduces defects.
+        craft_defects_count, craft_defect_msgs = _evaluate_selection_craft_defects(
+            masked_selection, final_masked
+        )
+        if det_retry and verify_craft and det["pass"] and craft_defects_count > 0:
+            craft_prompt = build_craft_retry_prompt(prompt, final_masked, craft_defect_msgs)
+            # When Light Edit (v3_champion) stays too conservative to clear a craft defect,
+            # escalate the repair call to Full Rewrite (ai_deslop) for real structural rewriting.
+            repair_adapter = "ai_deslop" if adapter_id == "v3_champion" else adapter_id
+            repair_max_tokens = min(2560, sel_max_tokens + 384)
+            r_raw, _ = self._sample(
+                repair_adapter,
+                craft_prompt,
+                temperature=0.25,
+                top_p=0.95,
+                max_tokens=repair_max_tokens,
+                seed=247,
+                api_key=api_key,
+            )
+            cand_repaired = strip_context_echo(
+                r_raw,
+                surrounding_before,
+                surrounding_after,
+                original_selection=masked_selection,
+            )
+            if len(cand_repaired.split()) > 0:
+                det_repaired = check_pair(
+                    masked_selection,
+                    cand_repaired,
+                    doc_id=f"selection_{adapter_id}_craft_retry",
+                    is_selection=True,
+                    grounding_context=grounding_ctx,
+                )
+                repaired_defects_count, _ = _evaluate_selection_craft_defects(
+                    masked_selection, cand_repaired
+                )
+                if det_repaired["pass"] and repaired_defects_count < craft_defects_count:
+                    final_masked = cand_repaired
+                    det = det_repaired
+                    craft_defects_count = repaired_defects_count
+                    retry_triggered = True
+
         restored = restore_structured_blocks(final_masked, block_store)
         adapter_meta = get_adapter(adapter_id)
         return {
@@ -524,6 +647,7 @@ class ReadoutEngine:
             "blockers": list(det["blockers"]),
             "warnings": list(det["warnings"]),
             "prose_slop": compute_prose_slop(final_masked),
+            "craft_defects": craft_defects_count,
             "latency_s": round(time.monotonic() - t0, 3),
             "words": len(restored.split()),
             "retry_triggered": retry_triggered,
@@ -626,6 +750,14 @@ class ReadoutEngine:
         )
         sel_sig = score_input_signals(selection)
         preferred = recommend_section_adapter(sel_sig)
+        preserve_only = bool(
+            taste_presets
+            and (
+                {str(p).strip().lower().replace("-", "_").replace(" ", "_") for p in taste_presets}
+                & {"preserve_voice", "light_touch"}
+            )
+        )
+        verify_craft = not preserve_only
 
         candidates: dict[str, dict[str, Any]] = {}
         if norm_mode == "best_of_2":
@@ -641,6 +773,7 @@ class ReadoutEngine:
                         surrounding_after=surrounding_after,
                         det_retry=det_retry,
                         api_key=api_key,
+                        verify_craft=verify_craft,
                     )
                     for aid in ("ai_deslop", "v3_champion")
                 }
@@ -663,6 +796,7 @@ class ReadoutEngine:
                 surrounding_after=surrounding_after,
                 det_retry=det_retry,
                 api_key=api_key,
+                verify_craft=verify_craft,
             )
             candidates[primary] = cand_primary
             if not cand_primary["det_pass"]:
@@ -676,6 +810,7 @@ class ReadoutEngine:
                     surrounding_after=surrounding_after,
                     det_retry=det_retry,
                     api_key=api_key,
+                    verify_craft=verify_craft,
                 )
                 candidates[other] = cand_other
                 auto_winner, needs_tiebreak, _decision, reason, pair_sim = _select_best_of_2(
@@ -698,6 +833,7 @@ class ReadoutEngine:
                 surrounding_after=surrounding_after,
                 det_retry=det_retry,
                 api_key=api_key,
+                verify_craft=verify_craft,
             )
             auto_winner = norm_mode
             needs_tiebreak = False

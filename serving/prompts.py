@@ -4,6 +4,11 @@ from __future__ import annotations
 from typing import Iterable
 
 from serving.audiences import format_audience_guidance, resolve_audience
+from serving.signals import (
+    DENSE_PARAGRAPH_WORD_LIMIT,
+    LONG_SENTENCE_WORD_LIMIT,
+    analyze_prose_craft,
+)
 
 GROUNDING_RULE = (
     "Treat the source material below as the sole technical ground truth. "
@@ -179,6 +184,67 @@ def _clip_after(text: str, max_chars: int = 140) -> str:
     return s[:max_chars].rstrip() + "..."
 
 
+def _is_preserve_only_presets(taste_presets: Iterable[str] | None) -> bool:
+    if not taste_presets:
+        return False
+    norm = {str(p).strip().lower().replace("-", "_").replace(" ", "_") for p in taste_presets}
+    return bool(norm & {"preserve_voice", "light_touch"})
+
+
+def build_selection_craft_targets(
+    selection_text: str,
+    *,
+    taste_presets: Iterable[str] | None = None,
+) -> list[str]:
+    """Derive concrete, measurable prose-craft targets from the actual selection text."""
+    if _is_preserve_only_presets(taste_presets):
+        return []
+
+    craft = analyze_prose_craft(selection_text)
+    targets: list[str] = []
+
+    ls = craft["long_sentences"]
+    if int(ls["count"]) > 0:
+        n = int(ls["count"])
+        max_w = int(ls["max_words"])
+        targets.append(
+            f"Split {n} long sentence{'s' if n != 1 else ''} (currently {max_w} words; "
+            f"limit is {LONG_SENTENCE_WORD_LIMIT} words) into 2+ shorter sentences of <= 25 words "
+            "each, separated by a period. Keep any leading list/bold prefix intact, and do not "
+            "just trim 1-2 words — break long multi-clause sentences into separate sentences."
+        )
+
+    pv = craft["passive_voice"]
+    if int(pv["count"]) > 0:
+        phrases = ", ".join(f'"{m}"' for m in pv["matches"][:4])
+        targets.append(
+            f"Replace passive construction(s) ({phrases}) with active voice, explicitly naming "
+            "the acting component, caller, or subject."
+        )
+
+    dp = craft["dense_paragraphs"]
+    if int(dp["count"]) > 0:
+        max_w = int(dp["max_words"])
+        targets.append(
+            f"Split this dense {max_w}-word paragraph (limit {DENSE_PARAGRAPH_WORD_LIMIT} words) "
+            "into 2-3 focused paragraphs separated by blank lines (each <= 90 words)."
+        )
+
+    wp = craft["wordy_phrases"]
+    if int(wp["count"]) > 0:
+        phrases = ", ".join(f'"{m}"' for m in wp["matches"][:4])
+        targets.append(f"Replace wordy phrase(s) ({phrases}) with concise, direct verbs.")
+
+    vq = craft["vague_qualifiers"]
+    if int(vq["count"]) > 0:
+        phrases = ", ".join(f'"{m}"' for m in vq["matches"][:4])
+        targets.append(
+            f"Cut vague qualifier(s) ({phrases}) or replace them with concrete technical bounds."
+        )
+
+    return targets
+
+
 def build_selection_prompt(
     selection_text: str,
     *,
@@ -245,8 +311,38 @@ def build_selection_prompt(
     if taste_block:
         parts.append(taste_block)
 
+    craft_targets = build_selection_craft_targets(selection_text, taste_presets=taste_presets)
+    if craft_targets:
+        parts.append(
+            "## Concrete Tightening Targets (Must Satisfy)\n\n"
+            + "\n".join(f"- {t}" for t in craft_targets)
+        )
+
     parts.append(f"## Highlighted Selection to Rewrite\n\n{selection_text.strip()}")
     return "\n\n".join(parts)
+
+
+def build_craft_retry_prompt(
+    prompt_text: str,
+    previous_candidate: str,
+    defects: list[str],
+    *,
+    audience: str = "peer software engineers",
+) -> str:
+    """Build a focused, compact repair prompt editing ``previous_candidate`` directly."""
+    _ = prompt_text  # Original prompt intentionally omitted to avoid re-anchoring to unfixed prose
+    guidance = [
+        f"Make a targeted final edit to the draft below for {audience}.",
+        "Keep every existing improvement (such as paragraph breaks, code spans, identifiers, numbers, and LaTeX formulas), and fix EVERY remaining issue listed below:",
+        *(f"- {d}" for d in defects),
+        "- Do NOT invent new APIs, CLI flags, URLs, or facts.",
+        "- Return ONLY the revised excerpt with no commentary or outer code fences.",
+        "",
+        "## Draft to Fix",
+        "",
+        previous_candidate.strip(),
+    ]
+    return "\n".join(guidance)
 
 
 def build_det_retry_prompt(prompt_text: str, blockers: list[str]) -> str:

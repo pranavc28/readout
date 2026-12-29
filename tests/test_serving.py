@@ -705,7 +705,11 @@ class TestEngineMockedHTTP(unittest.TestCase):
                 text = "Gateways subscribe to invalidation events so stale reads drop below one second while keeping origin load bounded."
             return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
 
-        engine = self._make_mock_engine(handler)
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
         res = engine.polish_selection(
             "It's worth noting that this seamless approach reduces stale reads.",
             surrounding_before="Static 300s TTLs cause stale reads.",
@@ -733,7 +737,11 @@ class TestEngineMockedHTTP(unittest.TestCase):
             text = f"{before}\n\nEvent-driven invalidation removes 300s TTL lag."
             return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
 
-        engine = self._make_mock_engine(handler)
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
         res = engine.polish_selection(
             "This approach ensures seamless invalidation.",
             surrounding_before=before,
@@ -760,7 +768,11 @@ class TestEngineMockedHTTP(unittest.TestCase):
                 text = "Refresh cache entries on version mismatch."
             return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
 
-        engine = self._make_mock_engine(handler)
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
         res = engine.polish_selection(
             "It's worth noting that cache entries refresh on version mismatch.",
             mode="ai_deslop",
@@ -812,7 +824,11 @@ class TestEngineMockedHTTP(unittest.TestCase):
             '    A["Client\\nIDE"] --> B["Server"]\n'
             "```\n"
         )
-        engine = self._make_mock_engine(handler)
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
         res = engine.polish_document(doc, mode="best_of_2", api_key="k")
 
         self.assertEqual(len(seen_prompts), 4)
@@ -867,7 +883,11 @@ class TestEngineMockedHTTP(unittest.TestCase):
             "## Motivation\n\n"
             "It's worth noting that this holistic proposal leverages seamless synergy.\n"
         )
-        engine = self._make_mock_engine(handler)
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
         res = engine.polish_document(doc, mode="routed", det_retry=True, api_key="k")
         self.assertEqual(len(calls), 3)
         sec0 = res["sections"][0]
@@ -884,7 +904,11 @@ class TestEngineMockedHTTP(unittest.TestCase):
             "* Status: **Implemented (Swift 6.0)**\n\n"
             "It's worth noting that this proposal speeds up lookups by 2x.\n"
         )
-        engine = self._make_mock_engine(handler)
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
         res = engine.polish_document(doc, mode="v3_champion", api_key="k")
         self.assertEqual(len(res["sections"]), 1)
         self.assertIn("Implemented (Swift 6.0)", res["rewritten_markdown"])
@@ -2558,6 +2582,67 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
             sc["headline"]["voice_delta_pts"],
             round(sc["headline"]["voice_directness_after"] - sc["headline"]["voice_directness_before"], 1),
         )
+
+    def test_selection_prompt_craft_targets_and_inherent_craft_repair_retry(self) -> None:
+        from serving.prompts import build_selection_prompt
+
+        long_passive = (
+            "When a distributed routing service processes incoming requests across several "
+            "upstream worker pools under heavy production load during peak regional traffic, "
+            "every payload schema is validated and every latency budget is checked before each "
+            "shard is passed to durable storage."
+        )
+        prompt = build_selection_prompt(long_passive)
+        self.assertIn("## Concrete Tightening Targets (Must Satisfy)", prompt)
+        self.assertIn("is passed", prompt)
+        self.assertIn("<= 25 words", prompt)
+
+        # Preserve-voice preset must NOT inject aggressive craft targets
+        preserve_prompt = build_selection_prompt(long_passive, taste_presets=["preserve_voice"])
+        self.assertNotIn("## Concrete Tightening Targets", preserve_prompt)
+
+        # Inherent craft-verification retry escalates conservative v3_champion to ai_deslop
+        calls: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf8"))
+            calls.append(body)
+            if len(calls) == 1:
+                # Attempt 1 leaves both long sentence (>32w) and passive ("is passed") unfixed
+                text = (
+                    "When a distributed routing service processes incoming requests across several "
+                    "upstream worker pools under heavy production load during peak traffic, every "
+                    "payload schema is validated and every latency budget is checked before each "
+                    "shard is passed to durable storage."
+                )
+            else:
+                # Attempt 2 (escalated to ai_deslop) splits sentence and uses active voice
+                text = (
+                    "During peak regional traffic, the distributed routing service validates every payload schema and checks latency budgets across upstream worker pools. "
+                    "It then sends each shard to durable storage."
+                )
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        engine = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        res = engine.polish_selection(
+            long_passive,
+            mode="v3_champion",
+            det_retry=True,
+            use_voice_profile=False,
+            api_key="k",
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertIn("v3_champion", calls[0]["model"])
+        self.assertIn("ai_deslop", calls[1]["model"])
+        self.assertIn("Draft to Fix", calls[1]["messages"][0]["content"])
+        cand = res["candidates"]["v3_champion"]
+        self.assertTrue(cand["retry_triggered"])
+        self.assertTrue(cand["det_pass"])
+        self.assertEqual(cand["craft_defects"], 0)
 
 
 if __name__ == "__main__":
