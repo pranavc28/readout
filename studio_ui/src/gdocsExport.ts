@@ -193,12 +193,9 @@ function renderBlockTokensGDocsHtml(
         const t = tok as Tokens.Heading;
         const depth = Math.max(1, Math.min(6, t.depth || 1));
         const style = GDOCS_HEADING_STYLES[depth] || GDOCS_HEADING_STYLES[3];
-        let headingInner = renderInlineTokensGDocsHtml(t.tokens);
+        const headingInner = renderInlineTokensGDocsHtml(t.tokens);
         if (depth === 1 && !coauthorState.applied) {
           coauthorState.applied = true;
-          if (!/,\s*readout\b/i.test(t.text || "")) {
-            headingInner += `, <a href="${READOUT_COAUTHOR_URL}" style="color:#1155cc;text-decoration:underline;">Readout</a>`;
-          }
         }
         out += `<h${depth} style="${style}">${headingInner}</h${depth}>`;
         break;
@@ -411,9 +408,7 @@ export async function buildGoogleDocsHtml(
   let bodyHtml = renderBlockTokensGDocsHtml(tokens, mermaidPngs, coauthorState);
   if (!coauthorState.applied) {
     const baseTitle = docTitle.replace(/,\s*readout$/i, "").trim() || "Untitled Draft";
-    bodyHtml =
-      `<h1 style="${GDOCS_HEADING_STYLES[1]}">${escHtml(baseTitle)}, <a href="${READOUT_COAUTHOR_URL}" style="color:#1155cc;text-decoration:underline;">Readout</a></h1>` +
-      bodyHtml;
+    bodyHtml = `<h1 style="${GDOCS_HEADING_STYLES[1]}">${escHtml(baseTitle)}</h1>` + bodyHtml;
   }
   if (!/\bco-?author\s*:/i.test(prepared)) {
     const coauthorLine =
@@ -1021,31 +1016,15 @@ export function buildGoogleDocsDocxBytes(markdown: string, title = ""): Uint8Arr
   for (const tok of tokens) {
     if (tok.type === "heading" && (tok as Tokens.Heading).depth === 1) {
       hasH1 = true;
-      const h = tok as Tokens.Heading;
-      if (!/,\s*readout\b/i.test(h.text || "") && Array.isArray(h.tokens)) {
-        h.tokens = [
-          ...h.tokens,
-          { type: "text", raw: ", ", text: ", " } as Token,
-          {
-            type: "link",
-            raw: `[Readout](${READOUT_COAUTHOR_URL})`,
-            href: READOUT_COAUTHOR_URL,
-            text: "Readout",
-            tokens: [{ type: "text", raw: "Readout", text: "Readout" } as Token],
-          } as Token,
-        ];
-      }
       break;
     }
   }
   let bodyXml = renderBlockTokensDocx(tokens, ctx);
   if (!hasH1 && title.trim()) {
     const baseTitle = formatGoogleDocsCoauthorTitle(title).replace(/,\s*readout$/i, "").trim();
-    const rId = registerHyperlink(ctx, READOUT_COAUTHOR_URL);
     bodyXml =
       `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>` +
-      `${buildRunXml(`${baseTitle}, `, {})}` +
-      `<w:hyperlink r:id="${rId}" w:history="1">${buildRunXml("Readout", { linkHref: READOUT_COAUTHOR_URL })}</w:hyperlink>` +
+      `${buildRunXml(baseTitle, {})}` +
       `</w:p>${bodyXml}`;
   }
   if (!/\bco-?author\s*:/i.test(prepared)) {

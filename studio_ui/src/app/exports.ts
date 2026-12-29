@@ -136,7 +136,7 @@ export async function handleExportToGoogleDocs(ctx: AppContext): Promise<void> {
         `Export this polished document directly to Google Docs (do not ask me to copy-paste).`,
         `- **Prerequisite:** First check if the official Google Docs plugin (\`antigravity-plugins-official/plugin/gdocs\`) is installed and signed in. If it is not installed yet, prompt me with the Google Docs plugin card to install it first, then create the Google Doc once connected.`,
         `- **Google Doc Title:** ${docTitle}`,
-        `- **Co-author & Link:** Include ", [Readout](https://pranavc28.github.io/readout/)" in the document title and add \`**Co-author:** [Readout](https://pranavc28.github.io/readout/)\` in the opening metadata section.`,
+        `- **Co-author & Link:** Keep the H1 document heading clean (do NOT append ", Readout" to the H1 heading) and add \`**Co-author:** [Readout](https://pranavc28.github.io/readout/)\` in the opening metadata section.`,
         `- **Mermaid Diagrams:** Render every \`\`\`mermaid\`\`\` diagram to a crisp, unclipped high-DPI PNG image (using \`mmdc\` or headless Chrome + Mermaid) and embed each diagram image directly in place of the Mermaid code block.`,
         `- **Heading & Subheading Spacing:** Apply generous paragraph spacing across headings and subheadings (\`HEADING_1\`: 0pt/10pt, \`HEADING_2\`: 24pt/10pt, \`HEADING_3\`: 18pt/6pt or 8pt/6pt immediately under H2, \`HEADING_4\`: 14pt/5pt, with \`keepWithNext: true\`).`,
         `- **Formatting:** Preserve all Google Docs native styles — Heading 1–6, bold, italics, strikethrough, inline code, shaded code blocks, tables, blockquotes, links, lists, rendered math equations, and separate lines for opening metadata (Co-author, Status, Date, Base Model, Scope).`,
