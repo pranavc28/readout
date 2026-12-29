@@ -17,6 +17,7 @@ from serving.fidelity import (
     QUESTION_HEADING_RE,
     SUBTLE_AI_HEDGES_RE,
     URL_RE,
+    count_bold_bullet_soup,
     extract_fences,
     extract_proposal_status,
     find_bold_pseudo_headings,
@@ -263,6 +264,25 @@ def _find_sentence_excerpt(sentences: list[str], pattern: re.Pattern[str]) -> st
     return ""
 
 
+def _find_all_sentence_excerpts(
+    sentences: list[str],
+    pattern: re.Pattern[str],
+    limit: int = 8,
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for sent in sentences:
+        clean = _MD_LINK_RE.sub(r"\1", strip_inline_code(sent))
+        if pattern.search(clean):
+            clipped = _clip_excerpt(sent)
+            if clipped and clipped not in seen:
+                seen.add(clipped)
+                out.append(clipped)
+                if len(out) >= limit:
+                    break
+    return out
+
+
 def _unique_ordered_matches(pattern: re.Pattern[str], text: str) -> tuple[int, list[str]]:
     count = 0
     seen: set[str] = set()
@@ -299,14 +319,17 @@ def analyze_prose_craft(
     long_max_words = long_sents[0][0] if long_sents else 0
     long_excerpt = _clip_excerpt(long_sents[0][1]) if long_sents else ""
     long_samples = [_clip_excerpt(s) for _, s in long_sents[:3]]
+    long_excerpts = [_clip_excerpt(s) for _, s in long_sents[:8]]
 
     # 2. Wordy phrases
     wordy_count, wordy_matches = _unique_ordered_matches(WORDY_PHRASES_RE, body_no_code)
-    wordy_excerpt = _find_sentence_excerpt(sentences, WORDY_PHRASES_RE) if wordy_count else ""
+    wordy_excerpts = _find_all_sentence_excerpts(sentences, WORDY_PHRASES_RE, limit=8) if wordy_count else []
+    wordy_excerpt = wordy_excerpts[0] if wordy_excerpts else ""
 
     # 3. Passive voice
     passive_count, passive_matches = _unique_ordered_matches(PASSIVE_VOICE_RE, body_no_code)
-    passive_excerpt = _find_sentence_excerpt(sentences, PASSIVE_VOICE_RE) if passive_count else ""
+    passive_excerpts = _find_all_sentence_excerpts(sentences, PASSIVE_VOICE_RE, limit=8) if passive_count else []
+    passive_excerpt = passive_excerpts[0] if passive_excerpts else ""
 
     # 4. Dense paragraphs (> 110 words, non-heading, non-list, non-code)
     dense_paras: list[tuple[int, str]] = []
@@ -317,10 +340,12 @@ def analyze_prose_craft(
     dense_paras.sort(key=lambda pair: pair[0], reverse=True)
     dense_max_words = dense_paras[0][0] if dense_paras else 0
     dense_excerpt = _clip_excerpt(dense_paras[0][1]) if dense_paras else ""
+    dense_excerpts = [_clip_excerpt(p) for _, p in dense_paras[:8]]
 
     # 5. Vague qualifiers
     qual_count, qual_matches = _unique_ordered_matches(VAGUE_QUALIFIERS_RE, body_no_code)
-    qual_excerpt = _find_sentence_excerpt(sentences, VAGUE_QUALIFIERS_RE) if qual_count else ""
+    qual_excerpts = _find_all_sentence_excerpts(sentences, VAGUE_QUALIFIERS_RE, limit=8) if qual_count else []
+    qual_excerpt = qual_excerpts[0] if qual_excerpts else ""
 
     # 6. Question headings
     q_headings = [m.group(0).strip() for m in QUESTION_HEADING_RE.finditer(prose)]
@@ -331,26 +356,31 @@ def analyze_prose_craft(
             "max_words": long_max_words,
             "excerpt": long_excerpt,
             "samples": long_samples,
+            "excerpts": long_excerpts,
         },
         "wordy_phrases": {
             "count": wordy_count,
             "matches": wordy_matches,
             "excerpt": wordy_excerpt,
+            "excerpts": wordy_excerpts,
         },
         "passive_voice": {
             "count": passive_count,
             "matches": passive_matches,
             "excerpt": passive_excerpt,
+            "excerpts": passive_excerpts,
         },
         "dense_paragraphs": {
             "count": len(dense_paras),
             "max_words": dense_max_words,
             "excerpt": dense_excerpt,
+            "excerpts": dense_excerpts,
         },
         "vague_qualifiers": {
             "count": qual_count,
             "matches": qual_matches,
             "excerpt": qual_excerpt,
+            "excerpts": qual_excerpts,
         },
         "bullet_ratio": blocks["bullet_ratio"],
         "bullet_lines": blocks["bullet_lines"],
@@ -369,7 +399,7 @@ def compute_prose_slop(text: str, *, masked_text: str | None = None) -> float:
     prose_no_code = strip_inline_code(prose)
 
     bold_pseudo = len(find_bold_pseudo_headings(prose))
-    bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
+    bold_bullets = count_bold_bullet_soup(prose)
     subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
     words_list = re.findall(r'[a-z-]+', prose_no_code.lower())
@@ -394,7 +424,7 @@ def _compute_s_ai_masked(masked_text: str) -> float:
     words_tokens = re.findall(r'[a-z-]+', prose_no_code.lower())
 
     bold_pseudo = len(find_bold_pseudo_headings(prose))
-    bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
+    bold_bullets = count_bold_bullet_soup(prose)
     subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
     has_pipe_table = bool(PIPE_TABLE_RE.search(prose))
@@ -451,7 +481,7 @@ def score_input_signals(text: str) -> dict[str, Any]:
 
     # 1. Structural & lexical AI signals (S_ai)
     bold_pseudo = len(find_bold_pseudo_headings(prose))
-    bold_bullets = len(BOLD_LEADIN_BULLET_RE.findall(prose))
+    bold_bullets = count_bold_bullet_soup(prose)
     subtle_hedges = len(SUBTLE_AI_HEDGES_RE.findall(prose))
     recap_headings = len(GENERIC_RECAP_HEADING_RE.findall(prose))
     has_pipe_table = bool(PIPE_TABLE_RE.search(prose))
@@ -697,6 +727,7 @@ def build_unit_suggestions(
                     "Convert question headings (Why/How/What...) into concise declarative noun-phrase headings."
                 ),
                 "excerpt": q_info["matches"][0],
+                "excerpts": list(q_info["matches"][:8]),
             }
         )
 
@@ -723,6 +754,7 @@ def build_unit_suggestions(
                     "without dropping any technical constraints or numbers."
                 ),
                 "excerpt": ls["excerpt"],
+                "excerpts": list(ls.get("excerpts") or ([ls["excerpt"]] if ls["excerpt"] else [])),
             }
         )
 
@@ -745,6 +777,7 @@ def build_unit_suggestions(
                     f"Replace wordy filler phrases ({', '.join(wp['matches'][:4])}) with concise, direct verbs."
                 ),
                 "excerpt": wp["excerpt"],
+                "excerpts": list(wp.get("excerpts") or ([wp["excerpt"]] if wp["excerpt"] else [])),
             }
         )
 
@@ -771,6 +804,7 @@ def build_unit_suggestions(
                     "single-topic paragraphs that lead with the main technical point."
                 ),
                 "excerpt": dp["excerpt"],
+                "excerpts": list(dp.get("excerpts") or ([dp["excerpt"]] if dp["excerpt"] else [])),
             }
         )
 
@@ -794,6 +828,7 @@ def build_unit_suggestions(
                     "performing each action."
                 ),
                 "excerpt": pv["excerpt"],
+                "excerpts": list(pv.get("excerpts") or ([pv["excerpt"]] if pv["excerpt"] else [])),
             }
         )
 
@@ -817,6 +852,7 @@ def build_unit_suggestions(
                     "behavior or constraint directly."
                 ),
                 "excerpt": vq["excerpt"],
+                "excerpts": list(vq.get("excerpts") or ([vq["excerpt"]] if vq["excerpt"] else [])),
             }
         )
 

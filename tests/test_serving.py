@@ -2428,6 +2428,78 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
         self.assertEqual(by_id["bold_pseudo_headings"]["before"], 0)
         self.assertEqual(by_id["bold_pseudo_headings"]["after"], 0)
 
+    def test_bold_bullet_soup_per_section_parity_and_multi_excerpts(self) -> None:
+        # Two separate sections with 3 bold bullets each should NOT trigger global bullet soup
+        split_doc = (
+            "# Spec\n\n"
+            "## 1. Routing\n\n"
+            "- **Hot chunk:** Route directly.\n"
+            "- **Warm chunk:** Route carefully.\n"
+            "- **Clean chunk:** Keep steady.\n\n"
+            "## 2. Tests\n\n"
+            "- **Unit tests:** Check routing rules.\n"
+            "- **Offline eval:** Check accuracy.\n"
+            "- **Hybrid test:** Check mixed edits.\n"
+        )
+        sig = score_input_signals(split_doc)
+        self.assertEqual(sig["prose_slop"], 0.0)
+        self.assertEqual(compute_voice_directness(split_doc), 100.0)
+        sc = compute_scorecard(split_doc, split_doc)
+        by_id = {m["id"]: m for m in sc["metrics"]}
+        self.assertEqual(by_id["bold_bullets"]["before"], 0)
+
+        # Single section with 4+ bold bullets MUST still trigger bullet soup + suggestion
+        soup_doc = (
+            "# Spec\n\n"
+            "## 1. Routing\n\n"
+            "- **Hot chunk:** Route directly.\n"
+            "- **Warm chunk:** Route carefully.\n"
+            "- **Clean chunk:** Keep steady.\n"
+            "- **Fallback chunk:** Use default.\n"
+        )
+        self.assertGreater(score_input_signals(soup_doc)["prose_slop"], 0.0)
+        soup_sugs = build_tightening_suggestions(soup_doc)
+        self.assertTrue(any(s["kind"] == "slop" for s in soup_sugs))
+
+        # Multi-hit long_sentences suggestion carries all matching excerpts
+        long_a = (
+            "When a distributed routing service processes incoming requests across several "
+            "upstream worker pools under heavy production load, it validates every payload "
+            "schema, enforces backpressure limits, and tracks latency budgets carefully before "
+            "dispatching each shard to durable storage."
+        )
+        long_b = (
+            "If an individual worker fails to respond before the configured deadline expires, "
+            "the coordinator cancels the outstanding attempt and immediately retries the exact "
+            "same request against a healthy standby replica in another availability zone without "
+            "dropping ordering guarantees."
+        )
+        multi_doc = f"# Spec\n\n## 1. Architecture\n\n{long_a} {long_b}\n"
+        sugs = build_tightening_suggestions(multi_doc)
+        ls_sugs = [s for s in sugs if s["kind"] == "long_sentences"]
+        self.assertEqual(len(ls_sugs), 1)
+        self.assertEqual(len(ls_sugs[0].get("excerpts") or []), 2)
+
+    def test_app_export_google_docs_mcp_tool_no_name_error(self) -> None:
+        srv = create_mcp_server(draft_store=DraftStore())
+
+        async def _run() -> Any:
+            return await srv.call_tool(
+                "app_export_google_docs",
+                {
+                    "title": "Architecture Spec",
+                    "html": "<h1>Architecture Spec</h1><p>Direct prose.</p>",
+                    "markdown": "# Architecture Spec\n\nDirect prose.\n",
+                },
+            )
+
+        res = asyncio.run(_run())
+        self.assertFalse(res.is_error, f"app_export_google_docs errored: {res.content}")
+        payload = res.structured_content
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(payload.get("title"), "Architecture Spec, Readout")
+        self.assertIn("configured", payload)
+
 
 if __name__ == "__main__":
     unittest.main()

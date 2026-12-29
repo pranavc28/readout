@@ -65,6 +65,19 @@ def find_bold_pseudo_headings(prose: str) -> list[str]:
                 continue
             matches.append(line)
     return matches
+
+
+def count_bold_bullet_soup(prose: str) -> int:
+    """Count bold-leadin bullets only in sections with >= 4 items (matches per-section suggestions)."""
+    if not prose:
+        return 0
+    chunks = re.split(r'(?m)(?=^##\s+)', prose)
+    total = 0
+    for chunk in chunks:
+        n = len(BOLD_LEADIN_BULLET_RE.findall(chunk))
+        if n >= 4:
+            total += n
+    return total
 GENERIC_RECAP_HEADING_RE = re.compile(
     r'^#{2,3}\s+(?:Conclusion|Final Thoughts|Key Takeaways|Executive Summary|Summary and Next Steps)\s*$',
     re.M | re.I,
@@ -500,10 +513,10 @@ def check_pair(
         warnings.append(f'bold_pseudo_headings: {len(bold_pseudo)} paragraph(s) start with **Label:** instead of ### heading')
         ai_slop_flags.append(f'bold_pseudo_headings:{len(bold_pseudo)}')
 
-    bold_bullets = BOLD_LEADIN_BULLET_RE.findall(cand_prose)
-    if len(bold_bullets) >= 4:
-        warnings.append(f'bold_leadin_bullet_soup: {len(bold_bullets)} bullets use `- **Label:**` pattern')
-        ai_slop_flags.append(f'bold_bullets:{len(bold_bullets)}')
+    bold_bullets_count = count_bold_bullet_soup(cand_prose)
+    if bold_bullets_count >= 4:
+        warnings.append(f'bold_leadin_bullet_soup: {bold_bullets_count} bullets use `- **Label:**` pattern')
+        ai_slop_flags.append(f'bold_bullets:{bold_bullets_count}')
 
     src_bold_bullet_lines = [
         ln for ln in src_prose.splitlines()
@@ -527,7 +540,7 @@ def check_pair(
 
     ai_slop_score = round(
         0.35 * min(len(bold_pseudo), 4)
-        + 0.15 * max(0, len(bold_bullets) - 3)
+        + 0.15 * max(0, bold_bullets_count - 3)
         + 0.18 * min(len(subtle_hedges), 6)
         + (0.5 if 'pipe_table' in ai_slop_flags else 0.0)
         + (0.5 if 'generic_recap_heading' in ai_slop_flags else 0.0)

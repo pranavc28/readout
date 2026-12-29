@@ -211,6 +211,7 @@ export interface TighteningSuggestion {
   detail: string;
   suggested_note: string;
   excerpt?: string;
+  excerpts?: string[];
 }
 
 export interface VoiceProfile {

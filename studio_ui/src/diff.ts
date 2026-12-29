@@ -197,30 +197,28 @@ function compactDiffTokens(tokens: DiffToken[]): DiffToken[] {
 
 function formatInlineEmphasis(escaped: string): string {
   // Format balanced **bold** and *italic* cleanly inside already-escaped prose chunks
-  // (never crosses code spans because formatDiffText splits on backticks first).
+  // (inline code spans are protected by placeholder tokens so italics can span inline code).
   return escaped
     .replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
 }
 
 function formatDiffText(raw: string): string {
-  // Render balanced inline backtick code spans cleanly as <code> without raw backticks,
-  // and render **bold** / *italic* cleanly in surrounding prose so Diff matches rendered text.
-  const parts: string[] = [];
-  const codeRe = /`([^`\n]+)`/g;
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-  while ((match = codeRe.exec(raw)) !== null) {
-    if (match.index > lastIdx) {
-      parts.push(formatInlineEmphasis(escapeHtml(raw.slice(lastIdx, match.index))));
-    }
-    parts.push(`<code class="diff-inline-code">${escapeHtml(match[1])}</code>`);
-    lastIdx = match.index + match[0].length;
-  }
-  if (lastIdx < raw.length) {
-    parts.push(formatInlineEmphasis(escapeHtml(raw.slice(lastIdx))));
-  }
-  return parts.join("");
+  // Stash balanced inline backtick code spans before running **bold** / *italic* formatting
+  // so emphasis wrapping inline code (e.g., *"call `polish_document`..."*) renders cleanly
+  // with zero stray asterisks.
+  const codeSpans: string[] = [];
+  const withPlaceholders = raw.replace(/`([^`\n]+)`/g, (_match, inner: string) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code class="diff-inline-code">${escapeHtml(inner)}</code>`);
+    return `\uE000DIFFCODE${idx}\uE001`;
+  });
+
+  const formatted = formatInlineEmphasis(escapeHtml(withPlaceholders));
+  if (codeSpans.length === 0) return formatted;
+  return formatted.replace(/\uE000DIFFCODE(\d+)\uE001/g, (_match, idxStr: string) => {
+    return codeSpans[Number(idxStr)] ?? "";
+  });
 }
 
 interface DiffPiece {

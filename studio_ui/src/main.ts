@@ -518,6 +518,7 @@ class ReadoutApp {
   private prefetchCache = new Map<string, { selectionText: string; result: PolishSelectionResult }>();
   private prefetchGeneration = 0;
   private prefetchInFlight = new Map<string, Promise<PolishSelectionResult | null>>();
+  private pendingAcceptPrevCount: number | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -1725,16 +1726,67 @@ class ReadoutApp {
   // Actionable Tightening Suggestions Helpers
   // ========================================================================
 
+  private inferAgentSemanticKinds(s: TighteningSuggestion): Set<string> {
+    const kinds = new Set<string>();
+    const text = `${s.title || ""} ${s.detail || ""} ${s.suggested_note || ""}`.toLowerCase();
+    if (/(break\s+up|split).*(dense\s+)?paragraph|wall\s+of\s+prose|into\s+\d+[–-]\d+\s+.*paragraphs/.test(text)) {
+      kinds.add("dense_paragraphs");
+    }
+    if (/long\s+sentence|multi-clause|over\s+\d+\s*words/.test(text)) {
+      kinds.add("long_sentences");
+    }
+    if (/passive\s+(voice|construction)|active\s+voice/.test(text)) {
+      kinds.add("passive_voice");
+    }
+    if (/vague\s+qualifier|softener|hedg/.test(text)) {
+      kinds.add("vague_qualifiers");
+    }
+    if (/wordy\s+phrase|filler\s+phrase/.test(text)) {
+      kinds.add("wordy_phrases");
+    }
+    if (/bold[- ]?lead[- ]?in|bullet\s+soup|pseudo[- ]?heading|ai\s+framing|recap\s+heading/.test(text)) {
+      kinds.add("slop");
+    }
+    if (/question\s+heading/.test(text)) {
+      kinds.add("question_heading");
+    }
+    return kinds;
+  }
+
   private getAllRawSuggestions(): EnrichedSuggestion[] {
     const out: EnrichedSuggestion[] = [];
     const seen = new Set<string>();
+    const agentBlockKinds = new Set<string>();
 
     const pushUnique = (s: TighteningSuggestion, isAgent = false) => {
       if (!s || !s.title) return;
       const stableId = s.id || `${s.sec_idx ?? "doc"}::${s.kind}::${s.title.toLowerCase()}`;
       if (seen.has(stableId)) return;
+
+      const enriched: EnrichedSuggestion = { ...s, id: stableId, isAgent };
+
+      if (isAgent) {
+        const inferredKinds = this.inferAgentSemanticKinds(s);
+        if (inferredKinds.size > 0 && this.parsed.blocks.length > 0) {
+          const target = this.resolveSuggestionTarget(enriched);
+          const blkId = target.primaryBlock?.id;
+          if (blkId !== undefined) {
+            for (const k of inferredKinds) {
+              agentBlockKinds.add(`${blkId}::${k}`);
+            }
+          }
+        }
+      } else if (agentBlockKinds.size > 0 && this.parsed.blocks.length > 0) {
+        // Avoid double-counting when an Agent card already covers the exact same block + clarity kind
+        const target = this.resolveSuggestionTarget(enriched);
+        const blkId = target.primaryBlock?.id;
+        if (blkId !== undefined && agentBlockKinds.has(`${blkId}::${s.kind}`)) {
+          return;
+        }
+      }
+
       seen.add(stableId);
-      out.push({ ...s, id: stableId, isAgent });
+      out.push(enriched);
     };
 
     for (const s of this.state.agentSuggestions) {
@@ -2220,20 +2272,31 @@ class ReadoutApp {
 
     const rawTargets: BatchTarget[] = [];
     for (const s of targets) {
-      const surgical = this.findSurgicalSelectionForSuggestion(s);
-      if (!surgical) continue;
-      const { sel } = surgical;
       const note = (s.suggested_note || s.title).trim();
-      const initialMode = this.chooseInitialAdapterForSuggestion(s, sel.text);
-      rawTargets.push({
-        startOffset: sel.startOffset,
-        endOffset: sel.endOffset,
-        label: sel.label,
-        granularity: sel.granularity,
-        notes: note ? [note] : [],
-        suggestionIds: [s.id],
-        initialMode,
-      });
+      const excerptList: Array<string | undefined> =
+        Array.isArray(s.excerpts) && s.excerpts.length > 0
+          ? s.excerpts
+          : [s.excerpt];
+      const seenSpanKeys = new Set<string>();
+      for (const ex of excerptList) {
+        const probe: TighteningSuggestion = ex ? { ...s, excerpt: ex } : s;
+        const surgical = this.findSurgicalSelectionForSuggestion(probe);
+        if (!surgical) continue;
+        const { sel } = surgical;
+        const spanKey = `${sel.startOffset}:${sel.endOffset}`;
+        if (seenSpanKeys.has(spanKey)) continue;
+        seenSpanKeys.add(spanKey);
+        const initialMode = this.chooseInitialAdapterForSuggestion(s, sel.text);
+        rawTargets.push({
+          startOffset: sel.startOffset,
+          endOffset: sel.endOffset,
+          label: sel.label,
+          granularity: sel.granularity,
+          notes: note ? [note] : [],
+          suggestionIds: [s.id],
+          initialMode,
+        });
+      }
     }
 
     if (rawTargets.length === 0) {
@@ -2487,9 +2550,18 @@ class ReadoutApp {
       this.state.agentSuggestions = this.state.agentSuggestions.filter(
         (s) => !appliedIds.has(s.id),
       );
+      // Only suppress completed single-hit or full-run IDs; if stopped early, let re-inspect
+      // keep partially-processed multi-hit cards visible so nothing stays silently unfixed.
+      const multiHitIds = new Set(
+        targets
+          .filter((t) => !t.isAgent && (t.excerpts?.length ?? 1) > 1)
+          .map((t) => t.id),
+      );
       for (const sid of appliedIds) {
-        this.state.acceptedSuggestionIds.add(sid);
-        this.state.deselectedSuggestionIds.delete(sid);
+        if (!wasStopped || !multiHitIds.has(sid)) {
+          this.state.acceptedSuggestionIds.add(sid);
+          this.state.deselectedSuggestionIds.delete(sid);
+        }
       }
 
       this.state.sessionStats.editsAccepted += completedReplacements.length;
@@ -2971,7 +3043,8 @@ class ReadoutApp {
               const aiCand = stronger.candidates.ai_deslop;
               const aiHasDiff = Boolean(aiCand && this.hasMeaningfulChange(sel.text, aiCand.markdown));
               if (!aiHasDiff && !primaryHasDiff) {
-                this.removeNoOpSuggestion(s.id, false);
+                // Never silently remove suggestions during background prefetch — keep counts stable
+                // until the user explicitly acts on or dismisses a card.
                 return null;
               }
               if (aiCand) {
@@ -2991,7 +3064,6 @@ class ReadoutApp {
                 };
               }
             } else if (initialMode === "ai_deslop" && !primaryHasDiff) {
-              this.removeNoOpSuggestion(s.id, false);
               return null;
             }
 
@@ -3451,6 +3523,17 @@ class ReadoutApp {
       const result = await this.bridge.inspectDocument(this.state.markdown);
       if (reqId !== this.inspectRequestSeq) return;
       this.state.inspection = result;
+      if (this.pendingAcceptPrevCount !== null) {
+        const afterCount = this.getAllSuggestions().length;
+        const resolved = this.pendingAcceptPrevCount - afterCount;
+        this.pendingAcceptPrevCount = null;
+        if (resolved > 1) {
+          this.showToast(`Edit applied · resolved ${resolved} overlapping cues`, {
+            undoable: true,
+            durationMs: 6000,
+          });
+        }
+      }
       if (this.state.lastBatchSummary && this.state.lastBatchSummary.remainingAfter === null) {
         this.state.lastBatchSummary = {
           ...this.state.lastBatchSummary,
@@ -3860,14 +3943,22 @@ class ReadoutApp {
       this.state.sessionStats.steadyPicks += 1;
     }
 
+    const prevSuggestionCount = this.getAllSuggestions().length;
     if (this.state.activeSuggestionId) {
       const acceptedId = this.state.activeSuggestionId;
-      this.state.acceptedSuggestionIds.add(acceptedId);
-      this.state.deselectedSuggestionIds.delete(acceptedId);
+      const acceptedSug = this.getAllRawSuggestions().find((s) => s.id === acceptedId);
+      const isMultiHitClarity = Boolean(
+        acceptedSug && !acceptedSug.isAgent && (acceptedSug.excerpts?.length ?? 1) > 1,
+      );
+      if (!isMultiHitClarity) {
+        this.state.acceptedSuggestionIds.add(acceptedId);
+        this.state.deselectedSuggestionIds.delete(acceptedId);
+      }
       this.state.agentSuggestions = this.state.agentSuggestions.filter(
         (s) => s.id !== acceptedId,
       );
     }
+    this.pendingAcceptPrevCount = prevSuggestionCount;
 
     // Quietly record take choice into voice.md if voice memory is active
     void this.recordTakeChoiceQuietly(adapter === "ai_deslop" ? "crisp" : "steady");
