@@ -248,7 +248,11 @@ class ReadoutEngine:
             if self._http_client is None:
                 self._http_client = httpx.Client(
                     timeout=httpx.Timeout(self.timeout_s, connect=20.0),
-                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                    limits=httpx.Limits(
+                        max_connections=32,
+                        max_keepalive_connections=16,
+                        keepalive_expiry=30.0,
+                    ),
                 )
                 self._owns_http_client = True
             return self._http_client
@@ -305,7 +309,20 @@ class ReadoutEngine:
             "Content-Type": "application/json",
         }
         client = self._get_http_client()
-        resp = client.post(url, json=payload, headers=headers)
+        resp: httpx.Response | None = None
+        for attempt in range(2):
+            try:
+                resp = client.post(url, json=payload, headers=headers)
+                if resp.status_code in (502, 503, 504) and attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                break
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError):
+                if attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                raise
+        assert resp is not None
         if resp.status_code >= 400:
             snippet = resp.text[:400].replace(resolved_key, "[REDACTED]")
             raise RuntimeError(f"Tinker OAI API error ({resp.status_code}): {snippet}")

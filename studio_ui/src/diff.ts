@@ -195,21 +195,30 @@ function compactDiffTokens(tokens: DiffToken[]): DiffToken[] {
   return out;
 }
 
+function formatInlineEmphasis(escaped: string): string {
+  // Format balanced **bold** and *italic* cleanly inside already-escaped prose chunks
+  // (never crosses code spans because formatDiffText splits on backticks first).
+  return escaped
+    .replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
+}
+
 function formatDiffText(raw: string): string {
-  // Render balanced inline backtick code spans cleanly as <code> without raw backticks
+  // Render balanced inline backtick code spans cleanly as <code> without raw backticks,
+  // and render **bold** / *italic* cleanly in surrounding prose so Diff matches rendered text.
   const parts: string[] = [];
   const codeRe = /`([^`\n]+)`/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   while ((match = codeRe.exec(raw)) !== null) {
     if (match.index > lastIdx) {
-      parts.push(escapeHtml(raw.slice(lastIdx, match.index)));
+      parts.push(formatInlineEmphasis(escapeHtml(raw.slice(lastIdx, match.index))));
     }
     parts.push(`<code class="diff-inline-code">${escapeHtml(match[1])}</code>`);
     lastIdx = match.index + match[0].length;
   }
   if (lastIdx < raw.length) {
-    parts.push(escapeHtml(raw.slice(lastIdx)));
+    parts.push(formatInlineEmphasis(escapeHtml(raw.slice(lastIdx))));
   }
   return parts.join("");
 }

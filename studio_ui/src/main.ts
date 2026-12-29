@@ -2767,14 +2767,18 @@ class ReadoutApp {
         if (sevDiff !== 0) return sevDiff;
         return Boolean(a.isAgent) === Boolean(b.isAgent) ? 0 : a.isAgent ? -1 : 1;
       })
-      .slice(0, 6);
+      .slice(0, 4);
 
     if (candidates.length === 0) return;
 
     const runQueue = async () => {
-      const concurrency = 3;
+      const concurrency = 2;
       for (let i = 0; i < candidates.length; i += concurrency) {
         if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, 250));
+          if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+        }
         const slice = candidates.slice(i, i + concurrency);
         await Promise.all(
           slice.map(async (s) => {
@@ -3296,6 +3300,9 @@ class ReadoutApp {
     const activeMode: SelectionPolishMode = overrideMode ?? this.state.selectionMode ?? "v3_champion";
     const selectionSnapshotText = sel.text;
 
+    // Pause background prefetch so interactive user rewrites never contend over HTTP/2
+    this.prefetchGeneration += 1;
+
     this.state.floatingPill = null;
     this.renderFloatingPill();
     this.state.errorBanner = null;
@@ -3413,7 +3420,7 @@ class ReadoutApp {
         this.showToast("Saved note to My Voice");
       }
     } catch (err) {
-      this.state.errorBanner = err instanceof Error ? err.message : String(err);
+      this.state.errorBanner = this.formatRequestError(err);
     } finally {
       this.state.polishingSelection = false;
       this.stopElapsedTimer();
@@ -3425,11 +3432,24 @@ class ReadoutApp {
     }
   }
 
+  private formatRequestError(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
+    if (
+      /http2:|client connection lost|rejected by transport|connection reset|unexpected eof|broken pipe|failed to fetch|502|503|504/i.test(
+        raw,
+      )
+    ) {
+      return "Connection to the readout server briefly dropped after automatic retries. Click the button once more to reconnect.";
+    }
+    return raw;
+  }
+
   private async runTryStrongerRewrite(): Promise<void> {
     const sel = this.state.selection;
     const existing = this.state.selectionResult;
     if (!sel || !existing || this.state.polishingSelection || this.state.polishingDoc) return;
 
+    this.prefetchGeneration += 1;
     const effectiveGuidance =
       this.state.userGuidance.trim() || this.state.activeSuggestionGuidance.trim();
     const selectionSnapshotText = sel.text;
@@ -3480,7 +3500,7 @@ class ReadoutApp {
         this.state.narrowActiveCandidate = "ai_deslop";
       }
     } catch (err) {
-      this.state.errorBanner = err instanceof Error ? err.message : String(err);
+      this.state.errorBanner = this.formatRequestError(err);
     } finally {
       this.state.polishingSelection = false;
       this.stopElapsedTimer();
@@ -3505,6 +3525,7 @@ class ReadoutApp {
       this.renderCanvasPaper();
     }
 
+    this.prefetchGeneration += 1;
     this.state.floatingPill = null;
     this.renderFloatingPill();
     this.state.errorBanner = null;
@@ -3556,7 +3577,7 @@ class ReadoutApp {
           : `Full Rewrite ready in ${result.wall_latency_s.toFixed(1)}s`,
       );
     } catch (err) {
-      this.state.errorBanner = err instanceof Error ? err.message : String(err);
+      this.state.errorBanner = this.formatRequestError(err);
     } finally {
       this.state.polishingDoc = false;
       this.stopElapsedTimer();
@@ -4930,7 +4951,7 @@ class ReadoutApp {
       viewMode === "diff"
         ? diff.html
         : isSurgicalSubspan && !hasMultiParagraphOutput
-          ? `<ins class="diff-ins">${renderInlineSnippetHtml(activeCand.markdown)}</ins>`
+          ? `<span class="doc-after-clean">${renderInlineSnippetHtml(activeCand.markdown)}</span>`
           : renderInlineMarkdownHtml(activeCand.markdown, ICONS.lock);
 
     const frame = document.createElement("section");
@@ -4961,9 +4982,9 @@ class ReadoutApp {
     const actionBarHtml = `
       <div class="${isSurgicalSubspan ? "doc-inline-action-bar" : "doc-inline-diff-bar"}">
         <div class="doc-inline-diff-left">
-          <div class="inline-diff-pills" role="group" aria-label="Diff or preview">
-            <button type="button" class="inline-diff-pill ${viewMode === "diff" ? "active" : ""}" data-inline-view="diff">Diff</button>
-            <button type="button" class="inline-diff-pill ${viewMode === "clean" ? "active" : ""}" data-inline-view="clean">Preview</button>
+          <div class="inline-diff-pills" role="group" aria-label="Diff or after view">
+            <button type="button" class="inline-diff-pill ${viewMode === "diff" ? "active" : ""}" data-inline-view="diff" title="Show inline word and paragraph changes">Diff</button>
+            <button type="button" class="inline-diff-pill ${viewMode === "clean" ? "active" : ""}" data-inline-view="clean" title="Show the clean rewritten text after accepting">After</button>
           </div>
           ${deltaHtml}
         </div>
@@ -6026,7 +6047,7 @@ class ReadoutApp {
                 <span class="review-control-label">${escapeHtml(adapterLabel(activeId))} · ${hasDiff ? escapeHtml(this.formatDiffDeltaLabel(res.selection, activeCand.markdown, diff)) : "No changes"}</span>
                 <div class="segmented" role="tablist" aria-label="Diff or preview">
                   <button type="button" class="segmented-btn ${this.state.selectionResultView === "diff" ? "active" : ""}" data-sel-res-view="diff">Diff</button>
-                  <button type="button" class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">Preview</button>
+                  <button type="button" class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">After</button>
                 </div>
               </div>
               <div class="mobile-mirror-body ${this.state.selectionResultView === "diff" ? "diff-surface" : "clean-prose-surface"}">

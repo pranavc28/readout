@@ -162,6 +162,18 @@ export interface BridgeCallbacks {
   onThemeChanged?: (theme: ThemeMode) => void;
 }
 
+const TRANSIENT_TRANSPORT_RE =
+  /http2:|client connection lost|rejected by transport|connection reset|unexpected eof|\beof\b|broken pipe|bad gateway|service unavailable|gateway timeout|\b502\b|\b503\b|\b504\b|failed to fetch|networkerror|econnreset|etimedout|socket hang up/i;
+
+function isTransientTransportError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return TRANSIENT_TRANSPORT_RE.test(msg);
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class ReadoutBridge {
   private app: App | null = null;
   private openaiHost: OpenAiWidgetHost | null = null;
@@ -402,18 +414,33 @@ export class ReadoutBridge {
     args: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<T> {
-    if (this.mode === "mcp" && this.app) {
-      const res = await this.app.callServerTool(
-        { name, arguments: args },
-        timeoutMs ? { timeout: timeoutMs } : undefined,
-      );
-      return parseToolResult<T>(res, name);
+    const retryDelays = [350, 1000];
+    let lastErr: unknown;
+
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        if (this.mode === "mcp" && this.app) {
+          const res = await this.app.callServerTool(
+            { name, arguments: args },
+            timeoutMs ? { timeout: timeoutMs } : undefined,
+          );
+          return parseToolResult<T>(res, name);
+        }
+        if (this.mode === "openai" && this.openaiHost?.callTool) {
+          const raw = await this.openaiHost.callTool(name, args);
+          return parseOpenAiToolResult<T>(raw, name);
+        }
+        throw new Error(`No host bridge available for tool ${name}.`);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < retryDelays.length && isTransientTransportError(err)) {
+          await sleepMs(retryDelays[attempt]);
+          continue;
+        }
+        throw err;
+      }
     }
-    if (this.mode === "openai" && this.openaiHost?.callTool) {
-      const raw = await this.openaiHost.callTool(name, args);
-      return parseOpenAiToolResult<T>(raw, name);
-    }
-    throw new Error(`No host bridge available for tool ${name}.`);
+    throw lastErr;
   }
 
   private resolveWebUrl(path: string): string {
@@ -439,10 +466,33 @@ export class ReadoutBridge {
       headers.set("X-Tinker-API-Key", byok);
     }
 
-    const res = await fetch(this.resolveWebUrl(path), {
-      ...init,
-      headers,
-    });
+    const retryDelays = [350, 1000];
+    let res: Response | null = null;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        res = await fetch(this.resolveWebUrl(path), {
+          ...init,
+          headers,
+        });
+        if (
+          (res.status === 502 || res.status === 503 || res.status === 504) &&
+          attempt < retryDelays.length
+        ) {
+          await sleepMs(retryDelays[attempt]);
+          continue;
+        }
+        break;
+      } catch (err) {
+        if (attempt < retryDelays.length && isTransientTransportError(err)) {
+          await sleepMs(retryDelays[attempt]);
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!res) {
+      throw new Error("Request failed to reach Readout server.");
+    }
 
     const rawText = await res.text();
     let parsed: unknown = null;

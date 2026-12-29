@@ -4662,6 +4662,13 @@ mark.readout-cue-mark.sev-low:hover {
   justify-content: center;
 }
 
+.doc-after-clean {
+  background: rgba(22, 163, 74, 0.08);
+  border-bottom: 1.5px solid rgba(22, 163, 74, 0.35);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
 /* ==========================================================================
    Stitch Single-CTA Workstreams (Review, Accepted End State, Manual Highlight)
    ========================================================================== */
