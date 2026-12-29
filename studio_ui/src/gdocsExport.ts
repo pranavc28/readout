@@ -2,6 +2,8 @@ import { marked, type Token, type Tokens } from "marked";
 import { normalizeNewlines, preserveMetadataLineBreaks } from "./markdown";
 import { formatLatexToReadableText } from "./math";
 
+export const READOUT_COAUTHOR_URL = "https://pranavc28.github.io/readout/";
+
 /**
  * Formats the exported Google Docs title with `, Readout` as co-author.
  */
@@ -60,10 +62,10 @@ export function sanitizeExportFilename(title: string, ext: string): string {
 // ============================================================================
 
 const GDOCS_HEADING_STYLES: Record<number, string> = {
-  1: "font-family:Arial,sans-serif;font-size:20pt;font-weight:400;line-height:1.25;color:#000000;margin:20pt 0 6pt 0;",
-  2: "font-family:Arial,sans-serif;font-size:16pt;font-weight:400;line-height:1.3;color:#000000;margin:18pt 0 6pt 0;",
-  3: "font-family:Arial,sans-serif;font-size:14pt;font-weight:400;line-height:1.35;color:#434343;margin:16pt 0 4pt 0;",
-  4: "font-family:Arial,sans-serif;font-size:12pt;font-weight:400;line-height:1.4;color:#666666;margin:14pt 0 4pt 0;",
+  1: "font-family:Arial,sans-serif;font-size:20pt;font-weight:400;line-height:1.25;color:#000000;margin:0 0 10pt 0;",
+  2: "font-family:Arial,sans-serif;font-size:16pt;font-weight:400;line-height:1.3;color:#000000;margin:24pt 0 10pt 0;",
+  3: "font-family:Arial,sans-serif;font-size:14pt;font-weight:400;line-height:1.35;color:#434343;margin:18pt 0 6pt 0;",
+  4: "font-family:Arial,sans-serif;font-size:12pt;font-weight:400;line-height:1.4;color:#666666;margin:14pt 0 5pt 0;",
   5: "font-family:Arial,sans-serif;font-size:11pt;font-weight:400;line-height:1.4;color:#666666;margin:12pt 0 4pt 0;",
   6: "font-family:Arial,sans-serif;font-size:11pt;font-weight:400;font-style:italic;line-height:1.4;color:#666666;margin:12pt 0 4pt 0;",
 };
@@ -195,7 +197,7 @@ function renderBlockTokensGDocsHtml(
         if (depth === 1 && !coauthorState.applied) {
           coauthorState.applied = true;
           if (!/,\s*readout\b/i.test(t.text || "")) {
-            headingInner += `, <a href="" style="color:#1155cc;text-decoration:none;">Readout</a>`;
+            headingInner += `, <a href="${READOUT_COAUTHOR_URL}" style="color:#1155cc;text-decoration:underline;">Readout</a>`;
           }
         }
         out += `<h${depth} style="${style}">${headingInner}</h${depth}>`;
@@ -410,8 +412,16 @@ export async function buildGoogleDocsHtml(
   if (!coauthorState.applied) {
     const baseTitle = docTitle.replace(/,\s*readout$/i, "").trim() || "Untitled Draft";
     bodyHtml =
-      `<h1 style="${GDOCS_HEADING_STYLES[1]}">${escHtml(baseTitle)}, <a href="" style="color:#1155cc;text-decoration:none;">Readout</a></h1>` +
+      `<h1 style="${GDOCS_HEADING_STYLES[1]}">${escHtml(baseTitle)}, <a href="${READOUT_COAUTHOR_URL}" style="color:#1155cc;text-decoration:underline;">Readout</a></h1>` +
       bodyHtml;
+  }
+  if (!/\bco-?author\s*:/i.test(prepared)) {
+    const coauthorLine =
+      `<p style="font-family:Arial,sans-serif;font-size:11pt;line-height:1.4;color:#000000;margin:4pt 0 8pt 0;">` +
+      `<strong style="font-weight:700;">Co-author:</strong> ` +
+      `<a href="${READOUT_COAUTHOR_URL}" style="color:#1155cc;text-decoration:underline;">Readout</a>` +
+      `</p>`;
+    bodyHtml = bodyHtml.replace(/(<\/h1>)/i, `$1${coauthorLine}`);
   }
 
   const html =
@@ -835,22 +845,22 @@ const DOCX_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading1">
     <w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>
-    <w:pPr><w:keepNext/><w:spacing w:before="360" w:after="120"/><w:outlineLvl w:val="0"/></w:pPr>
+    <w:pPr><w:keepNext/><w:spacing w:before="0" w:after="200"/><w:outlineLvl w:val="0"/></w:pPr>
     <w:rPr><w:sz w:val="40"/><w:szCs w:val="40"/><w:color w:val="000000"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading2">
     <w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>
-    <w:pPr><w:keepNext/><w:spacing w:before="320" w:after="120"/><w:outlineLvl w:val="1"/></w:pPr>
+    <w:pPr><w:keepNext/><w:spacing w:before="480" w:after="200"/><w:outlineLvl w:val="1"/></w:pPr>
     <w:rPr><w:sz w:val="32"/><w:szCs w:val="32"/><w:color w:val="000000"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading3">
     <w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>
-    <w:pPr><w:keepNext/><w:spacing w:before="280" w:after="80"/><w:outlineLvl w:val="2"/></w:pPr>
+    <w:pPr><w:keepNext/><w:spacing w:before="360" w:after="120"/><w:outlineLvl w:val="2"/></w:pPr>
     <w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/><w:color w:val="434343"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading4">
     <w:name w:val="heading 4"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>
-    <w:pPr><w:keepNext/><w:spacing w:before="240" w:after="80"/><w:outlineLvl w:val="3"/></w:pPr>
+    <w:pPr><w:keepNext/><w:spacing w:before="280" w:after="100"/><w:outlineLvl w:val="3"/></w:pPr>
     <w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:color w:val="666666"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading5">
@@ -1013,15 +1023,39 @@ export function buildGoogleDocsDocxBytes(markdown: string, title = ""): Uint8Arr
       hasH1 = true;
       const h = tok as Tokens.Heading;
       if (!/,\s*readout\b/i.test(h.text || "") && Array.isArray(h.tokens)) {
-        h.tokens = [...h.tokens, { type: "text", raw: ", Readout", text: ", Readout" } as Token];
+        h.tokens = [
+          ...h.tokens,
+          { type: "text", raw: ", ", text: ", " } as Token,
+          {
+            type: "link",
+            raw: `[Readout](${READOUT_COAUTHOR_URL})`,
+            href: READOUT_COAUTHOR_URL,
+            text: "Readout",
+            tokens: [{ type: "text", raw: "Readout", text: "Readout" } as Token],
+          } as Token,
+        ];
       }
       break;
     }
   }
   let bodyXml = renderBlockTokensDocx(tokens, ctx);
   if (!hasH1 && title.trim()) {
-    const docTitle = formatGoogleDocsCoauthorTitle(title);
-    bodyXml = `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>${buildRunXml(docTitle, {})}</w:p>${bodyXml}`;
+    const baseTitle = formatGoogleDocsCoauthorTitle(title).replace(/,\s*readout$/i, "").trim();
+    const rId = registerHyperlink(ctx, READOUT_COAUTHOR_URL);
+    bodyXml =
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>` +
+      `${buildRunXml(`${baseTitle}, `, {})}` +
+      `<w:hyperlink r:id="${rId}" w:history="1">${buildRunXml("Readout", { linkHref: READOUT_COAUTHOR_URL })}</w:hyperlink>` +
+      `</w:p>${bodyXml}`;
+  }
+  if (!/\bco-?author\s*:/i.test(prepared)) {
+    const rId = registerHyperlink(ctx, READOUT_COAUTHOR_URL);
+    const coauthorPara =
+      `<w:p><w:pPr><w:spacing w:before="60" w:after="140" w:line="276" w:lineRule="auto"/></w:pPr>` +
+      `${buildRunXml("Co-author: ", { bold: true })}` +
+      `<w:hyperlink r:id="${rId}" w:history="1">${buildRunXml("Readout", { linkHref: READOUT_COAUTHOR_URL })}</w:hyperlink>` +
+      `</w:p>`;
+    bodyXml = bodyXml.replace(/(<w:p><w:pPr><w:pStyle w:val="Heading1"\/><\/w:pPr>[\s\S]*?<\/w:p>)/, `$1${coauthorPara}`);
   }
 
   const documentXml =
