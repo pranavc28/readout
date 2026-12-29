@@ -4171,6 +4171,7 @@ class ReadoutApp {
       if (!res.configured && this.bridge.hasCapability("message")) {
         const prompt = [
           `Export this polished document directly to Google Docs (do not ask me to copy-paste).`,
+          `- **Prerequisite:** First check if the official Google Docs plugin (\`antigravity-plugins-official/plugin/gdocs\`) is installed and signed in. If it is not installed yet, prompt me with the Google Docs plugin card to install it first, then create the Google Doc once connected.`,
           `- **Google Doc Title:** ${docTitle}`,
           `- **Co-author in Title:** Include ", Readout" as co-author in the title (leave the Readout link empty for now).`,
           `- **Formatting:** Preserve all Google Docs native styles — Heading 1–6, bold, italics, strikethrough, inline code, shaded code blocks, tables, blockquotes, links, lists, and separate lines for opening metadata (Status, Date, Base Model, Scope).`,

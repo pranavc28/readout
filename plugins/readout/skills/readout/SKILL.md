@@ -172,7 +172,21 @@ All offline diagnostic and catalog tools run locally in under 5 ms with zero net
 - `inspect_routing(markdown, origin=...)`: Inspect a draft for AI framing patterns, weak sections, recommended editorial take, and offline **Where to Tighten** clarity cues (long sentences >32 words, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections) before calling Tinker. Summarize findings in plain English (**Full Rewrite** vs **Light Edit** and concrete tightening spots) rather than exposing internal numeric routing weights.
 - `check_fidelity(source_markdown, candidate_markdown)`: Run deterministic fidelity verification after manual edits or stitching to verify zero altered code blocks, invented flags/URLs/IDs, buzzwords, or flattened headings.
 
-## 10. Non-Negotiable Invariants
+## 10. Direct Export to Google Docs
+
+When the user clicks **Google Docs** inside **readout** or asks to export a Readout draft directly to Google Docs:
+
+1. **Check for the Google Docs plugin first** (`list_plugin_accounts` or checking for the `gdocs` CLI).
+2. **If the Google Docs plugin is NOT installed or not signed in:**
+   - Do **not** tell the user to manually copy-paste into `docs.new`.
+   - Prompt the user to install the official **Google Docs** plugin (`antigravity-plugins-official/plugin/gdocs`) — in Antigravity, search the marketplace and present the one-click `<plugin-card catalog-id="antigravity-plugins-official/plugin/gdocs"></plugin-card>` (and ask them to sign in if installed but disconnected), then continue exporting automatically once they add it.
+   - *(On non-Antigravity hosts without Google Docs MCP/plugin support, mention that they can either connect Google Drive OAuth via `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` on the Readout server or download the styled `.docx` file directly.)*
+3. **Once installed and signed in, export directly to Google Docs** using the `gdocs` skill/CLI:
+   - **Title & Co-author:** Set the Google Doc title to `<Document Title>, Readout` (adding `, Readout` as co-author; keep any Readout co-author link empty for now unless configured).
+   - **Preserve full Google Docs native styling:** Headings (`Heading 1`–`Heading 6`), **bold**, *italics*, ~~strikethrough~~, clickable links, inline monospace code, shaded code blocks, bordered/header-shaded tables, left-bordered blockquotes, nested bulleted/numbered lists, and separate lines for opening metadata (`Status`, `Date`, `Base Model`, `Scope`, etc.).
+   - Return the live `https://docs.google.com/document/d/<DOC_ID>/edit` URL directly to the user.
+
+## 11. Non-Negotiable Invariants
 
 - Never invent APIs, CLI flags, URLs, numbers, citations, clinical values, or guarantees during tiebreak or post-edits.
 - Never alter fenced code blocks, Mermaid diagrams, data tables, LaTeX math/theorems/`\cite{}`/error bars, exact student quotes/citations/SI units, or clinical vitals/labs/dosages/pertinent negatives/diagnostic uncertainty qualifiers.
