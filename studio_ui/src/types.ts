@@ -383,6 +383,15 @@ export interface StatusResult {
   byok_active?: boolean;
   base_model?: string;
   mode?: string;
+  prefetch_limit?: number;
+  recommended_prefetch_limit?: number;
+  runtime?: {
+    upstream_active?: number;
+    upstream_waiting?: number;
+    upstream_limit?: number;
+    cache_entries?: number;
+    recommended_prefetch_limit?: number;
+  };
   adapters?: Record<string, unknown> | string[];
   checkpoints?: Record<string, unknown> | string[];
   message?: string;

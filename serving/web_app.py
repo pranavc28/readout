@@ -16,7 +16,12 @@ from starlette.routing import Route
 
 from mcp_server.server import create_mcp_server
 from serving.audiences import list_audiences
-from serving.engine import ReadoutEngine, get_default_engine
+from serving.engine import (
+    EngineOverloadedError,
+    ReadoutEngine,
+    UpstreamRateLimitError,
+    get_default_engine,
+)
 from serving.fidelity import check_pair
 from serving.gdocs_api import (
     build_google_auth_url,
@@ -27,6 +32,7 @@ from serving.gdocs_api import (
 from serving.registry import (
     DraftStore,
     get_draft_store,
+    get_global_rpm,
     get_registry_status,
     get_rpm,
     is_dev_mode,
@@ -35,6 +41,7 @@ from serving.registry import (
 )
 from serving.request_context import (
     derive_voice_scope,
+    get_request_api_key,
     get_request_client_ip,
     reset_request_context,
     set_request_context,
@@ -49,12 +56,14 @@ from serving.voice_memory import (
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe in-memory per-IP sliding-window rate limiter."""
+    """Thread-safe in-memory per-IP + optional shared-pool global sliding-window rate limiter."""
 
-    def __init__(self, rpm: int | None = None) -> None:
+    def __init__(self, rpm: int | None = None, global_rpm: int | None = None) -> None:
         self._explicit_rpm = rpm
+        self._explicit_global_rpm = global_rpm
         self._lock = threading.Lock()
         self._buckets: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
+        self._global_bucket: collections.deque[float] = collections.deque()
 
     @property
     def rpm(self) -> int:
@@ -62,23 +71,53 @@ class SlidingWindowRateLimiter:
             return self._explicit_rpm
         return get_rpm(default=30)
 
+    @property
+    def global_rpm(self) -> int:
+        if self._explicit_global_rpm is not None:
+            return self._explicit_global_rpm
+        return get_global_rpm(default=0)
+
     def check(self, client_key: str) -> tuple[bool, int]:
-        """Return ``(allowed, retry_after_seconds)``."""
-        limit = self.rpm
-        if limit <= 0:
-            return True, 0
+        """Backwards-compatible per-IP check returning ``(allowed, retry_after_seconds)``."""
+        allowed, retry_after, _scope = self.check_request(client_key, bypass_global=True)
+        return allowed, retry_after
+
+    def check_request(
+        self,
+        client_key: str,
+        *,
+        bypass_global: bool = False,
+    ) -> tuple[bool, int, str]:
+        """Check per-IP and optional global shared-pool caps; returns ``(allowed, retry_after, scope)``."""
+        per_ip_limit = self.rpm
+        shared_limit = 0 if bypass_global else self.global_rpm
+        if per_ip_limit <= 0 and shared_limit <= 0:
+            return True, 0, "ok"
 
         now = time.monotonic()
         cutoff = now - 60.0
         with self._lock:
-            q = self._buckets[client_key]
-            while q and q[0] <= cutoff:
-                q.popleft()
-            if len(q) >= limit:
-                retry_after = max(1, int(60.0 - (now - q[0])) + 1)
-                return False, retry_after
-            q.append(now)
-            return True, 0
+            if per_ip_limit > 0:
+                q = self._buckets[client_key]
+                while q and q[0] <= cutoff:
+                    q.popleft()
+                if len(q) >= per_ip_limit:
+                    retry_after = max(1, int(60.0 - (now - q[0])) + 1)
+                    return False, retry_after, "ip"
+
+            if shared_limit > 0:
+                gq = self._global_bucket
+                while gq and gq[0] <= cutoff:
+                    gq.popleft()
+                if len(gq) >= shared_limit:
+                    retry_after = max(1, int(60.0 - (now - gq[0])) + 1)
+                    return False, retry_after, "global"
+
+            if per_ip_limit > 0:
+                self._buckets[client_key].append(now)
+            if shared_limit > 0:
+                self._global_bucket.append(now)
+            return True, 0, "ok"
 
 
 class InspectRequest(BaseModel):
@@ -231,16 +270,25 @@ def create_app(
     engine: ReadoutEngine | None = None,
     draft_store: DraftStore | None = None,
     rpm: int | None = None,
+    global_rpm: int | None = None,
 ) -> FastAPI:
     """Build the FastAPI application serving Readout UI, REST APIs, and Streamable HTTP MCP."""
     resolved_engine = engine if engine is not None else get_default_engine()
     resolved_drafts = draft_store if draft_store is not None else get_draft_store()
-    rate_limiter = SlidingWindowRateLimiter(rpm=rpm)
+    rate_limiter = SlidingWindowRateLimiter(rpm=rpm, global_rpm=global_rpm)
 
     def _check_mcp_rate_limit() -> None:
         client_key = get_request_client_ip() or "unknown"
-        allowed, retry_after = rate_limiter.check(client_key)
+        has_byok = bool(get_request_api_key())
+        allowed, retry_after, scope = rate_limiter.check_request(
+            client_key, bypass_global=has_byok
+        )
         if not allowed:
+            if scope == "global":
+                raise RuntimeError(
+                    f"Shared Readout server capacity reached ({rate_limiter.global_rpm} requests/minute). "
+                    f"Retry after {retry_after}s, or supply your own Tinker API key (X-Tinker-API-Key) for dedicated capacity."
+                )
             raise RuntimeError(
                 f"Rate limit exceeded ({rate_limiter.rpm} requests/minute). Retry after {retry_after}s."
             )
@@ -291,12 +339,20 @@ def create_app(
         expose_headers=["Mcp-Session-Id"],
     )
 
-    def _enforce_rate_limit(request: Request) -> None:
-        allowed, retry_after = rate_limiter.check(_client_ip(request))
+    def _enforce_rate_limit(request: Request, *, is_byok: bool = False) -> None:
+        allowed, retry_after, scope = rate_limiter.check_request(
+            _client_ip(request), bypass_global=is_byok
+        )
         if not allowed:
+            detail = (
+                f"Shared Readout capacity reached ({rate_limiter.global_rpm} req/min). "
+                f"Retry after {retry_after}s, or add your own Tinker API key in Settings (BYOK)."
+                if scope == "global"
+                else f"Rate limit exceeded ({rate_limiter.rpm} requests/minute). Retry after {retry_after}s."
+            )
             raise HTTPException(
                 status_code=429,
-                detail=f"Rate limit exceeded ({rate_limiter.rpm} requests/minute). Retry after {retry_after}s.",
+                detail=detail,
                 headers={"Retry-After": str(retry_after)},
             )
 
@@ -305,14 +361,25 @@ def create_app(
         return HTMLResponse(content=_get_app_html())
 
     @app.get("/healthz")
-    def healthz() -> dict[str, bool]:
-        return {"ok": True}
+    def healthz() -> dict[str, Any]:
+        metrics = resolved_engine.get_runtime_metrics()
+        return {
+            "ok": True,
+            "upstream_active": metrics["upstream_active"],
+            "upstream_waiting": metrics["upstream_waiting"],
+            "upstream_limit": metrics["upstream_limit"],
+            "cache_entries": metrics["cache_entries"],
+        }
 
     @app.get("/api/status")
     def api_status(
         x_tinker_api_key: str | None = Header(default=None, alias="X-Tinker-API-Key"),
     ) -> dict[str, Any]:
-        return get_registry_status(api_key=x_tinker_api_key)
+        payload = get_registry_status(api_key=x_tinker_api_key)
+        metrics = resolved_engine.get_runtime_metrics()
+        payload["runtime"] = metrics
+        payload["recommended_prefetch_limit"] = metrics["recommended_prefetch_limit"]
+        return payload
 
     @app.get("/api/sample")
     def api_sample() -> dict[str, Any]:
@@ -351,7 +418,7 @@ def create_app(
         request: Request,
         x_tinker_api_key: str | None = Header(default=None, alias="X-Tinker-API-Key"),
     ) -> dict[str, Any]:
-        _enforce_rate_limit(request)
+        _enforce_rate_limit(request, is_byok=bool(x_tinker_api_key or get_request_api_key()))
         try:
             return resolved_engine.polish_selection(
                 req.selection,
@@ -370,6 +437,18 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except UpstreamRateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after_s)},
+            ) from exc
+        except EngineOverloadedError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after_s)},
+            ) from exc
         except RuntimeError as exc:
             msg = str(exc)
             code = 401 if "Missing Tinker API key" in msg else 502
@@ -381,7 +460,7 @@ def create_app(
         request: Request,
         x_tinker_api_key: str | None = Header(default=None, alias="X-Tinker-API-Key"),
     ) -> dict[str, Any]:
-        _enforce_rate_limit(request)
+        _enforce_rate_limit(request, is_byok=bool(x_tinker_api_key or get_request_api_key()))
         try:
             return resolved_engine.polish_document(
                 req.markdown,
@@ -398,6 +477,18 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except UpstreamRateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after_s)},
+            ) from exc
+        except EngineOverloadedError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after_s)},
+            ) from exc
         except RuntimeError as exc:
             msg = str(exc)
             code = 401 if "Missing Tinker API key" in msg else 502

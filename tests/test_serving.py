@@ -958,7 +958,9 @@ class TestWebAppAndMountedMCP(unittest.TestCase):
 
             r_health = client.get("/healthz")
             self.assertEqual(r_health.status_code, 200)
-            self.assertEqual(r_health.json(), {"ok": True})
+            health_body = r_health.json()
+            self.assertTrue(health_body.get("ok"))
+            self.assertIn("upstream_limit", health_body)
 
             r_status = client.get("/api/status", headers={"X-Tinker-API-Key": "byok-xyz"})
             self.assertEqual(r_status.status_code, 200)
@@ -2721,6 +2723,197 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
             derive_voice_scope(client_ip="1.2.3.4"),
             derive_voice_scope(client_ip="1.2.3.4"),
         )
+
+    def test_engine_selection_cache_and_base_model_override(self) -> None:
+        from serving.registry import get_adapters, get_base_model
+
+        prev_model = os.environ.get("READOUT_BASE_MODEL")
+        os.environ["READOUT_BASE_MODEL"] = "thinkingmachines/Inkling-2-Mini:peft:65536"
+        try:
+            self.assertEqual(get_base_model(), "thinkingmachines/Inkling-2-Mini:peft:65536")
+            adapters = get_adapters()
+            self.assertEqual(
+                adapters["ai_deslop"]["base_model"],
+                "thinkingmachines/Inkling-2-Mini:peft:65536",
+            )
+            self.assertEqual(
+                adapters["v3_champion"]["base_model"],
+                "thinkingmachines/Inkling-2-Mini:peft:65536",
+            )
+        finally:
+            if prev_model is None:
+                os.environ.pop("READOUT_BASE_MODEL", None)
+            else:
+                os.environ["READOUT_BASE_MODEL"] = prev_model
+
+        call_count = 0
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "The gateway routes requests directly."}}]},
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        eng = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.local/v1",
+            http_client=client,
+            cache_ttl_s=60.0,
+            cache_max_entries=16,
+        )
+        try:
+            res1 = eng.polish_selection(
+                "The gateway is responsible for routing requests directly.",
+                mode="v3_champion",
+                api_key="tml-test-key",
+                use_voice_profile=False,
+            )
+            res2 = eng.polish_selection(
+                "The gateway is responsible for routing requests directly.",
+                mode="v3_champion",
+                api_key="tml-test-key",
+                use_voice_profile=False,
+            )
+            self.assertEqual(call_count, 1)
+            self.assertTrue(res2.get("cache_hit"))
+            self.assertEqual(
+                res1["candidates"]["v3_champion"]["markdown"],
+                res2["candidates"]["v3_champion"]["markdown"],
+            )
+            metrics = eng.get_runtime_metrics()
+            self.assertEqual(metrics["cache_hits"], 1)
+            self.assertEqual(metrics["cache_entries"], 1)
+        finally:
+            eng.close()
+
+    def test_engine_429_retry_and_web_app_global_rpm_with_byok_bypass(self) -> None:
+        from serving.engine import UpstreamRateLimitError
+
+        # 1. Transient HTTP 429 succeeds on retry
+        attempts = {"n": 0}
+
+        def _transient_429(_req: httpx.Request) -> httpx.Response:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "0"}, text="rate limited")
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "Concise rewrite."}}]},
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(_transient_429))
+        eng = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.local/v1",
+            http_client=client,
+            max_retries=2,
+            cache_ttl_s=0.0,
+        )
+        try:
+            res = eng.polish_selection(
+                "In order to keep this concise.",
+                mode="v3_champion",
+                api_key="tml-test-key",
+                use_voice_profile=False,
+            )
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual(res["candidates"]["v3_champion"]["markdown"], "Concise rewrite.")
+        finally:
+            eng.close()
+
+        # 2. Persistent HTTP 429 raises UpstreamRateLimitError and maps to HTTP 429 in FastAPI
+        def _always_429(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(429, headers={"Retry-After": "3"}, text="quota exhausted")
+
+        client2 = httpx.Client(transport=httpx.MockTransport(_always_429))
+        eng2 = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.local/v1",
+            http_client=client2,
+            max_retries=0,
+            cache_ttl_s=0.0,
+        )
+        try:
+            with self.assertRaises(UpstreamRateLimitError):
+                eng2.polish_selection(
+                    "In order to keep this concise.",
+                    mode="v3_champion",
+                    api_key="tml-test-key",
+                    use_voice_profile=False,
+                )
+            app_429 = create_app(engine=eng2, draft_store=DraftStore(), rpm=100, global_rpm=0)
+            tc429 = TestClient(app_429)
+            r = tc429.post(
+                "/api/polish-selection",
+                json={"selection": "Some sentence.", "mode": "v3_champion"},
+                headers={"X-Tinker-API-Key": "tml-test-key"},
+            )
+            self.assertEqual(r.status_code, 429)
+            self.assertIn("BYOK", r.json()["detail"])
+        finally:
+            eng2.close()
+
+        # 3. Global RPM cap blocks shared-pool bursts across IPs, while BYOK bypasses global cap
+        def _ok_handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "Clean text."}}]},
+            )
+
+        client3 = httpx.Client(transport=httpx.MockTransport(_ok_handler))
+        eng3 = ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.local/v1",
+            http_client=client3,
+            cache_ttl_s=0.0,
+        )
+        prev_key = os.environ.get("TINKER_API_KEY")
+        os.environ["TINKER_API_KEY"] = "tml-server-shared-key"
+        try:
+            app_lim = create_app(engine=eng3, draft_store=DraftStore(), rpm=50, global_rpm=1)
+            tc = TestClient(app_lim)
+            hz = tc.get("/healthz").json()
+            self.assertTrue(hz["ok"])
+            self.assertIn("upstream_limit", hz)
+            st = tc.get("/api/status").json()
+            self.assertIn("recommended_prefetch_limit", st)
+
+            # First shared-pool IP succeeds
+            r1 = tc.post(
+                "/api/polish-selection",
+                json={"selection": "First user text.", "mode": "v3_champion"},
+                headers={"X-Forwarded-For": "10.0.0.1"},
+            )
+            self.assertEqual(r1.status_code, 200)
+
+            # Second shared-pool IP hits global cap (429)
+            r2 = tc.post(
+                "/api/polish-selection",
+                json={"selection": "Second user text.", "mode": "v3_champion"},
+                headers={"X-Forwarded-For": "10.0.0.2"},
+            )
+            self.assertEqual(r2.status_code, 429)
+            self.assertIn("BYOK", r2.json()["detail"])
+
+            # BYOK caller from a third IP bypasses the shared global cap!
+            r3 = tc.post(
+                "/api/polish-selection",
+                json={"selection": "BYOK user text.", "mode": "v3_champion"},
+                headers={
+                    "X-Forwarded-For": "10.0.0.3",
+                    "X-Tinker-API-Key": "tml-user-byok-key",
+                },
+            )
+            self.assertEqual(r3.status_code, 200)
+        finally:
+            if prev_key is None:
+                os.environ.pop("TINKER_API_KEY", None)
+            else:
+                os.environ["TINKER_API_KEY"] = prev_key
+            eng3.close()
 
 
 if __name__ == "__main__":

@@ -91,9 +91,72 @@ def get_repo_url() -> str:
     return _get_env("READOUT_REPO", "DOC_POLISH_REPO", DEFAULT_REPO_URL)
 
 
+def get_base_model() -> str:
+    """Return active base model identifier (override via READOUT_BASE_MODEL for paid Tinker tiers)."""
+    return _get_env("READOUT_BASE_MODEL", "DOC_POLISH_BASE_MODEL", BASE_MODEL)
+
+
 def get_rpm(default: int = 30) -> int:
     """Return configured per-IP requests/minute rate limit."""
     raw = _get_env("READOUT_RPM", "DOC_POLISH_RPM", str(default))
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def get_global_rpm(default: int = 0) -> int:
+    """Return configured global shared-pool requests/minute cap (0 = disabled; bypassed by BYOK)."""
+    raw = _get_env("READOUT_GLOBAL_RPM", "DOC_POLISH_GLOBAL_RPM", str(default))
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def get_max_upstream_concurrency(default: int = 12) -> int:
+    """Return max concurrent in-flight upstream inference requests across the process."""
+    raw = _get_env(
+        "READOUT_MAX_UPSTREAM_CONCURRENCY",
+        "DOC_POLISH_MAX_UPSTREAM_CONCURRENCY",
+        str(default),
+    )
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
+def get_queue_timeout_s(default: float = 45.0) -> float:
+    """Return max seconds a request may wait for an upstream concurrency slot."""
+    raw = _get_env("READOUT_QUEUE_TIMEOUT_S", "DOC_POLISH_QUEUE_TIMEOUT_S", str(default))
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return default
+
+
+def get_prefetch_limit(default: int = 1) -> int:
+    """Return default number of background suggestion prefetches the UI should run."""
+    raw = _get_env("READOUT_PREFETCH_LIMIT", "DOC_POLISH_PREFETCH_LIMIT", str(default))
+    try:
+        return max(0, min(5, int(raw)))
+    except ValueError:
+        return default
+
+
+def get_cache_ttl_s(default: float = 300.0) -> float:
+    """Return TTL in seconds for short-lived selection polish response caching."""
+    raw = _get_env("READOUT_CACHE_TTL_S", "DOC_POLISH_CACHE_TTL_S", str(default))
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return default
+
+
+def get_cache_max_entries(default: int = 256) -> int:
+    """Return maximum entries in the in-memory selection polish LRU cache."""
+    raw = _get_env("READOUT_CACHE_MAX_ENTRIES", "DOC_POLISH_CACHE_MAX_ENTRIES", str(default))
     try:
         return max(0, int(raw))
     except ValueError:
@@ -118,6 +181,9 @@ def get_oai_base_url() -> str:
 def get_adapters() -> dict[str, dict[str, Any]]:
     """Return active adapter configurations with optional env/JSON overrides."""
     adapters = copy.deepcopy(DEFAULT_ADAPTERS)
+    resolved_base_model = get_base_model()
+    for cfg in adapters.values():
+        cfg["base_model"] = resolved_base_model
 
     reg_path = _get_env("READOUT_REGISTRY_JSON", "DOC_POLISH_REGISTRY_JSON")
     if reg_path:
@@ -236,9 +302,13 @@ def get_registry_status(api_key: str | None = None) -> dict[str, Any]:
         "byok_active": byok_active,
         "backend": backend,
         "oai_base_url": get_oai_base_url(),
-        "base_model": BASE_MODEL,
+        "base_model": get_base_model(),
         "effort": DEFAULT_EFFORT,
         "rank": DEFAULT_RANK,
+        "per_ip_rpm": get_rpm(),
+        "global_rpm": get_global_rpm(),
+        "max_upstream_concurrency": get_max_upstream_concurrency(),
+        "prefetch_limit": get_prefetch_limit(),
         "adapters": adapters,
         "thresholds": dict(ROUTING_THRESHOLDS),
         "message": (

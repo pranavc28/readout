@@ -1,8 +1,13 @@
 """Production inference engine for Readout (OpenAI-compatible Tinker HTTP + optional SDK)."""
 from __future__ import annotations
 
+import collections
 import concurrent.futures
+import copy
 import difflib
+import hashlib
+import json
+import random
 import re
 import threading
 import time
@@ -31,7 +36,12 @@ from serving.registry import (
     DEFAULT_EFFORT,
     get_adapter,
     get_backend,
+    get_cache_max_entries,
+    get_cache_ttl_s,
+    get_max_upstream_concurrency,
     get_oai_base_url,
+    get_prefetch_limit,
+    get_queue_timeout_s,
     resolve_api_key,
 )
 from serving.router import recommend_section_adapter
@@ -296,6 +306,89 @@ def _select_best_of_2(
     )
 
 
+class UpstreamRateLimitError(RuntimeError):
+    """Raised when the upstream inference provider returns HTTP 429 after retries."""
+
+    def __init__(self, message: str, *, retry_after_s: int = 5) -> None:
+        super().__init__(message)
+        self.retry_after_s = max(1, int(retry_after_s))
+
+
+class EngineOverloadedError(RuntimeError):
+    """Raised when the bounded upstream concurrency queue times out under burst load."""
+
+    def __init__(self, message: str, *, retry_after_s: int = 5) -> None:
+        super().__init__(message)
+        self.retry_after_s = max(1, int(retry_after_s))
+
+
+class _SelectionCache:
+    """Thread-safe bounded TTL LRU cache for deterministic selection polish responses."""
+
+    def __init__(self, *, max_entries: int = 256, ttl_s: float = 300.0) -> None:
+        self._max_entries = max(0, int(max_entries))
+        self._ttl_s = max(0.0, float(ttl_s))
+        self._lock = threading.Lock()
+        self._data: collections.OrderedDict[str, tuple[float, dict[str, Any]]] = (
+            collections.OrderedDict()
+        )
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        if self._max_entries <= 0 or self._ttl_s <= 0:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            expires_at, payload = entry
+            if now >= expires_at:
+                self._data.pop(key, None)
+                self.misses += 1
+                return None
+            self._data.move_to_end(key)
+            self.hits += 1
+            return copy.deepcopy(payload)
+
+    def put(self, key: str, payload: dict[str, Any]) -> None:
+        if self._max_entries <= 0 or self._ttl_s <= 0:
+            return
+        expires_at = time.monotonic() + self._ttl_s
+        with self._lock:
+            self._data[key] = (expires_at, copy.deepcopy(payload))
+            self._data.move_to_end(key)
+            while len(self._data) > self._max_entries:
+                self._data.popitem(last=False)
+
+    def stats(self) -> dict[str, int]:
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, (exp, _) in self._data.items() if now >= exp]
+            for k in expired:
+                self._data.pop(k, None)
+            return {
+                "entries": len(self._data),
+                "hits": self.hits,
+                "misses": self.misses,
+                "max_entries": self._max_entries,
+            }
+
+
+def _parse_retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        parsed = float(value.strip())
+        if parsed >= 0:
+            return min(parsed, 8.0)
+    except ValueError:
+        pass
+    return None
+
+
 class ReadoutEngine:
     """Thread-safe inference engine supporting Tinker OpenAI HTTP (`oai`) and optional SDK (`sdk`)."""
 
@@ -306,20 +399,82 @@ class ReadoutEngine:
         oai_base_url: str | None = None,
         timeout_s: float = 120.0,
         max_workers: int = 8,
+        max_upstream_concurrency: int | None = None,
+        queue_timeout_s: float | None = None,
+        cache_ttl_s: float | None = None,
+        cache_max_entries: int | None = None,
+        max_retries: int = 3,
         http_client: httpx.Client | None = None,
     ) -> None:
         self._explicit_backend = backend
         self._explicit_oai_base_url = oai_base_url
         self.timeout_s = timeout_s
         self.max_workers = max(2, int(max_workers))
+        self.max_upstream_concurrency = max(
+            1,
+            int(
+                max_upstream_concurrency
+                if max_upstream_concurrency is not None
+                else get_max_upstream_concurrency()
+            ),
+        )
+        self.queue_timeout_s = (
+            float(queue_timeout_s) if queue_timeout_s is not None else get_queue_timeout_s()
+        )
+        self.max_retries = max(0, int(max_retries))
         self._lock = threading.Lock()
         self._http_client: httpx.Client | None = http_client
         self._owns_http_client = http_client is None
+        self._upstream_sem = threading.BoundedSemaphore(self.max_upstream_concurrency)
+        self._metrics_lock = threading.Lock()
+        self._upstream_active = 0
+        self._upstream_waiting = 0
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._selection_cache = _SelectionCache(
+            max_entries=(
+                cache_max_entries
+                if cache_max_entries is not None
+                else get_cache_max_entries()
+            ),
+            ttl_s=cache_ttl_s if cache_ttl_s is not None else get_cache_ttl_s(),
+        )
 
         # Lazy SDK handles (only populated when backend == "sdk")
         self._sdk_service: Any = None
         self._sdk_renderer: Any = None
         self._sdk_samplers: dict[str, Any] = {}
+
+    def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._executor is not None:
+            return self._executor
+        with self._lock:
+            if self._executor is None:
+                pool_size = max(self.max_workers, self.max_upstream_concurrency)
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=pool_size,
+                    thread_name_prefix="readout-worker",
+                )
+            return self._executor
+
+    def get_runtime_metrics(self) -> dict[str, Any]:
+        """Return live concurrency, queue, cache, and dynamic prefetch telemetry."""
+        with self._metrics_lock:
+            active = self._upstream_active
+            waiting = self._upstream_waiting
+        cache_stats = self._selection_cache.stats()
+        base_prefetch = get_prefetch_limit()
+        # Automatically throttle UI background prefetch to 0 when >= 50% upstream capacity is busy
+        busy_ratio = (active + waiting) / max(1, self.max_upstream_concurrency)
+        recommended_prefetch = 0 if busy_ratio >= 0.5 else base_prefetch
+        return {
+            "upstream_active": active,
+            "upstream_waiting": waiting,
+            "upstream_limit": self.max_upstream_concurrency,
+            "cache_entries": cache_stats["entries"],
+            "cache_hits": cache_stats["hits"],
+            "cache_misses": cache_stats["misses"],
+            "recommended_prefetch_limit": recommended_prefetch,
+        }
 
     @property
     def backend(self) -> str:
@@ -347,6 +502,12 @@ class ReadoutEngine:
 
     def close(self) -> None:
         with self._lock:
+            if self._executor is not None:
+                try:
+                    self._executor.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+                self._executor = None
             if self._http_client is not None and self._owns_http_client:
                 try:
                     self._http_client.close()
@@ -398,19 +559,58 @@ class ReadoutEngine:
         }
         client = self._get_http_client()
         resp: httpx.Response | None = None
-        for attempt in range(2):
-            try:
-                resp = client.post(url, json=payload, headers=headers)
-                if resp.status_code in (502, 503, 504) and attempt == 0:
-                    time.sleep(0.4)
-                    continue
-                break
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError):
-                if attempt == 0:
-                    time.sleep(0.4)
-                    continue
-                raise
+        total_attempts = 1 + self.max_retries
+
+        with self._metrics_lock:
+            self._upstream_waiting += 1
+        acquired = False
+        try:
+            acquired = self._upstream_sem.acquire(timeout=self.queue_timeout_s)
+        finally:
+            with self._metrics_lock:
+                self._upstream_waiting = max(0, self._upstream_waiting - 1)
+                if acquired:
+                    self._upstream_active += 1
+
+        if not acquired:
+            raise EngineOverloadedError(
+                "Readout is handling a burst of requests right now. Please retry in a few seconds, "
+                "or supply your own Tinker API key (X-Tinker-API-Key) in Settings.",
+                retry_after_s=5,
+            )
+
+        try:
+            for attempt in range(total_attempts):
+                try:
+                    resp = client.post(url, json=payload, headers=headers)
+                    if resp.status_code in (429, 502, 503, 504) and attempt + 1 < total_attempts:
+                        retry_hdr = _parse_retry_after_seconds(resp.headers.get("retry-after"))
+                        base_delay = 0.5 * (2**attempt)
+                        delay = retry_hdr if retry_hdr is not None else min(4.0, base_delay)
+                        jitter = random.uniform(0.0, 0.25)
+                        time.sleep(delay + jitter)
+                        continue
+                    break
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError):
+                    if attempt + 1 < total_attempts:
+                        delay = min(3.0, 0.4 * (2**attempt)) + random.uniform(0.0, 0.2)
+                        time.sleep(delay)
+                        continue
+                    raise
+        finally:
+            with self._metrics_lock:
+                self._upstream_active = max(0, self._upstream_active - 1)
+            self._upstream_sem.release()
+
         assert resp is not None
+        if resp.status_code == 429:
+            retry_after = int(_parse_retry_after_seconds(resp.headers.get("retry-after")) or 5)
+            snippet = resp.text[:300].replace(resolved_key, "[REDACTED]")
+            raise UpstreamRateLimitError(
+                f"Upstream model rate limit reached (HTTP 429). Retry in ~{retry_after}s, "
+                f"or add your own Tinker API key in Settings (BYOK) for dedicated capacity. Detail: {snippet}",
+                retry_after_s=retry_after,
+            )
         if resp.status_code >= 400:
             snippet = resp.text[:400].replace(resolved_key, "[REDACTED]")
             raise RuntimeError(f"Tinker OAI API error ({resp.status_code}): {snippet}")
@@ -748,6 +948,32 @@ class ReadoutEngine:
             taste_presets=taste_presets,
             audience=effective_audience,
         )
+
+        cache_key: str | None = None
+        if not remember_preference:
+            key_blob = json.dumps(
+                {
+                    "sel": selection,
+                    "before": surrounding_before,
+                    "after": surrounding_after,
+                    "title": doc_title,
+                    "guidance": user_guidance,
+                    "presets": sorted(taste_presets or []),
+                    "audience": effective_audience,
+                    "mode": norm_mode,
+                    "det_retry": bool(det_retry),
+                    "voice": voice_profile_text,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            cache_key = hashlib.sha256(key_blob.encode("utf8")).hexdigest()
+            cached = self._selection_cache.get(cache_key)
+            if cached is not None:
+                cached["cache_hit"] = True
+                cached["latency_s"] = round(time.monotonic() - t0, 3)
+                return cached
+
         masked_sel, block_store = mask_structured_blocks(selection)
         prompt = build_selection_prompt(
             masked_sel,
@@ -772,24 +998,24 @@ class ReadoutEngine:
 
         candidates: dict[str, dict[str, Any]] = {}
         if norm_mode == "best_of_2":
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                futs = {
-                    aid: pool.submit(
-                        self._run_selection_adapter,
-                        aid,
-                        masked_selection=masked_sel,
-                        block_store=block_store,
-                        prompt=prompt,
-                        surrounding_before=surrounding_before,
-                        surrounding_after=surrounding_after,
-                        det_retry=det_retry,
-                        api_key=api_key,
-                        verify_craft=verify_craft,
-                    )
-                    for aid in ("ai_deslop", "v3_champion")
-                }
-                for aid, fut in futs.items():
-                    candidates[aid] = fut.result()
+            pool = self._get_executor()
+            futs = {
+                aid: pool.submit(
+                    self._run_selection_adapter,
+                    aid,
+                    masked_selection=masked_sel,
+                    block_store=block_store,
+                    prompt=prompt,
+                    surrounding_before=surrounding_before,
+                    surrounding_after=surrounding_after,
+                    det_retry=det_retry,
+                    api_key=api_key,
+                    verify_craft=verify_craft,
+                )
+                for aid in ("ai_deslop", "v3_champion")
+            }
+            for aid, fut in futs.items():
+                candidates[aid] = fut.result()
 
             auto_winner, needs_tiebreak, _decision, reason, pair_sim = _select_best_of_2(
                 candidates,
@@ -851,7 +1077,7 @@ class ReadoutEngine:
             pair_sim = 1.0
             reason = f"Explicit single-adapter mode ({norm_mode})."
 
-        return {
+        result_payload = {
             "mode": norm_mode,
             "audience": resolved_aud["value"],
             "audience_id": resolved_aud["id"],
@@ -865,6 +1091,9 @@ class ReadoutEngine:
             "pair_similarity": pair_sim,
             "candidates": candidates,
         }
+        if cache_key is not None and any(c.get("det_pass") for c in candidates.values()):
+            self._selection_cache.put(cache_key, result_payload)
+        return result_payload
 
     def _run_section_adapter(
         self,
@@ -1043,34 +1272,33 @@ class ReadoutEngine:
                 }
             )
 
-        # Dispatch all (section, adapter) tasks concurrently in one bounded pool
+        # Dispatch all (section, adapter) tasks concurrently in the shared bounded pool
         section_candidates: list[dict[str, dict[str, Any]]] = [{} for _ in units]
-        max_pool = min(self.max_workers, max(1, len(units) * (2 if norm_mode == "best_of_2" else 1)))
+        pool = self._get_executor()
 
         if norm_mode == "best_of_2":
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
-                futs: dict[tuple[int, str], concurrent.futures.Future[dict[str, Any]]] = {}
-                for info in sec_meta:
-                    for aid in ("ai_deslop", "v3_champion"):
-                        futs[(info["sec_idx"], aid)] = pool.submit(
-                            self._run_section_adapter,
-                            aid,
-                            sec_idx=info["sec_idx"],
-                            sec_source_raw=info["source_markdown"],
-                            masked_sec=info["masked_sec"],
-                            block_store=info["block_store"],
-                            title_line=title_line,
-                            status_line=status_line,
-                            is_whole_doc=is_whole_doc,
-                            user_guidance=user_guidance,
-                            taste_presets=taste_presets,
-                            audience=effective_audience,
-                            voice_profile_text=voice_profile_text,
-                            det_retry=det_retry,
-                            api_key=api_key,
-                        )
-                for (sec_idx, aid), fut in futs.items():
-                    section_candidates[sec_idx][aid] = fut.result()
+            futs: dict[tuple[int, str], concurrent.futures.Future[dict[str, Any]]] = {}
+            for info in sec_meta:
+                for aid in ("ai_deslop", "v3_champion"):
+                    futs[(info["sec_idx"], aid)] = pool.submit(
+                        self._run_section_adapter,
+                        aid,
+                        sec_idx=info["sec_idx"],
+                        sec_source_raw=info["source_markdown"],
+                        masked_sec=info["masked_sec"],
+                        block_store=info["block_store"],
+                        title_line=title_line,
+                        status_line=status_line,
+                        is_whole_doc=is_whole_doc,
+                        user_guidance=user_guidance,
+                        taste_presets=taste_presets,
+                        audience=effective_audience,
+                        voice_profile_text=voice_profile_text,
+                        det_retry=det_retry,
+                        api_key=api_key,
+                    )
+            for (sec_idx, aid), fut in futs.items():
+                section_candidates[sec_idx][aid] = fut.result()
 
         elif norm_mode == "routed":
             def _run_routed_one(info: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1114,36 +1342,34 @@ class ReadoutEngine:
                     )
                 return res
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
-                futs_r = {info["sec_idx"]: pool.submit(_run_routed_one, info) for info in sec_meta}
-                for sec_idx, fut in futs_r.items():
-                    section_candidates[sec_idx] = fut.result()
+            futs_r = {info["sec_idx"]: pool.submit(_run_routed_one, info) for info in sec_meta}
+            for sec_idx, fut in futs_r.items():
+                section_candidates[sec_idx] = fut.result()
 
         else:
             # Explicit single-adapter mode ("ai_deslop" or "v3_champion")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
-                futs_s = {
-                    info["sec_idx"]: pool.submit(
-                        self._run_section_adapter,
-                        norm_mode,
-                        sec_idx=info["sec_idx"],
-                        sec_source_raw=info["source_markdown"],
-                        masked_sec=info["masked_sec"],
-                        block_store=info["block_store"],
-                        title_line=title_line,
-                        status_line=status_line,
-                        is_whole_doc=is_whole_doc,
-                        user_guidance=user_guidance,
-                        taste_presets=taste_presets,
-                        audience=effective_audience,
-                        voice_profile_text=voice_profile_text,
-                        det_retry=det_retry,
-                        api_key=api_key,
-                    )
-                    for info in sec_meta
-                }
-                for sec_idx, fut in futs_s.items():
-                    section_candidates[sec_idx][norm_mode] = fut.result()
+            futs_s = {
+                info["sec_idx"]: pool.submit(
+                    self._run_section_adapter,
+                    norm_mode,
+                    sec_idx=info["sec_idx"],
+                    sec_source_raw=info["source_markdown"],
+                    masked_sec=info["masked_sec"],
+                    block_store=info["block_store"],
+                    title_line=title_line,
+                    status_line=status_line,
+                    is_whole_doc=is_whole_doc,
+                    user_guidance=user_guidance,
+                    taste_presets=taste_presets,
+                    audience=effective_audience,
+                    voice_profile_text=voice_profile_text,
+                    det_retry=det_retry,
+                    api_key=api_key,
+                )
+                for info in sec_meta
+            }
+            for sec_idx, fut in futs_s.items():
+                section_candidates[sec_idx][norm_mode] = fut.result()
 
         # Select per-section winners & assemble section reports
         section_results: list[dict[str, Any]] = []

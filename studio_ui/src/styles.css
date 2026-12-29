@@ -5303,3 +5303,293 @@ mark.readout-accepted-wash {
     border-top: 1px solid var(--border-subtle);
   }
 }
+
+/* ============================================================================
+   Simplified Single-Queue Hybrid UX (Stitch Final Hybrid)
+   ============================================================================ */
+
+.inspector-tabs.is-hidden {
+  display: none;
+}
+
+.inspector-subview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  gap: 8px;
+}
+
+.inspector-back-btn {
+  padding-left: 6px;
+  font-weight: 600;
+}
+
+.inspector-subview-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+/* Unified Style & Voice Top-Bar Pill + Popover */
+.style-menu-wrap {
+  position: relative;
+}
+
+.style-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-pill);
+  padding: 5px 11px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.style-pill-btn:hover,
+.style-pill-btn.is-open {
+  border-color: var(--brand);
+  background: var(--bg-elevated);
+}
+
+.style-pill-audience {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.style-pill-dot {
+  color: var(--text-muted);
+}
+
+.style-pill-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.style-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 310px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  padding: 13px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.style-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.style-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.style-popover-voice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.style-popover-voice-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.style-popover-voice-info strong {
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+/* Calm Tighten Queue Header & Scorecard Footer Pill */
+.coaching-head-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.coaching-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn.is-active-filter {
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.batch-apply-bar.is-calm {
+  gap: 7px;
+}
+
+.scorecard-rail-footer {
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.scorecard-rail-footer:hover {
+  border-color: var(--brand);
+  background: var(--bg-elevated);
+}
+
+.scorecard-rail-footer.has-edits {
+  border-color: color-mix(in srgb, var(--accent-accept) 45%, var(--border-primary));
+}
+
+.scorecard-rail-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.scorecard-rail-label {
+  font-weight: 700;
+}
+
+.scorecard-rail-metric {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.scorecard-rail-arrow {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand);
+  white-space: nowrap;
+}
+
+/* Quiet Escalation Escape Hatch & Collapsible Custom Direction */
+.quiet-escape-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quiet-escape-row.has-top-border {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.quiet-escape-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.quiet-escape-btn {
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.quiet-escape-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quiet-escape-link {
+  border: none;
+  background: none;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+
+.quiet-escape-link:hover {
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.quiet-escape-link.is-current {
+  color: var(--text-primary);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.quiet-escape-sep {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.customize-disclosure {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.customize-disclosure-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 13px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.customize-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.customize-disclosure[open] .customize-disclosure-summary {
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.customize-disclosure-body {
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}

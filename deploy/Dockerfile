@@ -8,9 +8,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
     READOUT_BACKEND=oai \
-    READOUT_RPM=120 \
+    READOUT_RPM=20 \
+    READOUT_GLOBAL_RPM=180 \
+    READOUT_MAX_UPSTREAM_CONCURRENCY=12 \
+    READOUT_PREFETCH_LIMIT=1 \
     READOUT_APP_HTML=/app/studio_ui/dist/readout.html \
-    READOUT_DATA_DIR=/tmp/readout-data
+    READOUT_DATA_DIR=/var/data/readout
 
 WORKDIR /app
 
@@ -29,4 +32,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:' + __import__('os').environ.get('PORT', '8080') + '/healthz', timeout=3)"
 
-CMD ["sh", "-c", "uvicorn serving.web_app:app --host 0.0.0.0 --port ${PORT:-8080} --timeout-keep-alive 75 --backlog 2048 --proxy-headers --forwarded-allow-ips='*'"]
+CMD ["sh", "-c", "uvicorn serving.web_app:app --host 0.0.0.0 --port ${PORT:-8080} --timeout-keep-alive 75 --backlog 2048 --limit-concurrency 128 --proxy-headers --forwarded-allow-ips='*'"]
