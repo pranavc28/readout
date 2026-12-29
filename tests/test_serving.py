@@ -839,8 +839,10 @@ class TestEngineMockedHTTP(unittest.TestCase):
 
         rewritten = res["rewritten_markdown"]
         self.assertIn("# Design Doc", rewritten)
-        self.assertIn("## 1. Context", rewritten)
-        self.assertIn("## 2. Architecture", rewritten)
+        self.assertIn("## Context", rewritten)
+        self.assertIn("## Architecture", rewritten)
+        self.assertNotIn("## 1. Context", rewritten)
+        self.assertNotIn("## 2. Architecture", rewritten)
         self.assertIn('A["Client\\nIDE"] --> B["Server"]', rewritten)
         self.assertIn("| `ai_deslop` | AI drafts |", rewritten)
         self.assertTrue(res["verification"]["masked_det_pass"], res["verification"]["blockers"])
@@ -2643,6 +2645,31 @@ class TestAudiencesAndChatRouting(unittest.TestCase):
         self.assertTrue(cand["retry_triggered"])
         self.assertTrue(cand["det_pass"])
         self.assertEqual(cand["craft_defects"], 0)
+
+    def test_numbered_headings_detection_and_stripping(self) -> None:
+        from serving.fidelity import strip_heading_numbers
+
+        doc = (
+            "# Design Doc\n\n"
+            "## 1. Context\n\n"
+            "Direct prose.\n\n"
+            "### 1.1 Subtopic\n\n"
+            "```markdown\n## 2. Keep inside code\n```\n"
+        )
+        craft = analyze_prose_craft(doc)
+        self.assertEqual(craft["numbered_headings"]["count"], 2)
+        sugs = build_tightening_suggestions(doc)
+        nh_sugs = [s for s in sugs if s["kind"] == "numbered_heading"]
+        self.assertEqual(len(nh_sugs), 1)
+        self.assertEqual(len(nh_sugs[0]["excerpts"]), 2)
+
+        cleaned = strip_heading_numbers(doc)
+        self.assertIn("## Context", cleaned)
+        self.assertIn("### Subtopic", cleaned)
+        self.assertNotIn("## 1. Context", cleaned)
+        self.assertNotIn("### 1.1 Subtopic", cleaned)
+        # Code fences stay untouched
+        self.assertIn("## 2. Keep inside code", cleaned)
 
 
 if __name__ == "__main__":

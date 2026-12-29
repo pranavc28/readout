@@ -17,6 +17,7 @@ from serving.fidelity import (
     mask_structured_blocks,
     normalize_h2_numbering,
     restore_structured_blocks,
+    strip_heading_numbers,
     strip_html_comments_outside_fences,
     strip_outer_markdown_fence,
 )
@@ -203,6 +204,16 @@ def _evaluate_selection_craft_defects(source_text: str, candidate_text: str) -> 
         snippet = (cand_vq.get("excerpt") or "")[:160]
         where = f' in "{snippet}"' if snippet else ""
         defects.append(f"Vague qualifier(s) still present ({phrases}){where} — drop or replace with concrete bounds.")
+
+    cand_nh = cand["numbered_headings"]
+    if int(src["numbered_headings"]["count"]) > 0 and int(cand_nh["count"]) > 0:
+        n = int(cand_nh["count"])
+        total += n
+        examples = ", ".join(f'"{m}"' for m in cand_nh["matches"][:3])
+        defects.append(
+            f"Heading(s) still have leading numbers ({examples}) — remove the numeric prefix (e.g. `1. `) "
+            "while preserving the `#` heading level."
+        )
 
     return total, defects
 
@@ -894,15 +905,29 @@ class ReadoutEngine:
         )
         max_tokens = 8192 if is_whole_doc else 6000
 
+        keep_heading_numbers = bool(
+            re.search(
+                r"\b(?:keep|preserve|retain)\b.{0,24}\b(?:heading|section)\s+numbers?\b",
+                f"{user_guidance} {voice_profile_text}",
+                re.I,
+            )
+        )
+
         def _postprocess(raw_text: str) -> str:
             text = raw_text.strip()
             if not text:
                 return ""
             if not is_whole_doc:
                 text = _strip_leading_title_and_status(text)
-                text = normalize_h2_numbering(sec_source_raw, text)
-            elif status_line:
-                text = _ensure_opening_status(text, status_line)
+                if keep_heading_numbers:
+                    text = normalize_h2_numbering(sec_source_raw, text)
+                else:
+                    text = strip_heading_numbers(text)
+            else:
+                if not keep_heading_numbers:
+                    text = strip_heading_numbers(text)
+                if status_line:
+                    text = _ensure_opening_status(text, status_line)
             return text
 
         raw_out, _ = self._sample(

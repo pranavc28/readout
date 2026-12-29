@@ -1752,6 +1752,9 @@ class ReadoutApp {
     if (/question\s+heading/.test(text)) {
       kinds.add("question_heading");
     }
+    if (/numbered\s+heading|heading\s+number|remove\s+numbering/.test(text)) {
+      kinds.add("numbered_heading");
+    }
     return kinds;
   }
 
@@ -1986,15 +1989,16 @@ class ReadoutApp {
     }
 
     const needles = this.extractSuggestionNeedles(s);
+    const isHeadingCue = s.kind === "numbered_heading" || s.kind === "question_heading";
     const candidateBlocks = matchedSection
       ? this.parsed.blocks.filter(
           (b) =>
             b.startOffset >= matchedSection!.startOffset &&
             b.endOffset <= matchedSection!.endOffset &&
-            b.id !== matchedSection!.headingBlockId &&
+            (isHeadingCue || b.id !== matchedSection!.headingBlockId) &&
             b.type !== "hr",
         )
-      : this.parsed.blocks.filter((b) => b.type !== "heading" && b.type !== "hr");
+      : this.parsed.blocks.filter((b) => (isHeadingCue || b.type !== "heading") && b.type !== "hr");
 
     const proseBlocks = candidateBlocks.filter((b) => b.type !== "code");
     const searchPool = proseBlocks.length > 0 ? proseBlocks : candidateBlocks;
@@ -2269,6 +2273,12 @@ class ReadoutApp {
       const m = passiveRe.exec(noCode);
       if (m) {
         return `Eliminate the passive phrase "${m[0]}" and rewrite in active voice naming the acting component.`;
+      }
+    }
+
+    if (kinds.includes("numbered_heading")) {
+      if (/^#{2,6}[ \t]+(?:\d+(?:\.\d+)+[.)]?|\d+[.)])[ \t]+/m.test(cleanAfter)) {
+        return "Remove the leading numeric prefix (e.g. '1. ', '2.1 ') from the Markdown heading while preserving the '#' level and title wording.";
       }
     }
 

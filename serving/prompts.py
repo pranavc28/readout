@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from serving.audiences import format_audience_guidance, resolve_audience
+from serving.fidelity import NUMBERED_HEADING_RE
 from serving.signals import (
     DENSE_PARAGRAPH_WORD_LIMIT,
     LONG_SENTENCE_WORD_LIMIT,
@@ -161,6 +162,13 @@ def build_grounded_prompt(
     if taste_block:
         parts.append(taste_block)
 
+    if NUMBERED_HEADING_RE.search(source_text):
+        parts.append(
+            "## Heading Style\n\n"
+            "- Remove unnecessary leading numbers from section headings (e.g. `## 1. Overview` -> `## Overview`) "
+            "unless author instructions explicitly ask to keep heading numbers."
+        )
+
     parts.append(f"## Source Proposal\n\n{source_text.strip()}")
     prompt = "\n\n".join(parts)
 
@@ -240,6 +248,14 @@ def build_selection_craft_targets(
         phrases = ", ".join(f'"{m}"' for m in vq["matches"][:4])
         targets.append(
             f"Cut vague qualifier(s) ({phrases}) or replace them with concrete technical bounds."
+        )
+
+    nh = craft["numbered_headings"]
+    if int(nh["count"]) > 0:
+        examples = ", ".join(f'"{m}"' for m in nh["matches"][:3])
+        targets.append(
+            f"Remove unnecessary leading numbers from heading(s) ({examples}) — keep the Markdown "
+            "heading level (`##`/`###`/`####`) and title wording, without numeric prefixes like `1. `."
         )
 
     return targets

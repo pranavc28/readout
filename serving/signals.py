@@ -13,6 +13,7 @@ from serving.fidelity import (
     HEADING_LINE_RE,
     HTML_COMMENT_RE,
     INLINE_ICON_RE,
+    NUMBERED_HEADING_RE,
     PIPE_TABLE_RE,
     QUESTION_HEADING_RE,
     SUBTLE_AI_HEDGES_RE,
@@ -133,7 +134,8 @@ _KIND_PRIORITY: dict[str, int] = {
     "passive_voice": 5,
     "vague_qualifiers": 6,
     "bullet_heavy": 7,
-    "agent": 8,
+    "numbered_heading": 8,
+    "agent": 9,
 }
 
 
@@ -349,8 +351,9 @@ def analyze_prose_craft(
     qual_excerpts = _find_all_sentence_excerpts(sentences, VAGUE_QUALIFIERS_RE, limit=8) if qual_count else []
     qual_excerpt = qual_excerpts[0] if qual_excerpts else ""
 
-    # 6. Question headings
+    # 6. Question headings & numbered headings
     q_headings = [m.group(0).strip() for m in QUESTION_HEADING_RE.finditer(prose)]
+    num_headings = [m.group(0).strip() for m in NUMBERED_HEADING_RE.finditer(prose)]
 
     return {
         "long_sentences": {
@@ -390,6 +393,10 @@ def analyze_prose_craft(
         "question_headings": {
             "count": len(q_headings),
             "matches": q_headings,
+        },
+        "numbered_headings": {
+            "count": len(num_headings),
+            "matches": num_headings,
         },
     }
 
@@ -730,6 +737,31 @@ def build_unit_suggestions(
                 ),
                 "excerpt": q_info["matches"][0],
                 "excerpts": list(q_info["matches"][:8]),
+            }
+        )
+
+    # 2b. Numbered headings (e.g. `## 1. Context` -> `## Context`)
+    nh_info = craft["numbered_headings"]
+    if nh_info["count"] > 0:
+        n = int(nh_info["count"])
+        suggestions.append(
+            {
+                "id": f"{prefix}_numbered_heading",
+                "sec_idx": sec_idx,
+                "heading": heading,
+                "severity": "low",
+                "kind": "numbered_heading",
+                "title": f"Remove numbering from {n} heading{'s' if n != 1 else ''}",
+                "detail": (
+                    f"Found {_quote_examples(nh_info['matches'], 3)} — drop unnecessary leading numbers "
+                    "so headings read cleanly."
+                ),
+                "suggested_note": (
+                    "Remove the leading section number prefix (e.g. '1. ', '2.1 ') from the heading "
+                    "while keeping the heading level (`##`/`###`/`####`) and wording intact."
+                ),
+                "excerpt": nh_info["matches"][0],
+                "excerpts": list(nh_info["matches"][:8]),
             }
         )
 

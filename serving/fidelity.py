@@ -88,6 +88,7 @@ HEADER_STATUS_RE = re.compile(
 )
 H2_NUMBERED_RE = re.compile(r'^(##[ \t]+)(\d+(?:\.\d+)*[.)][ \t]+)(.+?)[ \t]*$', re.M)
 H2_FIRST_RE = re.compile(r'^(##[ \t]+)(.+?)[ \t]*$', re.M)
+NUMBERED_HEADING_RE = re.compile(r'^(#{2,6}[ \t]+)((?:\d+(?:\.\d+)+[.)]?|\d+[.)])[ \t]+)(.+?)[ \t]*$', re.M)
 
 BANNED_BUZZWORDS = [
     'delve', 'tapestry', 'seamless', 'seamlessly', 'leverage', 'leveraging',
@@ -252,6 +253,21 @@ def restore_structured_blocks(text: str, store: dict[str, str]) -> str:
         inline_pat = re.compile(rf'`?{escaped}`?')
         restored = inline_pat.sub(lambda _m, orig=original: orig, restored)
     return restored
+
+
+def strip_heading_numbers(text: str) -> str:
+    """Remove unnecessary leading numeric prefixes from ``##``-``######`` headings outside code fences."""
+    if not text:
+        return text
+    out: list[str] = []
+    pos = 0
+    for m in FENCE_RE.finditer(text):
+        prose_chunk = text[pos:m.start()]
+        out.append(NUMBERED_HEADING_RE.sub(lambda hm: f"{hm.group(1)}{hm.group(3)}", prose_chunk))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(NUMBERED_HEADING_RE.sub(lambda hm: f"{hm.group(1)}{hm.group(3)}", text[pos:]))
+    return ''.join(out)
 
 
 def normalize_h2_numbering(source_sec: str, cand_sec: str) -> str:
