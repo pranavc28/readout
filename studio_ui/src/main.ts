@@ -1,6 +1,6 @@
 import "./styles.css";
 import { ReadoutBridge } from "./bridge";
-import { computeWordDiff, escapeHtml } from "./diff";
+import { computeWordDiff, escapeHtml, type WordDiffResult } from "./diff";
 import { ICONS, readoutLogoSvg } from "./icons";
 import {
   buildGoogleDocsDocxBytes,
@@ -20,6 +20,7 @@ import {
   parseMarkdownDocument,
   rawOffsetToPlainHint,
   renderInlineMarkdownHtml,
+  renderInlineSnippetHtml,
   resolveDomSelectionToMarkdown,
   spliceMarkdown,
   type IndexedBlock,
@@ -146,12 +147,26 @@ interface ReadoutState {
   hoveredSuggestionId: string | null;
   deselectedSuggestionIds: Set<string>;
   dismissedSuggestionIds: Set<string>;
+  acceptedSuggestionIds: Set<string>;
+  noOpSuggestionIds: Set<string>;
   applyingBatch: boolean;
   batchProgress: { done: number; total: number } | null;
   flashedSuggestionSecIdx: number | null;
   flashedSuggestionHeading: string | null;
   flashedSuggestionId: string | null;
+  activeSuggestionId: string | null;
   activeSuggestionCueTitle: string | null;
+  activeSuggestionDetail: string | null;
+  activeSuggestionSeverity: SuggestionSeverity | null;
+  activeSuggestionHeading: string | null;
+  activeSuggestionGuidance: string;
+  recentlyAccepted: {
+    startOffset: number;
+    endOffset: number;
+    label: string;
+    secIdx?: number;
+    timestamp: number;
+  } | null;
   lastBatchSummary: {
     appliedSuggestions: number;
     editedPassages: number;
@@ -182,6 +197,12 @@ interface ReadoutState {
   saveNoteToVoice: boolean;
 
   selection: ActiveSelection | null;
+  selectionScopeAnchor: {
+    startOffset: number;
+    endOffset: number;
+    blockId?: number;
+    secIdx?: number;
+  } | null;
   userGuidance: string;
   selectedPresets: Set<string>;
   audience: string;
@@ -191,7 +212,6 @@ interface ReadoutState {
 
   polishingSelection: boolean;
   polishingDoc: boolean;
-  sendingToChat: boolean;
   elapsedSeconds: number;
   errorBanner: string | null;
 
@@ -222,6 +242,7 @@ interface ReadoutState {
   showByokPlaintext: boolean;
   floatingPill: { x: number; y: number } | null;
   toastText: string | null;
+  toastUndoable: boolean;
 }
 
 function adapterLabel(id: AdapterId): string {
@@ -483,6 +504,7 @@ class ReadoutApp {
   private elapsedTimerInterval: ReturnType<typeof setInterval> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private flashTimer: ReturnType<typeof setTimeout> | null = null;
+  private recentlyAcceptedTimer: ReturnType<typeof setTimeout> | null = null;
   private inspectRequestSeq = 0;
   private prefetchCache = new Map<string, { selectionText: string; result: PolishSelectionResult }>();
   private prefetchGeneration = 0;
@@ -513,12 +535,20 @@ class ReadoutApp {
       hoveredSuggestionId: null,
       deselectedSuggestionIds: new Set<string>(),
       dismissedSuggestionIds: new Set<string>(),
+      acceptedSuggestionIds: new Set<string>(),
+      noOpSuggestionIds: new Set<string>(),
       applyingBatch: false,
       batchProgress: null,
       flashedSuggestionSecIdx: null,
       flashedSuggestionHeading: null,
       flashedSuggestionId: null,
+      activeSuggestionId: null,
       activeSuggestionCueTitle: null,
+      activeSuggestionDetail: null,
+      activeSuggestionSeverity: null,
+      activeSuggestionHeading: null,
+      activeSuggestionGuidance: "",
+      recentlyAccepted: null,
       lastBatchSummary: null,
       expandedExcerptIds: new Set<string>(),
       showDocInlineChanges: true,
@@ -544,6 +574,7 @@ class ReadoutApp {
       saveNoteToVoice: false,
 
       selection: null,
+      selectionScopeAnchor: null,
       userGuidance: "",
       selectedPresets: new Set<string>(),
       audience: DEFAULT_AUDIENCE_VALUE,
@@ -553,7 +584,6 @@ class ReadoutApp {
 
       polishingSelection: false,
       polishingDoc: false,
-      sendingToChat: false,
       elapsedSeconds: 0,
       errorBanner: null,
 
@@ -588,6 +618,7 @@ class ReadoutApp {
       showByokPlaintext: false,
       floatingPill: null,
       toastText: null,
+      toastUndoable: false,
     };
 
     this.parsed = parseMarkdownDocument("");
@@ -957,9 +988,10 @@ class ReadoutApp {
         if (domSel && domSel.rangeCount > 0) {
           const rect = domSel.getRangeAt(0).getBoundingClientRect();
           if (rect.width > 0 || rect.height > 0) {
+            const preferBelow = rect.bottom + 56 < window.innerHeight;
             pillPos = {
-              x: Math.max(110, Math.min(window.innerWidth - 110, rect.left + rect.width / 2)),
-              y: Math.max(58, rect.top - 10),
+              x: Math.max(150, Math.min(window.innerWidth - 150, rect.left + rect.width / 2)),
+              y: preferBelow ? rect.bottom + 10 : Math.max(68, rect.top - 48),
             };
           }
         }
@@ -968,8 +1000,8 @@ class ReadoutApp {
       }
       if (!pillPos && ev) {
         pillPos = {
-          x: Math.max(110, Math.min(window.innerWidth - 110, ev.clientX)),
-          y: Math.max(58, ev.clientY - 14),
+          x: Math.max(150, Math.min(window.innerWidth - 150, ev.clientX)),
+          y: Math.min(window.innerHeight - 56, ev.clientY + 14),
         };
       }
 
@@ -1085,20 +1117,37 @@ class ReadoutApp {
 
       if (this.state.inspectorTab === "refine" && this.state.selectionResult) {
         const cands = this.state.selectionResult.candidates;
+        if (ev.key === "Enter") {
+          const activeId: AdapterId =
+            cands[this.state.narrowActiveCandidate]
+              ? this.state.narrowActiveCandidate
+              : (this.state.selectionResult.auto_winner ?? (cands.v3_champion ? "v3_champion" : "ai_deslop"));
+          const activeCand = cands[activeId];
+          if (activeCand && this.hasMeaningfulChange(this.state.selectionResult.selection, activeCand.markdown)) {
+            ev.preventDefault();
+            this.acceptSelectionCandidate(activeId);
+          }
+          return;
+        }
         if (lowerKey === "1" && cands.ai_deslop) {
           ev.preventDefault();
-          this.acceptSelectionCandidate("ai_deslop");
+          this.state.narrowActiveCandidate = "ai_deslop";
+          this.renderCanvasPaper();
+          this.renderInspector();
           return;
         }
         if (lowerKey === "2" && cands.v3_champion) {
           ev.preventDefault();
-          this.acceptSelectionCandidate("v3_champion");
+          this.state.narrowActiveCandidate = "v3_champion";
+          this.renderCanvasPaper();
+          this.renderInspector();
           return;
         }
         if (lowerKey === "d") {
           ev.preventDefault();
           this.state.selectionResultView =
             this.state.selectionResultView === "diff" ? "clean" : "diff";
+          this.renderCanvasPaper();
           this.renderInspector();
           return;
         }
@@ -1370,7 +1419,14 @@ class ReadoutApp {
       this.state.baselineMarkdown = normalized;
       this.state.deselectedSuggestionIds.clear();
       this.state.dismissedSuggestionIds.clear();
+      this.state.acceptedSuggestionIds.clear();
+      this.state.noOpSuggestionIds.clear();
       this.state.hoveredSuggestionId = null;
+      this.state.recentlyAccepted = null;
+      if (this.recentlyAcceptedTimer !== null) {
+        clearTimeout(this.recentlyAcceptedTimer);
+        this.recentlyAcceptedTimer = null;
+      }
       this.state.sessionStats = {
         editsAccepted: 0,
         crispPicks: 0,
@@ -1679,9 +1735,87 @@ class ReadoutApp {
     return out;
   }
 
+  private hasMeaningfulChange(beforeText: string, afterText: string): boolean {
+    const beforeNorm = beforeText.replace(/\r\n/g, "\n").trim();
+    const afterNorm = afterText.replace(/\r\n/g, "\n").trim();
+    if (!afterNorm || beforeNorm === afterNorm) return false;
+    const diff = computeWordDiff(beforeNorm, afterNorm);
+    if (diff.stats.addedWords > 0 || diff.stats.removedWords > 0) return true;
+    const beforeParas = beforeNorm.split(/\n\s*\n/).length;
+    const afterParas = afterNorm.split(/\n\s*\n/).length;
+    if (beforeParas !== afterParas) return true;
+    const beforeLines = beforeNorm.split("\n").length;
+    const afterLines = afterNorm.split("\n").length;
+    if (beforeLines !== afterLines) return true;
+    return false;
+  }
+
+  private formatDiffDeltaLabel(
+    beforeText: string,
+    afterText: string,
+    diff: WordDiffResult,
+  ): string {
+    const beforeParas = beforeText.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
+    const afterParas = afterText.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
+    const paraNote =
+      afterParas > beforeParas
+        ? `Split into ${afterParas} paragraphs`
+        : afterParas < beforeParas
+          ? `Merged into ${afterParas} paragraph${afterParas === 1 ? "" : "s"}`
+          : "";
+
+    if (diff.stats.removedWords > 0 || diff.stats.addedWords > 0) {
+      const wordPart = `−${diff.stats.removedWords}w / +${diff.stats.addedWords}w`;
+      return paraNote ? `${wordPart} · ${paraNote}` : wordPart;
+    }
+    if (paraNote) return paraNote;
+    return "Reformatted";
+  }
+
+  private removeNoOpSuggestion(suggestionId: string, showToast = true): void {
+    if (!suggestionId) return;
+    this.state.noOpSuggestionIds.add(suggestionId);
+    this.state.deselectedSuggestionIds.delete(suggestionId);
+    this.state.agentSuggestions = this.state.agentSuggestions.filter((s) => s.id !== suggestionId);
+    if (this.state.hoveredSuggestionId === suggestionId) {
+      this.state.hoveredSuggestionId = null;
+      this.clearHoverSpotlight();
+    }
+    if (this.state.activeSuggestionId === suggestionId) {
+      this.state.selection = null;
+      this.state.selectionResult = null;
+      this.state.selectionScopeAnchor = null;
+      this.state.floatingPill = null;
+      this.state.activeSuggestionId = null;
+      this.state.activeSuggestionCueTitle = null;
+      this.state.activeSuggestionDetail = null;
+      this.state.activeSuggestionSeverity = null;
+      this.state.activeSuggestionHeading = null;
+      this.state.activeSuggestionGuidance = "";
+      this.state.userGuidance = "";
+      this.state.errorBanner = null;
+      this.state.inspectorTab = "refine";
+      this.state.narrowPane = "inspector";
+      this.workspaceEl.dataset.activePane = "inspector";
+    }
+    this.updateWorkspaceWidthClass();
+    this.renderReadoutBar();
+    this.renderCanvasPaper();
+    this.renderNarrowSelectionBar();
+    this.renderFloatingPill();
+    this.renderInspector();
+    this.renderMobileTabs();
+    if (showToast) {
+      this.showToast("No changes needed — removed suggestion from list");
+    }
+  }
+
   private getAllSuggestions(): EnrichedSuggestion[] {
     return this.getAllRawSuggestions().filter(
-      (s) => !this.state.dismissedSuggestionIds.has(s.id),
+      (s) =>
+        !this.state.dismissedSuggestionIds.has(s.id) &&
+        !this.state.acceptedSuggestionIds.has(s.id) &&
+        !this.state.noOpSuggestionIds.has(s.id),
     );
   }
 
@@ -1699,8 +1833,26 @@ class ReadoutApp {
       this.state.hoveredSuggestionId = null;
       this.clearHoverSpotlight();
     }
+    if (this.state.activeSuggestionId === id) {
+      this.state.selection = null;
+      this.state.selectionResult = null;
+      this.state.selectionScopeAnchor = null;
+      this.state.floatingPill = null;
+      this.state.activeSuggestionId = null;
+      this.state.activeSuggestionCueTitle = null;
+      this.state.activeSuggestionDetail = null;
+      this.state.activeSuggestionSeverity = null;
+      this.state.activeSuggestionHeading = null;
+      this.state.activeSuggestionGuidance = "";
+      this.state.userGuidance = "";
+      this.state.errorBanner = null;
+      this.state.inspectorTab = "refine";
+    }
+    this.updateWorkspaceWidthClass();
     this.renderReadoutBar();
     this.renderCanvasPaper();
+    this.renderNarrowSelectionBar();
+    this.renderFloatingPill();
     this.renderInspector();
     this.renderMobileTabs();
     this.showToast("Suggestion dismissed — click Restore anytime to bring it back");
@@ -2070,6 +2222,7 @@ class ReadoutApp {
       suggestionIds: string[];
       adapter: AdapterId;
     }> = [];
+    const noOpIds: string[] = [];
     let failedCount = 0;
 
     try {
@@ -2093,7 +2246,7 @@ class ReadoutApp {
             }
             try {
               const targetMode: SelectionPolishMode = item.needsStrongRewrite ? "ai_deslop" : "v3_champion";
-              const res = await this.bridge.polishSelection({
+              let res = await this.bridge.polishSelection({
                 selection: sel.text,
                 surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
                 surrounding_after: this.state.includeContext ? sel.surroundingAfter : "",
@@ -2106,13 +2259,38 @@ class ReadoutApp {
                 use_voice_profile: this.state.useVoiceProfile,
                 remember_preference: false,
               });
-              const winnerKey: AdapterId =
+              let winnerKey: AdapterId =
                 res.auto_winner === "v3_champion" ? "v3_champion" : "ai_deslop";
-              const cand =
+              let cand =
                 res.candidates[winnerKey] ??
                 res.candidates.ai_deslop ??
                 res.candidates.v3_champion;
-              if (cand && cand.markdown.trim() && cand.markdown !== sel.text) {
+
+              if (
+                targetMode === "v3_champion" &&
+                (!cand || !this.hasMeaningfulChange(sel.text, cand.markdown))
+              ) {
+                const stronger = await this.bridge.polishSelection({
+                  selection: sel.text,
+                  surrounding_before: this.state.includeContext ? sel.surroundingBefore : "",
+                  surrounding_after: this.state.includeContext ? sel.surroundingAfter : "",
+                  doc_title: this.state.title,
+                  user_guidance: item.notes.join(" "),
+                  taste_presets: Array.from(this.state.selectedPresets),
+                  audience: this.state.audience,
+                  mode: "ai_deslop",
+                  det_retry: true,
+                  use_voice_profile: this.state.useVoiceProfile,
+                  remember_preference: false,
+                });
+                if (stronger.candidates.ai_deslop) {
+                  res = stronger;
+                  winnerKey = "ai_deslop";
+                  cand = stronger.candidates.ai_deslop;
+                }
+              }
+
+              if (cand && this.hasMeaningfulChange(sel.text, cand.markdown)) {
                 replacements.push({
                   startOffset: item.startOffset,
                   endOffset: item.endOffset,
@@ -2120,6 +2298,8 @@ class ReadoutApp {
                   suggestionIds: item.suggestionIds,
                   adapter: winnerKey,
                 });
+              } else {
+                noOpIds.push(...item.suggestionIds);
               }
             } catch {
               failedCount += 1;
@@ -2136,11 +2316,29 @@ class ReadoutApp {
         );
       }
 
+      if (noOpIds.length > 0) {
+        for (const sid of noOpIds) {
+          this.state.noOpSuggestionIds.add(sid);
+          this.state.deselectedSuggestionIds.delete(sid);
+        }
+        this.state.agentSuggestions = this.state.agentSuggestions.filter(
+          (s) => !this.state.noOpSuggestionIds.has(s.id),
+        );
+      }
+
       if (replacements.length === 0) {
+        if (noOpIds.length > 0) {
+          this.renderReadoutBar();
+          this.renderCanvasPaper();
+          this.renderInspector();
+          this.renderMobileTabs();
+        }
         this.showToast(
           failedCount > 0
             ? "Could not apply suggestions — check your API key or connection in Settings"
-            : "Selected passages already look clean — no changes needed",
+            : noOpIds.length > 0
+              ? `Removed ${noOpIds.length} no-change suggestion${noOpIds.length === 1 ? "" : "s"} — passages already clean`
+              : "Selected passages already look clean — no changes needed",
         );
         return;
       }
@@ -2416,13 +2614,22 @@ class ReadoutApp {
       );
     };
 
-    // 1. Surgical match: exact sentence/passage span inside the matched prose block (or whole list for list-level cues)
+    const isParagraphWideCue = (): boolean => {
+      if (s.kind === "dense_paragraphs") return true;
+      const combined = `${s.title} ${s.detail} ${s.suggested_note}`.toLowerCase();
+      return /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/.test(
+        combined,
+      );
+    };
+    const wantsWholeParagraph = isParagraphWideCue();
+
+    // 1. Surgical match: exact sentence/passage span inside the matched prose block (or whole block for list/dense-paragraph cues)
     if (s.kind !== "bullet_heavy" && s.excerpt && s.excerpt.trim().length >= 6) {
       if (primaryBlock) {
-        if (isListWideCue(primaryBlock)) {
+        if (isListWideCue(primaryBlock) || (wantsWholeParagraph && primaryBlock.type === "paragraph")) {
           const sel = createActiveSelection(md, primaryBlock.startOffset, primaryBlock.endOffset, {
             granularity: "paragraph",
-            label: s.heading || "List",
+            label: s.heading || (primaryBlock.type === "list" ? "List" : "Paragraph"),
             secIdx: primaryBlock.secIdx,
             blockId: primaryBlock.id,
           });
@@ -2458,10 +2665,10 @@ class ReadoutApp {
       for (const blk of scopeBlocks) {
         const span = this.findSpanInRawMarkdown(blk.raw, blk.startOffset, s.excerpt);
         if (span && span.end > span.start) {
-          if (isListWideCue(blk)) {
+          if (isListWideCue(blk) || (wantsWholeParagraph && blk.type === "paragraph")) {
             const sel = createActiveSelection(md, blk.startOffset, blk.endOffset, {
               granularity: "paragraph",
-              label: s.heading || "List",
+              label: s.heading || (blk.type === "list" ? "List" : "Paragraph"),
               secIdx: blk.secIdx,
               blockId: blk.id,
             });
@@ -2538,7 +2745,14 @@ class ReadoutApp {
   }
 
   private isSuggestionPrefetched(suggestionId: string): boolean {
-    return this.prefetchCache.has(this.computePrefetchKey(suggestionId));
+    const entry = this.prefetchCache.get(this.computePrefetchKey(suggestionId));
+    if (!entry) return false;
+    const cands = entry.result.candidates;
+    const cand =
+      cands[entry.result.auto_winner ?? "v3_champion"] ??
+      cands.v3_champion ??
+      cands.ai_deslop;
+    return Boolean(cand && this.hasMeaningfulChange(entry.selectionText, cand.markdown));
   }
 
   private schedulePrefetchTopSuggestions(): void {
@@ -2572,7 +2786,7 @@ class ReadoutApp {
             const { sel } = surgical;
             this.prefetchInFlight.add(key);
             try {
-              const res = await this.bridge.polishSelection({
+              let res = await this.bridge.polishSelection({
                 selection: sel.text,
                 surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
                 surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
@@ -2585,6 +2799,60 @@ class ReadoutApp {
                 remember_preference: false,
               });
               if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+
+              const v3Cand = res.candidates.v3_champion;
+              const v3HasDiff = Boolean(v3Cand && this.hasMeaningfulChange(sel.text, v3Cand.markdown));
+              const guidanceText = `${s.title} ${s.detail} ${s.suggested_note || ""}`;
+              const asksParaSplit =
+                s.kind === "dense_paragraphs" ||
+                /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(
+                  guidanceText,
+                );
+              const srcParas = sel.text.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
+              const v3Paras = v3Cand
+                ? v3Cand.markdown.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length
+                : srcParas;
+              const v3MissedParaSplit = asksParaSplit && srcParas === 1 && v3Paras <= 1;
+
+              if (!v3HasDiff || v3MissedParaSplit) {
+                const stronger = await this.bridge.polishSelection({
+                  selection: sel.text,
+                  surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
+                  surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
+                  doc_title: this.state.title,
+                  user_guidance: (s.suggested_note || s.title).trim() || undefined,
+                  audience: this.state.audience,
+                  mode: "ai_deslop",
+                  det_retry: true,
+                  use_voice_profile: this.state.useVoiceProfile,
+                  remember_preference: false,
+                });
+                if (gen !== this.prefetchGeneration || this.state.markdown !== md) return;
+                const aiCand = stronger.candidates.ai_deslop;
+                const aiHasDiff = Boolean(aiCand && this.hasMeaningfulChange(sel.text, aiCand.markdown));
+                if (!aiHasDiff && !v3HasDiff) {
+                  // Confirmed zero-change suggestion across both takes — remove from list
+                  this.removeNoOpSuggestion(s.id, false);
+                  return;
+                }
+                if (aiCand) {
+                  const aiParas = aiCand.markdown
+                    .replace(/\r\n/g, "\n")
+                    .trim()
+                    .split(/\n\s*\n/).length;
+                  const preferAi = aiHasDiff && (!v3HasDiff || (v3MissedParaSplit && aiParas > srcParas));
+                  res = {
+                    ...res,
+                    mode: "best_of_2",
+                    auto_winner: preferAi ? "ai_deslop" : (res.auto_winner ?? "v3_champion"),
+                    candidates: {
+                      ...res.candidates,
+                      ai_deslop: aiCand,
+                    },
+                  };
+                }
+              }
+
               this.prefetchCache.set(key, { selectionText: sel.text, result: res });
               if (this.state.inspectorTab === "refine" && !this.state.selection) {
                 this.renderSuggestionsInspector();
@@ -2622,11 +2890,30 @@ class ReadoutApp {
     if (!surgical) return;
     const { sel, scrollBlockId } = surgical;
 
-    const cached = this.getPrefetchedResult(s.id, sel.text);
+    const cachedRaw = this.getPrefetchedResult(s.id, sel.text);
+    const cachedCand = cachedRaw
+      ? (cachedRaw.candidates[cachedRaw.auto_winner ?? "v3_champion"] ??
+        cachedRaw.candidates.v3_champion ??
+        cachedRaw.candidates.ai_deslop)
+      : null;
+    const cachedHasDiff = Boolean(
+      cachedRaw && cachedCand && this.hasMeaningfulChange(sel.text, cachedCand.markdown),
+    );
+    const cached = cachedHasDiff ? cachedRaw : null;
 
-    this.state.userGuidance = (s.suggested_note || s.title).trim();
+    this.state.activeSuggestionId = s.id;
     this.state.activeSuggestionCueTitle = s.title;
+    this.state.activeSuggestionDetail = (s.detail || s.suggested_note || "").trim() || null;
+    this.state.activeSuggestionSeverity = s.severity;
+    this.state.activeSuggestionHeading = s.heading || null;
+    this.state.activeSuggestionGuidance = (s.suggested_note || s.title).trim();
+    this.state.userGuidance = "";
     this.state.saveNoteToVoice = false;
+    this.state.recentlyAccepted = null;
+    if (this.recentlyAcceptedTimer !== null) {
+      clearTimeout(this.recentlyAcceptedTimer);
+      this.recentlyAcceptedTimer = null;
+    }
     this.state.selectionResult = cached;
     if (cached) {
       this.state.narrowActiveCandidate =
@@ -2634,10 +2921,16 @@ class ReadoutApp {
     }
     this.state.errorBanner = null;
     this.state.selection = sel;
+    this.state.selectionScopeAnchor = {
+      startOffset: sel.startOffset,
+      endOffset: sel.endOffset,
+      blockId: sel.blockId,
+      secIdx: sel.secIdx,
+    };
     this.state.floatingPill = null;
     this.state.inspectorTab = "refine";
-    this.state.narrowPane = "inspector";
-    this.workspaceEl.dataset.activePane = "inspector";
+    this.state.narrowPane = "canvas";
+    this.workspaceEl.dataset.activePane = "canvas";
     this.updateWorkspaceWidthClass();
 
     this.renderCanvasPaper();
@@ -2656,7 +2949,7 @@ class ReadoutApp {
       this.inspectorScrollEl.scrollTop = 0;
     });
 
-    // 0 ms instant if prefetched; otherwise run 1x slim Inkling immediately!
+    // 0 ms instant if prefetched with a real diff; otherwise run Inkling immediately!
     if (!cached) {
       void this.runPolishSelection("v3_champion");
     }
@@ -2689,6 +2982,13 @@ class ReadoutApp {
     this.state.selection = null;
     this.state.selectionResult = null;
     this.state.floatingPill = null;
+    this.state.recentlyAccepted = null;
+    this.state.acceptedSuggestionIds.clear();
+    this.state.noOpSuggestionIds.clear();
+    if (this.recentlyAcceptedTimer !== null) {
+      clearTimeout(this.recentlyAcceptedTimer);
+      this.recentlyAcceptedTimer = null;
+    }
     this.parsed = parseMarkdownDocument(prev.markdown);
     this.markdownEditorEl.value = prev.markdown;
     this.emptyCanvasTextareaEl.value = prev.markdown;
@@ -2703,17 +3003,59 @@ class ReadoutApp {
   private setActiveSelection(
     selection: ActiveSelection | null,
     pillPos: { x: number; y: number } | null = null,
+    preserveSuggestionContext = false,
   ): void {
     this.state.selection = selection;
+    if (!selection) {
+      this.state.selectionScopeAnchor = null;
+    } else if (!preserveSuggestionContext) {
+      // Anchor on the first non-heading block if user selected a full section
+      let anchorStart = selection.startOffset;
+      let anchorEnd = selection.endOffset;
+      let anchorBlockId = selection.blockId;
+      if (selection.granularity === "section" && selection.secIdx !== undefined) {
+        const firstBodyBlock = this.parsed.blocks.find(
+          (b) => b.secIdx === selection.secIdx && b.type !== "heading" && b.type !== "hr",
+        );
+        if (firstBodyBlock) {
+          anchorStart = firstBodyBlock.startOffset;
+          anchorEnd = firstBodyBlock.endOffset;
+          anchorBlockId = firstBodyBlock.id;
+        }
+      }
+      this.state.selectionScopeAnchor = {
+        startOffset: anchorStart,
+        endOffset: anchorEnd,
+        blockId: anchorBlockId,
+        secIdx: selection.secIdx,
+      };
+    }
     this.state.floatingPill = selection ? pillPos : null;
     this.state.errorBanner = null;
-    if (selection && this.state.selectionResult?.selection !== selection.text) {
+    this.state.recentlyAccepted = null;
+    if (this.recentlyAcceptedTimer !== null) {
+      clearTimeout(this.recentlyAcceptedTimer);
+      this.recentlyAcceptedTimer = null;
+    }
+    if (!selection || !preserveSuggestionContext) {
+      this.state.activeSuggestionId = null;
+      this.state.activeSuggestionCueTitle = null;
+      this.state.activeSuggestionDetail = null;
+      this.state.activeSuggestionSeverity = null;
+      this.state.activeSuggestionHeading = null;
+      this.state.activeSuggestionGuidance = "";
+      if (!selection) {
+        this.state.userGuidance = "";
+      }
+    }
+    if (!selection || this.state.selectionResult?.selection !== selection.text) {
       this.state.selectionResult = null;
     }
     if (selection) {
       this.state.inspectorTab = "refine";
     }
     this.updateWorkspaceWidthClass();
+    this.renderReadoutBar();
     this.renderCanvasPaper();
     this.renderNarrowSelectionBar();
     this.renderFloatingPill();
@@ -2745,16 +3087,22 @@ class ReadoutApp {
   private expandSelectionTo(target: "sentence" | "paragraph" | "section"): void {
     const cur = this.state.selection;
     if (!cur) return;
+    const anchor = this.state.selectionScopeAnchor ?? {
+      startOffset: cur.startOffset,
+      endOffset: cur.endOffset,
+      blockId: cur.blockId,
+      secIdx: cur.secIdx,
+    };
     const md = this.state.markdown;
     const pillPos = this.state.floatingPill;
 
     if (target === "section") {
       const sec =
-        (cur.secIdx !== undefined
-          ? this.parsed.sections.find((s) => s.secIdx === cur.secIdx)
+        (anchor.secIdx !== undefined
+          ? this.parsed.sections.find((s) => s.secIdx === anchor.secIdx)
           : undefined) ??
         this.parsed.sections.find(
-          (s) => cur.startOffset >= s.startOffset && cur.startOffset < s.endOffset,
+          (s) => anchor.startOffset >= s.startOffset && anchor.startOffset < s.endOffset,
         );
       if (sec) {
         const nextSel = createActiveSelection(md, sec.startOffset, sec.endOffset, {
@@ -2762,18 +3110,28 @@ class ReadoutApp {
           label: `Section: ${sec.heading}`,
           secIdx: sec.secIdx,
         });
-        this.setActiveSelection(nextSel, pillPos);
+        this.setActiveSelection(nextSel, pillPos, true);
         return;
       }
     }
 
-    const enclosingBlock =
-      (cur.blockId !== undefined
-        ? this.parsed.blocks.find((b) => b.id === cur.blockId)
+    let enclosingBlock =
+      (anchor.blockId !== undefined
+        ? this.parsed.blocks.find((b) => b.id === anchor.blockId)
         : undefined) ??
       this.parsed.blocks.find(
-        (b) => cur.startOffset >= b.startOffset && cur.startOffset < b.endOffset,
+        (b) => anchor.startOffset >= b.startOffset && anchor.startOffset < b.endOffset,
       );
+
+    // Never collapse a Section onto its ## heading if a body block exists in that section
+    if (enclosingBlock && enclosingBlock.type === "heading" && enclosingBlock.secIdx !== undefined) {
+      const bodyBlock = this.parsed.blocks.find(
+        (b) => b.secIdx === enclosingBlock!.secIdx && b.type !== "heading" && b.type !== "hr",
+      );
+      if (bodyBlock) {
+        enclosingBlock = bodyBlock;
+      }
+    }
 
     if (target === "paragraph" && enclosingBlock) {
       const nextSel = createActiveSelection(md, enclosingBlock.startOffset, enclosingBlock.endOffset, {
@@ -2782,14 +3140,27 @@ class ReadoutApp {
         secIdx: enclosingBlock.secIdx,
         blockId: enclosingBlock.id,
       });
-      this.setActiveSelection(nextSel, pillPos);
+      this.setActiveSelection(nextSel, pillPos, true);
       return;
     }
 
     if (target === "sentence" && enclosingBlock) {
       const blockText = md.slice(enclosingBlock.startOffset, enclosingBlock.endOffset);
-      const relStart = Math.max(0, cur.startOffset - enclosingBlock.startOffset);
-      const relEnd = Math.min(blockText.length, Math.max(relStart + 1, cur.endOffset - enclosingBlock.startOffset));
+      const anchorInBlock =
+        anchor.startOffset >= enclosingBlock.startOffset &&
+        anchor.startOffset < enclosingBlock.endOffset;
+      const anchorCoversFullBlock =
+        anchorInBlock &&
+        anchor.startOffset <= enclosingBlock.startOffset &&
+        anchor.endOffset >= enclosingBlock.endOffset;
+      const relStart =
+        anchorInBlock && !anchorCoversFullBlock
+          ? Math.max(0, anchor.startOffset - enclosingBlock.startOffset)
+          : 0;
+      const relEnd =
+        anchorInBlock && !anchorCoversFullBlock
+          ? Math.min(blockText.length, Math.max(relStart + 1, anchor.endOffset - enclosingBlock.startOffset))
+          : Math.min(blockText.length, 1);
 
       // Find nearest sentence boundaries inside the enclosing block
       let sentStart = 0;
@@ -2817,7 +3188,7 @@ class ReadoutApp {
           secIdx: enclosingBlock.secIdx,
           blockId: enclosingBlock.id,
         });
-        this.setActiveSelection(nextSel, pillPos);
+        this.setActiveSelection(nextSel, pillPos, true);
       }
     }
   }
@@ -2915,20 +3286,22 @@ class ReadoutApp {
     const sel = this.state.selection;
     if (!sel || this.state.polishingSelection || this.state.polishingDoc) return;
 
-    const trimmedNote = this.state.userGuidance.trim();
-    const shouldRemember = this.state.saveNoteToVoice && Boolean(trimmedNote);
+    const customNote = this.state.userGuidance.trim();
+    const effectiveGuidance = customNote || this.state.activeSuggestionGuidance.trim();
+    const shouldRemember = this.state.saveNoteToVoice && Boolean(customNote);
     if (shouldRemember) {
       this.state.saveNoteToVoice = false;
     }
 
     const activeMode: SelectionPolishMode = overrideMode ?? this.state.selectionMode ?? "v3_champion";
+    const selectionSnapshotText = sel.text;
 
     this.state.floatingPill = null;
     this.renderFloatingPill();
     this.state.errorBanner = null;
     this.state.polishingSelection = true;
     this.state.inspectorTab = "refine";
-    this.state.narrowPane = "inspector";
+    this.state.narrowPane = "canvas";
     this.workspaceEl.dataset.activePane = this.state.narrowPane;
     this.startElapsedTimer();
     this.renderMobileTabs();
@@ -2937,12 +3310,12 @@ class ReadoutApp {
     this.renderInspector();
 
     try {
-      const result = await this.bridge.polishSelection({
+      let result = await this.bridge.polishSelection({
         selection: sel.text,
         surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
         surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
         doc_title: this.state.title,
-        user_guidance: trimmedNote || undefined,
+        user_guidance: effectiveGuidance || undefined,
         taste_presets: Array.from(this.state.selectedPresets),
         audience: this.state.audience,
         mode: activeMode,
@@ -2951,9 +3324,89 @@ class ReadoutApp {
         remember_preference: shouldRemember,
       });
 
+      // Guard if user dismissed or switched selection while request was in flight
+      if (this.state.selection?.text !== selectionSnapshotText) return;
+
+      // Auto-escalate to Full Rewrite (ai_deslop) if Light Edit returned no meaningful change
+      // OR if the guidance asked to split a dense paragraph and Light Edit kept it as 1 paragraph.
+      const lightCand = result.candidates.v3_champion;
+      const asksForParagraphSplit =
+        /(break\s+up|split).*(dense\s+)?paragraph|into\s+\d+[–-]\d+\s+.*paragraphs/i.test(
+          effectiveGuidance,
+        );
+      const srcParaCount = sel.text.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length;
+      const lightParaCount = lightCand
+        ? lightCand.markdown.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length
+        : srcParaCount;
+      const lightMissedParagraphSplit =
+        asksForParagraphSplit && srcParaCount === 1 && lightParaCount <= 1;
+      const lightIsNoOp =
+        activeMode === "v3_champion" &&
+        !result.candidates.ai_deslop &&
+        Boolean(
+          lightCand &&
+            (!this.hasMeaningfulChange(sel.text, lightCand.markdown) || lightMissedParagraphSplit),
+        );
+
+      if (lightIsNoOp) {
+        try {
+          const stronger = await this.bridge.polishSelection({
+            selection: sel.text,
+            surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
+            surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
+            doc_title: this.state.title,
+            user_guidance: effectiveGuidance || undefined,
+            taste_presets: Array.from(this.state.selectedPresets),
+            audience: this.state.audience,
+            mode: "ai_deslop",
+            det_retry: true,
+            use_voice_profile: this.state.useVoiceProfile,
+            remember_preference: false,
+          });
+          if (this.state.selection?.text !== selectionSnapshotText) return;
+          if (stronger.candidates.ai_deslop) {
+            result = {
+              ...result,
+              mode: "best_of_2",
+              auto_winner: "ai_deslop",
+              candidates: {
+                ...result.candidates,
+                ai_deslop: stronger.candidates.ai_deslop,
+              },
+            };
+          }
+        } catch {
+          // Fall back gracefully to Light Edit result
+        }
+      }
+
+      const aiCand = result.candidates.ai_deslop;
+      const aiHasDiff = Boolean(aiCand && this.hasMeaningfulChange(sel.text, aiCand.markdown));
+      const v3Cand = result.candidates.v3_champion;
+      const v3HasDiff = Boolean(v3Cand && this.hasMeaningfulChange(sel.text, v3Cand.markdown));
+      const aiSplitParagraph =
+        asksForParagraphSplit &&
+        Boolean(
+          aiCand &&
+            aiCand.markdown.replace(/\r\n/g, "\n").trim().split(/\n\s*\n/).length > srcParaCount,
+        );
+
+      // If this came from a suggestion (without a custom user note) and produced zero change,
+      // remove the useless no-op suggestion from the entire list and return cleanly to Suggestions!
+      if (!aiHasDiff && !v3HasDiff && this.state.activeSuggestionId && !customNote) {
+        this.state.polishingSelection = false;
+        this.stopElapsedTimer();
+        this.removeNoOpSuggestion(this.state.activeSuggestionId, true);
+        return;
+      }
+
       this.state.selectionResult = result;
       this.state.narrowActiveCandidate =
-        result.auto_winner ?? (result.candidates.v3_champion ? "v3_champion" : "ai_deslop");
+        aiHasDiff && (!v3HasDiff || (lightMissedParagraphSplit && aiSplitParagraph))
+          ? "ai_deslop"
+          : v3HasDiff && !aiHasDiff
+            ? "v3_champion"
+            : (result.auto_winner ?? (v3Cand ? "v3_champion" : "ai_deslop"));
       this.updateWorkspaceWidthClass();
       if (shouldRemember) {
         void this.refreshVoiceProfile(true);
@@ -2977,7 +3430,9 @@ class ReadoutApp {
     const existing = this.state.selectionResult;
     if (!sel || !existing || this.state.polishingSelection || this.state.polishingDoc) return;
 
-    const trimmedNote = this.state.userGuidance.trim();
+    const effectiveGuidance =
+      this.state.userGuidance.trim() || this.state.activeSuggestionGuidance.trim();
+    const selectionSnapshotText = sel.text;
     this.state.errorBanner = null;
     this.state.polishingSelection = true;
     this.startElapsedTimer();
@@ -2990,13 +3445,14 @@ class ReadoutApp {
         surrounding_before: this.state.includeContext ? sel.surroundingBefore : undefined,
         surrounding_after: this.state.includeContext ? sel.surroundingAfter : undefined,
         doc_title: this.state.title,
-        user_guidance: trimmedNote || undefined,
+        user_guidance: effectiveGuidance || undefined,
         audience: this.state.audience,
         mode: "ai_deslop",
         det_retry: true,
         use_voice_profile: this.state.useVoiceProfile,
         remember_preference: false,
       });
+      if (this.state.selection?.text !== selectionSnapshotText) return;
       const merged: PolishSelectionResult = {
         ...existing,
         mode: "best_of_2",
@@ -3005,8 +3461,22 @@ class ReadoutApp {
           ...(stronger.candidates.ai_deslop ? { ai_deslop: stronger.candidates.ai_deslop } : {}),
         },
       };
+      const aiHasDiff = Boolean(
+        merged.candidates.ai_deslop &&
+          this.hasMeaningfulChange(sel.text, merged.candidates.ai_deslop.markdown),
+      );
+      const v3HasDiff = Boolean(
+        merged.candidates.v3_champion &&
+          this.hasMeaningfulChange(sel.text, merged.candidates.v3_champion.markdown),
+      );
+      if (!aiHasDiff && !v3HasDiff && this.state.activeSuggestionId && !this.state.userGuidance.trim()) {
+        this.state.polishingSelection = false;
+        this.stopElapsedTimer();
+        this.removeNoOpSuggestion(this.state.activeSuggestionId, true);
+        return;
+      }
       this.state.selectionResult = merged;
-      if (merged.candidates.ai_deslop) {
+      if (merged.candidates.ai_deslop && aiHasDiff) {
         this.state.narrowActiveCandidate = "ai_deslop";
       }
     } catch (err) {
@@ -3120,19 +3590,67 @@ class ReadoutApp {
       this.state.sessionStats.steadyPicks += 1;
     }
 
+    if (this.state.activeSuggestionId) {
+      const acceptedId = this.state.activeSuggestionId;
+      this.state.acceptedSuggestionIds.add(acceptedId);
+      this.state.deselectedSuggestionIds.delete(acceptedId);
+      this.state.agentSuggestions = this.state.agentSuggestions.filter(
+        (s) => s.id !== acceptedId,
+      );
+    }
+
     // Quietly record take choice into voice.md if voice memory is active
     void this.recordTakeChoiceQuietly(adapter === "ai_deslop" ? "crisp" : "steady");
 
-    this.state.selection = createActiveSelection(spliced.markdown, spliced.newStart, spliced.newEnd, {
-      granularity: sel.granularity,
-      label: `Updated (${label})`,
-    });
-    this.state.selectionResult = null;
-    this.updateWorkspaceWidthClass();
+    // Invalidate any in-flight prefetch or rewrite from the old document state
+    this.prefetchGeneration += 1;
+    this.state.polishingSelection = false;
+    this.stopElapsedTimer();
 
+    // Terminal end state: clear selection & review UI completely, return inspector cleanly
+    // to all Suggestions (with the accepted suggestion removed and count decremented),
+    // and highlight the newly updated passage in calm emerald inside the document canvas!
+    this.state.selection = null;
+    this.state.selectionResult = null;
+    this.state.selectionScopeAnchor = null;
+    this.state.floatingPill = null;
+    this.state.activeSuggestionId = null;
+    this.state.activeSuggestionCueTitle = null;
+    this.state.activeSuggestionDetail = null;
+    this.state.activeSuggestionSeverity = null;
+    this.state.activeSuggestionHeading = null;
+    this.state.activeSuggestionGuidance = "";
+    this.state.userGuidance = "";
+    this.state.errorBanner = null;
+    this.state.addingCustomAudienceFor = null;
+    this.state.hoveredSuggestionId = null;
+    this.clearHoverSpotlight();
+    this.state.inspectorTab = "refine";
+    this.state.narrowPane = "canvas";
+    this.workspaceEl.dataset.activePane = "canvas";
+
+    this.state.recentlyAccepted = {
+      startOffset: spliced.newStart,
+      endOffset: spliced.newEnd,
+      label,
+      secIdx: sel.secIdx,
+      timestamp: Date.now(),
+    };
+    if (this.recentlyAcceptedTimer !== null) {
+      clearTimeout(this.recentlyAcceptedTimer);
+    }
+    this.recentlyAcceptedTimer = setTimeout(() => {
+      this.recentlyAcceptedTimer = null;
+      if (this.state.recentlyAccepted) {
+        this.state.recentlyAccepted = null;
+        this.renderCanvasPaper();
+      }
+    }, 7000);
+
+    this.updateWorkspaceWidthClass();
     this.renderAll();
-    this.showToast(`Applied ${label}`);
-    this.scheduleInspect(80);
+    this.showToast("Edit applied", { undoable: true, durationMs: 6500 });
+    this.scheduleInspect(120);
     void this.saveDraftQuietly();
   }
 
@@ -3295,98 +3813,6 @@ class ReadoutApp {
     this.renderScorecardModal();
   }
 
-  private formatPolishedDocChatMessage(sc: ScorecardResult | null): string {
-    const title = this.state.title || "Polished Document";
-    const lines: string[] = [];
-
-    if (sc) {
-      const h = sc.headline;
-      const voiceDelta =
-        h.voice_boost_pct > 0
-          ? `+${h.voice_boost_pct.toFixed(1)}%`
-          : `${h.voice_boost_pct.toFixed(1)}%`;
-      const slopDelta =
-        h.prose_slop_before === 0 && h.prose_slop_after === 0
-          ? "0.00 slop"
-          : h.slop_reduction_pct >= 0
-            ? `-${h.slop_reduction_pct.toFixed(1)}%`
-            : `+${Math.abs(h.slop_reduction_pct).toFixed(1)}%`;
-
-      lines.push(
-        `### Readout Polish Summary — ${title}`,
-        "",
-        `- **Voice Directness:** ${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)} / 100 (${voiceDelta})`,
-        `- **Prose Slop:** ${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)} (${slopDelta})`,
-        `- **Fidelity Gate:** ${h.fidelity_pass ? "PASS" : "CHECK"} (${h.structured_blocks_preserved} structured blocks preserved)`,
-        `- **Session Edits:** ${h.edits_accepted} accepted (${h.crisp_picks} Full Rewrite · ${h.steady_picks} Light Edit)`,
-        "",
-        sc.markdown_table,
-        "",
-      );
-    } else {
-      lines.push(`### Polished Document from Readout — ${title}`, "");
-    }
-
-    lines.push("#### Polished Document", "", "```markdown", this.state.markdown.trim(), "```");
-    return lines.join("\n");
-  }
-
-  private async handleSendScorecardToChat(): Promise<void> {
-    if (!this.state.markdown.trim() || this.state.sendingToChat) return;
-    this.state.sendingToChat = true;
-    this.renderToolbar();
-    this.renderReadoutBar();
-    this.renderScorecardModal();
-
-    try {
-      const msg = this.formatPolishedDocChatMessage(this.state.scorecardResult);
-      await this.bridge.sendToChat(msg);
-      this.showToast(
-        this.state.scorecardResult
-          ? "Sent polished Markdown & Scorecard to chat"
-          : "Sent polished Markdown to chat",
-      );
-    } catch (err) {
-      this.showToast(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      this.state.sendingToChat = false;
-      this.renderToolbar();
-      this.renderReadoutBar();
-      this.renderScorecardModal();
-    }
-  }
-
-  private async handleSendPolishedDocToChat(): Promise<void> {
-    if (!this.state.markdown.trim() || this.state.sendingToChat) return;
-    this.state.sendingToChat = true;
-    this.renderToolbar();
-    this.renderReadoutBar();
-
-    try {
-      let sc: ScorecardResult | null = null;
-      try {
-        sc = await this.bridge.computeScorecard(this.state.baselineMarkdown, this.state.markdown, {
-          edits_accepted: this.state.sessionStats.editsAccepted,
-          crisp_picks: this.state.sessionStats.crispPicks,
-          steady_picks: this.state.sessionStats.steadyPicks,
-        });
-        this.state.scorecardResult = sc;
-      } catch {
-        // Still send polished Markdown cleanly even if scorecard service is unavailable
-      }
-      await this.bridge.sendToChat(this.formatPolishedDocChatMessage(sc));
-      this.showToast(
-        sc ? "Sent polished Markdown & Scorecard to chat" : "Sent polished Markdown to chat",
-      );
-    } catch (err) {
-      this.showToast(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      this.state.sendingToChat = false;
-      this.renderToolbar();
-      this.renderReadoutBar();
-    }
-  }
-
   private async saveDraftQuietly(): Promise<void> {
     if (!this.state.markdown.trim()) return;
     try {
@@ -3400,71 +3826,6 @@ class ReadoutApp {
       }
     } catch {
       // Non-fatal in offline/preview mode
-    }
-  }
-
-  private async handleAttachToChat(): Promise<void> {
-    const sel = this.state.selection;
-    if (!sel) {
-      this.showToast("Highlight text first to attach to chat");
-      return;
-    }
-    try {
-      let candidatesSummary: string | undefined;
-      if (this.state.selectionResult) {
-        const r = this.state.selectionResult;
-        const winnerLabel = r.auto_winner ? adapterLabel(r.auto_winner) : "Compare Both";
-        const parts = [
-          `**Readout Comparison:** ${r.needs_tiebreak ? "Ready for your pick" : `Recommended: ${winnerLabel}`}`,
-        ];
-        if (r.candidates.ai_deslop) {
-          parts.push(
-            `- **Full Rewrite**: ${r.candidates.ai_deslop.det_pass ? "Pass" : "Check"}, ${r.candidates.ai_deslop.words}w`,
-          );
-        }
-        if (r.candidates.v3_champion) {
-          parts.push(
-            `- **Light Edit**: ${r.candidates.v3_champion.det_pass ? "Pass" : "Check"}, ${r.candidates.v3_champion.words}w`,
-          );
-        }
-        candidatesSummary = parts.join("\n");
-      }
-
-      await this.bridge.attachHighlightToChat({
-        title: this.state.title,
-        selection: sel.text,
-        granularity: sel.granularity,
-        guidance: this.state.userGuidance,
-        presets: Array.from(this.state.selectedPresets),
-        audience: this.state.audience,
-        candidatesSummary,
-      });
-      this.showToast("Attached highlighted excerpt + taste note to chat");
-    } catch (err) {
-      this.showToast(`Attach failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  private async handleSendToChat(): Promise<void> {
-    const sel = this.state.selection;
-    const lines: string[] = [];
-    if (sel) {
-      lines.push(`Please review this highlighted ${sel.granularity} from "${this.state.title}":`);
-      lines.push("", "```markdown", sel.text, "```");
-    } else {
-      lines.push(`Please help me refine "${this.state.title}" (${countWords(this.state.markdown)} words).`);
-    }
-    if (this.state.userGuidance.trim()) {
-      lines.push("", `Taste & constraints: ${this.state.userGuidance.trim()}`);
-    }
-    if (this.state.selectedPresets.size > 0) {
-      lines.push(`Presets: ${Array.from(this.state.selectedPresets).join(", ")}`);
-    }
-    try {
-      await this.bridge.sendToChat(lines.join("\n"));
-      this.showToast("Sent highlight & notes to chat");
-    } catch (err) {
-      this.showToast(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -3561,23 +3922,26 @@ class ReadoutApp {
     }
   }
 
-  private showToast(message: string): void {
+  private showToast(
+    message: string,
+    opts?: { undoable?: boolean; durationMs?: number },
+  ): void {
     this.state.toastText = message;
+    this.state.toastUndoable = Boolean(opts?.undoable && this.state.undoStack.length > 0);
     this.renderToast();
     if (this.toastTimer !== null) clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => {
       this.state.toastText = null;
+      this.state.toastUndoable = false;
       this.renderToast();
-    }, 3000);
+    }, opts?.durationMs ?? 3200);
   }
 
   private updateWorkspaceWidthClass(): void {
     const isEmptyLaunch = this.isShowingEmptyCanvas() && this.state.inspectorTab !== "voice";
     this.workspaceEl.classList.toggle("is-empty-launch", isEmptyLaunch);
     const hasSideBySide =
-      !isEmptyLaunch &&
-      ((this.state.inspectorTab === "refine" && Boolean(this.state.selectionResult)) ||
-        (this.state.inspectorTab === "document" && Boolean(this.state.docResult)));
+      !isEmptyLaunch && this.state.inspectorTab === "document" && Boolean(this.state.docResult);
     this.workspaceEl.classList.toggle("wide-inspector", hasSideBySide);
   }
 
@@ -3676,7 +4040,6 @@ class ReadoutApp {
     const editsCount = this.state.sessionStats.editsAccepted;
     const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
     const voiceTabActive = this.state.inspectorTab === "voice";
-    const canSendChat = this.bridge.hasCapability("message");
     const showFromChatPill = this.state.sourceKind === "chat" && hasDoc;
 
     // Minimal calm launch header (Stitch Screen 3)
@@ -3738,19 +4101,7 @@ class ReadoutApp {
     const resolvedAudiences = this.getResolvedAudiences();
     const audienceOptsHtml = buildAudienceSelectOptionsHtml(resolvedAudiences, this.state.audience);
 
-    const primaryActionHtml = canSendChat
-      ? `
-        <button
-          class="btn btn-primary btn-sm"
-          data-action="toolbar-send-chat"
-          ${!hasDoc || busy || this.state.sendingToChat ? "disabled" : ""}
-          title="Send polished Markdown &amp; Scorecard back to chat"
-        >
-          ${ICONS.send}
-          <span>${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</span>
-        </button>
-      `
-      : `
+    const primaryActionHtml = `
         <button
           class="btn btn-primary btn-sm"
           data-action="polish-doc"
@@ -4058,10 +4409,6 @@ class ReadoutApp {
       void this.openScorecardModal();
     });
 
-    this.toolbarEl.querySelector('[data-action="toolbar-send-chat"]')?.addEventListener("click", () => {
-      void this.handleSendPolishedDocToChat();
-    });
-
     this.toolbarEl.querySelector('[data-action="undo"]')?.addEventListener("click", () => {
       this.state.moreMenuOpen = false;
       this.performUndo();
@@ -4166,11 +4513,17 @@ class ReadoutApp {
           ? `<span class="readout-metric-sep" aria-hidden="true"></span><span class="readout-metric-item">No automated flags</span>`
           : "";
 
+    const undoBtnHtml =
+      this.state.undoStack.length > 0
+        ? `<button type="button" class="readout-undo-btn" data-action="bar-undo" title="Undo last accepted edit (⌘Z)">↺ Undo</button>`
+        : "";
+
     const rightHtml =
       edits > 0
         ? `
           <div class="readout-bar-actions">
             <span class="readout-edits-count">${edits} edit${edits === 1 ? "" : "s"} accepted</span>
+            ${undoBtnHtml}
             <button type="button" class="readout-link-btn" data-action="bar-scorecard">Scorecard →</button>
           </div>
         `
@@ -4225,6 +4578,10 @@ class ReadoutApp {
       this.renderToolbar();
       this.renderMobileTabs();
       this.renderInspector();
+    });
+
+    this.readoutBarEl.querySelector('[data-action="bar-undo"]')?.addEventListener("click", () => {
+      this.performUndo();
     });
 
     this.readoutBarEl.querySelector('[data-action="bar-scorecard"]')?.addEventListener("click", () => {
@@ -4476,6 +4833,20 @@ class ReadoutApp {
         if (isPartiallyCovered && sel && !block.isMermaid) {
           this.highlightPartialBlock(contentDiv, block, sel);
         }
+
+        if (!sel && this.state.recentlyAccepted && !block.isMermaid && block.type !== "code") {
+          const rec = this.state.recentlyAccepted;
+          if (rec.startOffset < block.endOffset && rec.endOffset > block.startOffset) {
+            const overlapStart = Math.max(block.startOffset, rec.startOffset);
+            const overlapEnd = Math.min(block.endOffset, rec.endOffset);
+            if (overlapEnd > overlapStart) {
+              const rawOverlap = this.parsed.normalizedMarkdown.slice(overlapStart, overlapEnd);
+              const plainHint = rawOffsetToPlainHint(block.raw, overlapStart - block.startOffset);
+              applyInlineDomHighlight(contentDiv, rawOverlap, plainHint, "readout-accepted-wash");
+              wrapper.classList.add("is-recently-accepted");
+            }
+          }
+        }
       }
 
       frag.appendChild(wrapper);
@@ -4493,17 +4864,6 @@ class ReadoutApp {
     res: PolishSelectionResult | null,
     enclosingBlock: IndexedBlock | null = null,
   ): HTMLElement | null {
-    const words = countWords(sel.text);
-    const granWord = sel.granularity === "section" ? "Section" : sel.granularity === "paragraph" ? "Paragraph" : "Sentence";
-
-    const scopeExpanderHtml = `
-      <div class="inline-diff-pills inline-scope-pills" role="group" aria-label="Adjust highlight scope">
-        <button type="button" class="inline-diff-pill ${sel.granularity === "sentence" || sel.granularity === "phrase" || sel.granularity === "excerpt" ? "active is-scope" : ""}" data-inline-scope="sentence">${sel.granularity === "sentence" || sel.granularity === "phrase" || sel.granularity === "excerpt" ? `${escapeHtml(granWord)} · ${words}w` : "Sentence"}</button>
-        <button type="button" class="inline-diff-pill ${sel.granularity === "paragraph" ? "active is-scope" : ""}" data-inline-scope="paragraph">${sel.granularity === "paragraph" ? `Paragraph · ${words}w` : "Paragraph"}</button>
-        <button type="button" class="inline-diff-pill ${sel.granularity === "section" ? "active is-scope" : ""}" data-inline-scope="section">${sel.granularity === "section" ? `Section · ${words}w` : "Section"}</button>
-      </div>
-    `;
-
     // Helper to render inline text (single-sentence surgical focus inside its paragraph)
     const renderSurgicalBody = (innerHtml: string, modeClass: string): string => {
       if (enclosingBlock) {
@@ -4512,32 +4872,27 @@ class ReadoutApp {
         const hasContext = beforeRaw.trim().length > 0 || afterRaw.trim().length > 0;
         if (hasContext) {
           const beforeHtml = beforeRaw
-            ? `<span class="doc-diff-context">${escapeHtml(beforeRaw)}</span>`
+            ? `<span class="doc-diff-context">${renderInlineSnippetHtml(beforeRaw)}</span>`
             : "";
           const afterHtml = afterRaw
-            ? `<span class="doc-diff-context">${escapeHtml(afterRaw)}</span>`
+            ? `<span class="doc-diff-context">${renderInlineSnippetHtml(afterRaw)}</span>`
             : "";
-          return `
-            <div class="doc-surgical-paragraph">
-              ${beforeHtml}<span class="doc-inline-sentence-diff ${modeClass}">${innerHtml}</span>${afterHtml}
-            </div>
-          `;
+          return `<div class="doc-surgical-paragraph">${beforeHtml}<span class="doc-inline-sentence-diff ${modeClass}">${innerHtml}</span>${afterHtml}</div>`;
         }
       }
       return `<div class="doc-inline-diff-body ${modeClass}">${innerHtml}</div>`;
     };
 
-    // Loading state while 1-click Tighten is generating Full Rewrite & Light Edit
+    // Loading state while Inkling is generating the inline rewrite
     if (!res) {
       const frame = document.createElement("section");
       frame.className = "doc-surgical-wrap is-loading";
       frame.dataset.inlineDiffUi = "true";
       frame.setAttribute("aria-label", "Generating inline rewrite");
       frame.innerHTML = `
-        ${renderSurgicalBody(escapeHtml(sel.text), "is-generating")}
+        ${renderSurgicalBody(renderInlineSnippetHtml(sel.text), "is-generating")}
         <div class="doc-inline-action-bar">
           <div class="doc-inline-diff-left">
-            ${scopeExpanderHtml}
             <span class="doc-inline-loading-note">
               <span class="spinner spinner-dark"></span>
               <span>Tightening passage… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
@@ -4561,35 +4916,21 @@ class ReadoutApp {
         : (res.auto_winner ?? entries[0][0]);
     const activeCand = res.candidates[activeId] ?? entries[0][1];
     const diff = computeWordDiff(sel.text, activeCand.markdown);
+    const hasDiff = this.hasMeaningfulChange(sel.text, activeCand.markdown);
     const viewMode = this.state.selectionResultView;
     const isCrisp = activeId === "ai_deslop";
-
-    const takeSwitcherHtml =
-      entries.length > 1
-        ? `
-          <div class="inline-diff-pills" role="group" aria-label="Switch rewrite style">
-            ${entries
-              .map(([id]) => {
-                const active = id === activeId;
-                return `<button type="button" class="inline-diff-pill ${active ? (id === "ai_deslop" ? "active is-crisp" : "active is-steady") : ""}" data-inline-take="${id}">${escapeHtml(adapterLabel(id))}</button>`;
-              })
-              .join("")}
-          </div>
-        `
-        : !res.candidates.ai_deslop
-          ? `<button type="button" class="inline-diff-pill inline-stronger-btn" data-try-stronger title="Run a bolder rewrite with ai_deslop_rpo" ${this.state.polishingSelection ? "disabled" : ""}>${this.state.polishingSelection ? "Running…" : "Try stronger"}</button>`
-          : "";
 
     const isSurgicalSubspan =
       Boolean(enclosingBlock) &&
       (sel.startOffset > (enclosingBlock?.startOffset ?? 0) ||
         sel.endOffset < (enclosingBlock?.endOffset ?? 0));
+    const hasMultiParagraphOutput = /\n[ \t]*\n/.test(activeCand.markdown);
 
     const innerDiffHtml =
       viewMode === "diff"
         ? diff.html
-        : isSurgicalSubspan
-          ? `<ins class="diff-ins">${escapeHtml(activeCand.markdown)}</ins>`
+        : isSurgicalSubspan && !hasMultiParagraphOutput
+          ? `<ins class="diff-ins">${renderInlineSnippetHtml(activeCand.markdown)}</ins>`
           : renderInlineMarkdownHtml(activeCand.markdown, ICONS.lock);
 
     const frame = document.createElement("section");
@@ -4599,46 +4940,49 @@ class ReadoutApp {
     frame.dataset.inlineDiffUi = "true";
     frame.setAttribute("aria-label", "Inline rewrite preview");
 
+    const deltaHtml = hasDiff
+      ? `<span class="doc-inline-diff-delta">${escapeHtml(this.formatDiffDeltaLabel(sel.text, activeCand.markdown, diff))}</span>`
+      : `<span class="doc-inline-diff-delta is-unchanged">No changes</span>`;
+
+    const primaryActionHtml = hasDiff
+      ? `
+        <button type="button" class="btn btn-accept btn-sm" data-inline-accept="${activeId}">
+          ✓ Accept
+        </button>
+      `
+      : !res.candidates.ai_deslop
+        ? `
+          <button type="button" class="btn btn-primary btn-sm" data-try-stronger ${this.state.polishingSelection ? "disabled" : ""}>
+            ${this.state.polishingSelection ? "Running…" : "Try Full Rewrite"}
+          </button>
+        `
+        : `<span class="pill-badge clean">${ICONS.verified}<span>Already clean</span></span>`;
+
     const actionBarHtml = `
       <div class="${isSurgicalSubspan ? "doc-inline-action-bar" : "doc-inline-diff-bar"}">
         <div class="doc-inline-diff-left">
-          ${scopeExpanderHtml}
-          ${takeSwitcherHtml}
           <div class="inline-diff-pills" role="group" aria-label="Diff or preview">
             <button type="button" class="inline-diff-pill ${viewMode === "diff" ? "active" : ""}" data-inline-view="diff">Diff</button>
             <button type="button" class="inline-diff-pill ${viewMode === "clean" ? "active" : ""}" data-inline-view="clean">Preview</button>
           </div>
-          <span class="doc-inline-diff-delta">−${diff.stats.removedWords}w / +${diff.stats.addedWords}w</span>
+          ${deltaHtml}
         </div>
         <div class="doc-inline-diff-actions">
-          <button type="button" class="btn btn-dismiss btn-sm" data-inline-cancel title="Dismiss preview">
+          <button type="button" class="btn btn-dismiss btn-sm" data-inline-dismiss title="Dismiss suggestion">
             ${ICONS.closeSm}
             <span>Dismiss</span>
           </button>
-          <button type="button" class="btn btn-primary btn-sm" data-inline-accept="${activeId}">
-            ✓ Accept
-          </button>
+          ${primaryActionHtml}
         </div>
       </div>
     `;
 
+    const surgicalModeClass = `${isCrisp ? "is-crisp" : "is-steady"}${hasMultiParagraphOutput ? " is-multi-para" : ""}`;
     frame.innerHTML = isSurgicalSubspan
-      ? `${renderSurgicalBody(innerDiffHtml, isCrisp ? "is-crisp" : "is-steady")}${actionBarHtml}`
-      : `${actionBarHtml}<div class="doc-inline-diff-body ${viewMode === "diff" ? "diff-surface" : "clean-prose-surface"}">${innerDiffHtml}</div>`;
+      ? `${renderSurgicalBody(innerDiffHtml, surgicalModeClass)}${actionBarHtml}`
+      : `<div class="doc-inline-diff-body ${viewMode === "diff" ? "diff-surface" : "clean-prose-surface"}">${innerDiffHtml}</div>${actionBarHtml}`;
 
     this.bindInlineScopeAndCancelEvents(frame, true);
-
-    frame.querySelectorAll<HTMLButtonElement>("[data-inline-take]").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const id = btn.dataset.inlineTake as AdapterId;
-        if (id) {
-          this.state.narrowActiveCandidate = id;
-          this.renderCanvasPaper();
-          this.renderInspector();
-        }
-      });
-    });
 
     frame.querySelectorAll<HTMLButtonElement>("[data-inline-view]").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
@@ -4685,6 +5029,17 @@ class ReadoutApp {
 
     frame.querySelector<HTMLButtonElement>("[data-inline-cancel]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      this.state.selectionResult = null;
+      this.state.activeSuggestionCueTitle = null;
+      this.setActiveSelection(null, null);
+    });
+
+    frame.querySelector<HTMLButtonElement>("[data-inline-dismiss]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (this.state.activeSuggestionId) {
+        this.dismissSuggestion(this.state.activeSuggestionId);
+        return;
+      }
       this.state.selectionResult = null;
       this.state.activeSuggestionCueTitle = null;
       this.setActiveSelection(null, null);
@@ -4843,78 +5198,30 @@ class ReadoutApp {
   private renderFloatingPill(): void {
     const pos = this.state.floatingPill;
     const sel = this.state.selection;
-    if (!pos || !sel) {
+    if (!pos || !sel || this.state.selectionResult || this.state.polishingSelection) {
       this.floatingPillHostEl.innerHTML = "";
       return;
     }
 
     const words = countWords(sel.text);
-    const granLabel = sel.granularity[0].toUpperCase() + sel.granularity.slice(1);
-    const modeLabel =
-      this.state.selectionMode === "best_of_2"
-        ? "Compare Both"
-        : this.state.selectionMode === "routed"
-          ? "Auto"
-          : adapterLabel(this.state.selectionMode);
-    const clampedX = Math.max(248, Math.min(window.innerWidth - 248, pos.x));
-    const clampedY = Math.max(124, pos.y);
+    const granLabel =
+      sel.granularity === "section"
+        ? "Section"
+        : sel.granularity === "paragraph"
+          ? "Paragraph"
+          : "Sentence";
+    const clampedX = Math.max(150, Math.min(window.innerWidth - 150, pos.x));
+    const clampedY = Math.max(72, pos.y);
 
     this.floatingPillHostEl.innerHTML = `
-      <div class="floating-pill" style="left:${clampedX}px;top:${clampedY}px;" role="dialog" aria-label="Selection refinement bar">
-        <div class="floating-pill-top">
-          <div class="floating-pill-meta">
-            <span class="floating-pill-tag">${escapeHtml(granLabel)} · ${words}w</span>
-            <div class="segmented" role="group" aria-label="Expand selection">
-              <button type="button" class="segmented-btn ${sel.granularity === "sentence" ? "active" : ""}" data-expand-sel="sentence">Sentence</button>
-              <button type="button" class="segmented-btn ${sel.granularity === "paragraph" ? "active" : ""}" data-expand-sel="paragraph">Paragraph</button>
-              <button type="button" class="segmented-btn ${sel.granularity === "section" ? "active" : ""}" data-expand-sel="section">Section</button>
-            </div>
-          </div>
-          <span class="floating-pill-mode">${escapeHtml(modeLabel)}</span>
-        </div>
-        <div class="floating-pill-row">
-          <input
-            type="text"
-            class="floating-pill-input"
-            id="floating-taste-input"
-            value="${escapeHtml(this.state.userGuidance)}"
-            placeholder="Add taste note (e.g., Cut hedging, lead with bottleneck)…"
-            aria-label="Taste note for selection"
-          />
-          <button type="button" class="btn btn-primary btn-sm" data-action="quick-polish" ${this.state.polishingSelection ? "disabled" : ""}>
-            <span>${this.state.polishingSelection ? "Running…" : "Run Readout"}</span>
-            <span class="run-hotkey-cap">⌘↵</span>
-          </button>
-        </div>
+      <div class="floating-pill floating-pill-compact" style="left:${clampedX}px;top:${clampedY}px;" role="dialog" aria-label="Suggest rewrite for selection">
+        <span class="floating-pill-tag">${escapeHtml(granLabel)} · ${words}w</span>
+        <span class="floating-pill-sep" aria-hidden="true"></span>
+        <button type="button" class="btn btn-primary btn-sm floating-pill-cta" data-action="quick-polish" ${this.state.polishingSelection ? "disabled" : ""}>
+          <span>✦ Suggest Rewrite</span>
+        </button>
       </div>
     `;
-
-    const inputEl = this.floatingPillHostEl.querySelector<HTMLInputElement>("#floating-taste-input");
-    inputEl?.addEventListener("input", () => {
-      this.state.userGuidance = inputEl.value;
-      const drawerInput = this.inspectorScrollEl.querySelector<HTMLTextAreaElement>(
-        "#taste-guidance-input",
-      );
-      if (drawerInput && drawerInput.value !== inputEl.value) {
-        drawerInput.value = inputEl.value;
-      }
-    });
-    inputEl?.addEventListener("keydown", (ev) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
-        ev.preventDefault();
-        void this.runPolishSelection();
-      }
-    });
-
-    this.floatingPillHostEl
-      .querySelectorAll<HTMLButtonElement>("[data-expand-sel]")
-      .forEach((btn) => {
-        btn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const target = btn.dataset.expandSel as "sentence" | "paragraph" | "section";
-          if (target) this.expandSelectionTo(target);
-        });
-      });
 
     this.floatingPillHostEl
       .querySelector('[data-action="quick-polish"]')
@@ -4935,9 +5242,8 @@ class ReadoutApp {
     const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
     const voiceRulesCount = countVoiceRules(this.state.voiceProfile);
 
-    const refineBadgeHtml = this.state.selection
-      ? `<span class="btn-badge">${countWords(this.state.selection.text)}w</span>`
-      : allSuggestions.length > 0
+    const refineBadgeHtml =
+      allSuggestions.length > 0
         ? `<span class="btn-badge ${hasHighSuggestions ? "tab-badge-high" : "tab-badge-warn"}">${allSuggestions.length}</span>`
         : "";
 
@@ -5070,14 +5376,11 @@ class ReadoutApp {
           ${s.detail ? `<div class="suggestion-detail">${escapeHtml(s.detail)}</div>` : ""}
           ${
             displayExcerpt
-              ? `<div class="suggestion-excerpt">
-                  <span>${escapeHtml(displayExcerpt)}</span>
-                  ${
-                    isLongExcerpt
-                      ? `<button type="button" class="excerpt-toggle-btn" data-toggle-excerpt="${escapeHtml(s.id)}">${isExpanded ? "Show less" : "Show full"}</button>`
-                      : ""
-                  }
-                </div>`
+              ? `<div class="suggestion-excerpt"><span>${renderInlineSnippetHtml(displayExcerpt)}</span>${
+                  isLongExcerpt
+                    ? ` <button type="button" class="excerpt-toggle-btn" data-toggle-excerpt="${escapeHtml(s.id)}">${isExpanded ? "Show less" : "Show full"}</button>`
+                    : ""
+                }</div>`
               : ""
           }
         </div>
@@ -5566,52 +5869,45 @@ class ReadoutApp {
   // Refine Selection Inspector
   // ========================================================================
 
+  private formatSelectionContextTag(sel: ActiveSelection): string {
+    const heading =
+      this.state.activeSuggestionHeading ||
+      (sel.secIdx !== undefined
+        ? this.parsed.sections.find((s) => s.secIdx === sel.secIdx)?.heading
+        : this.parsed.sections.find(
+            (s) => sel.startOffset >= s.startOffset && sel.startOffset < s.endOffset,
+          )?.heading);
+    if (heading) {
+      const clean = heading.replace(/^#+\s*/, "").trim();
+      return clean.length > 34 ? `${clean.slice(0, 33)}…` : clean;
+    }
+    return sel.granularity === "section"
+      ? "Section"
+      : sel.granularity === "paragraph"
+        ? "Paragraph"
+        : "Selected passage";
+  }
+
   private renderSelectionInspector(): void {
     const sel = this.state.selection;
-    const caps = this.bridge.getHostCapabilities();
     const busy = this.state.polishingSelection || this.state.polishingDoc;
     const allSuggestions = this.getAllSuggestions();
     const hasHighSuggestions = allSuggestions.some((s) => s.severity === "high");
 
-    // Unified Suggestions passage breadcrumb + active cue tag
-    const cueTagHtml = this.state.activeSuggestionCueTitle
-      ? `<span class="refine-cue-tag" title="${escapeHtml(this.state.activeSuggestionCueTitle)}">${escapeHtml(this.state.activeSuggestionCueTitle)}</span>`
-      : "";
-    const topCoachingHtml =
-      allSuggestions.length > 0 || this.state.activeSuggestionCueTitle
-        ? `
-          <div class="refine-back-bar ${hasHighSuggestions ? "has-high" : ""}">
-            <button type="button" class="btn btn-ghost btn-sm" data-action="view-all-suggestions">
-              ← Back to suggestions (${allSuggestions.length})
-            </button>
-            ${cueTagHtml}
-          </div>
-        `
-        : "";
-
-    // 1. Compact Active Selection Card with Scope Switcher (Sentence | Paragraph | Section)
-    const selWords = sel ? countWords(sel.text) : 0;
-    const selectionCardHtml = sel
+    const errorHtml = this.state.errorBanner
       ? `
-        <div class="card card-compact-sel">
-          <div class="card-header">
-            <span class="card-title">
-              Active ${escapeHtml(sel.granularity === "section" ? "section" : sel.granularity === "paragraph" ? "paragraph" : "sentence")}
-              <span class="pill-badge neutral">${selWords}w</span>
-            </span>
-            <div style="display:inline-flex;align-items:center;gap:6px;">
-              <div class="segmented" role="group" aria-label="Change highlight scope">
-                <button type="button" class="segmented-btn ${sel.granularity === "sentence" || sel.granularity === "phrase" || sel.granularity === "excerpt" ? "active" : ""}" data-panel-scope="sentence" ${busy ? "disabled" : ""}>Sentence</button>
-                <button type="button" class="segmented-btn ${sel.granularity === "paragraph" ? "active" : ""}" data-panel-scope="paragraph" ${busy ? "disabled" : ""}>Paragraph</button>
-                <button type="button" class="segmented-btn ${sel.granularity === "section" ? "active" : ""}" data-panel-scope="section" ${busy ? "disabled" : ""}>Section</button>
-              </div>
-              <button class="btn btn-ghost btn-sm" data-action="clear-selection">Clear</button>
-            </div>
+        <div class="decision-banner error">
+          <div class="decision-banner-head">
+            <span>Rewrite request failed</span>
+            <button class="btn btn-ghost btn-sm" data-action="dismiss-error">✕</button>
           </div>
-          <div class="selection-preview is-compact">${escapeHtml(sel.text)}</div>
+          <div class="decision-banner-reason">${escapeHtml(this.state.errorBanner)}</div>
         </div>
       `
-      : `
+      : "";
+
+    if (!sel) {
+      this.inspectorScrollEl.innerHTML = `
         <div class="empty-selection-box">
           <h3>Highlight anything to refine with Readout</h3>
           <ol class="empty-selection-steps">
@@ -5620,143 +5916,284 @@ class ReadoutApp {
             <li><strong>Click <code>Select section</code></strong> on any <code>##</code> heading to refine an entire section.</li>
           </ol>
         </div>
+        ${errorHtml}
       `;
+      this.bindSelectionInspectorEvents(allSuggestions);
+      return;
+    }
 
-    // 2. Minimal Taste & Notes Composer (Toolbar Audience + My Voice apply quietly underneath)
-    const hasNoteText = this.state.userGuidance.trim().length > 0;
-    const sendChatBtnHtml = caps.canSendMessage
-      ? `<button type="button" class="btn btn-sm" data-action="send-chat" ${busy ? "disabled" : ""}>Send to Chat</button>`
-      : "";
+    const selWords = countWords(sel.text);
+    const contextTag = this.formatSelectionContextTag(sel);
+    const isSentenceScope =
+      sel.granularity === "sentence" || sel.granularity === "phrase" || sel.granularity === "excerpt";
 
-    const composerHtml = `
-      <div class="card">
-        <div class="card-header">
-          <span class="card-title">Taste &amp; Notes</span>
+    const scopeRowHtml = `
+      <div class="review-control-row">
+        <span class="review-control-label">Scope</span>
+        <div class="segmented" role="group" aria-label="Selection scope">
+          <button type="button" class="segmented-btn ${isSentenceScope ? "active" : ""}" data-panel-scope="sentence" ${busy ? "disabled" : ""}>Sentence</button>
+          <button type="button" class="segmented-btn ${sel.granularity === "paragraph" ? "active" : ""}" data-panel-scope="paragraph" ${busy ? "disabled" : ""}>Paragraph</button>
+          <button type="button" class="segmented-btn ${sel.granularity === "section" ? "active" : ""}" data-panel-scope="section" ${busy ? "disabled" : ""}>Section</button>
+        </div>
+      </div>
+    `;
+
+    const backBarHtml = `
+      <div class="refine-back-bar ${hasHighSuggestions ? "has-high" : ""}">
+        <button type="button" class="btn btn-ghost btn-sm refine-back-link" data-action="view-all-suggestions">
+          ← Suggestions (${allSuggestions.length})
+        </button>
+        <div class="refine-back-meta">
+          <span class="refine-context-tag" title="${escapeHtml(contextTag)}">${escapeHtml(contextTag)}</span>
           ${
-            hasNoteText
-              ? `<button class="btn btn-ghost btn-sm" data-action="clear-taste">Reset</button>`
+            !this.state.selectionResult && !this.state.polishingSelection
+              ? `<button type="button" class="btn btn-ghost btn-sm" data-action="clear-selection">Clear</button>`
               : ""
           }
         </div>
-
-        <textarea
-          id="taste-guidance-input"
-          class="taste-textarea"
-          placeholder="Optional note on what to change… (e.g., &quot;Split into two crisp sentences&quot;, &quot;Cut hedging, keep numbers&quot;)"
-        >${escapeHtml(this.state.userGuidance)}</textarea>
-
-        <div class="cta-row cta-row-inline">
-          <button class="btn btn-primary btn-lg" style="flex:1;" data-action="run-polish-selection" ${!sel || busy ? "disabled" : ""}>
-            ${
-              this.state.polishingSelection
-                ? `<span class="spinner"></span><span>Tightening… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
-                : `<span>${this.state.selectionResult ? "✦ Re-run Rewrite" : "✦ Polish Highlight"}</span>`
-            }
-          </button>
-          ${sendChatBtnHtml}
-        </div>
       </div>
     `;
 
-    // 3. Error banner if any
-    const errorHtml = this.state.errorBanner
-      ? `
-        <div class="decision-banner error">
-          <div class="decision-banner-head">
-            <span>Polish request failed</span>
-            <button class="btn btn-ghost btn-sm" data-action="dismiss-error">✕</button>
-          </div>
-          <div class="decision-banner-reason">${escapeHtml(this.state.errorBanner)}</div>
-        </div>
-      `
-      : "";
+    // =====================================================================
+    // STATE 1: Reviewing Suggested Rewrite (Stitch Screen 1 — Single CTA)
+    // Document canvas holds the inline diff + ONE primary Accept button.
+    // Right inspector shows calm context card + segregated Customize path.
+    // =====================================================================
+    if (this.state.selectionResult) {
+      const res = this.state.selectionResult;
+      const entries = this.orderedCandidates(res.candidates);
+      const activeId: AdapterId =
+        res.candidates[this.state.narrowActiveCandidate]
+          ? this.state.narrowActiveCandidate
+          : (res.auto_winner ?? entries[0]?.[0] ?? "v3_champion");
+      const activeCand = res.candidates[activeId] ?? entries[0]?.[1];
+      const diff = activeCand ? computeWordDiff(res.selection, activeCand.markdown) : null;
+      const hasDiff = Boolean(activeCand && this.hasMeaningfulChange(res.selection, activeCand.markdown));
+      const hasCrisp = Boolean(res.candidates.ai_deslop);
+      const hasSteady = Boolean(res.candidates.v3_champion);
+      const hasNoteText = this.state.userGuidance.trim().length > 0;
 
-    // 4. Rewrite Result Panel (or inline generating state)
-    const resultsHtml = this.state.selectionResult
-      ? this.buildSelectionResultsHtml(this.state.selectionResult)
-      : this.state.polishingSelection
-        ? `
-          <div class="card" style="text-align:center;padding:20px 14px;">
-            <div style="display:inline-flex;align-items:center;gap:8px;font-weight:600;color:var(--text-primary);">
-              <span class="spinner spinner-dark"></span>
-              <span>Tightening passage… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
-            </div>
-            <p class="settings-note" style="margin-top:6px;">Inline diff will appear directly on this passage in the document.</p>
+      const sev = this.state.activeSuggestionSeverity;
+      const sevDotHtml = sev ? `<span class="sev-dot sev-${sev}" aria-hidden="true"></span>` : "";
+      const cardTitle = this.state.activeSuggestionCueTitle || "Suggested Rewrite";
+      const cardDetail = this.state.activeSuggestionDetail;
+
+      const verifiedBadgeHtml = activeCand
+        ? `<span class="pill-badge ${activeCand.det_pass ? "clean" : "danger"}">${activeCand.det_pass ? `${ICONS.verified}<span>Verified</span>` : "Check"}</span>`
+        : "";
+
+      const takeControlHtml = `
+        <div class="review-control-row has-top-border">
+          <span class="review-control-label">Take</span>
+          <div class="segmented" role="group" aria-label="Rewrite take">
+            <button
+              type="button"
+              class="segmented-btn ${activeId === "v3_champion" ? "active" : ""}"
+              data-review-take="v3_champion"
+              ${busy ? "disabled" : ""}
+            >${hasSteady ? "Light Edit" : "Try Light Edit"}</button>
+            <button
+              type="button"
+              class="segmented-btn ${activeId === "ai_deslop" ? "active" : ""}"
+              data-review-take="ai_deslop"
+              ${busy ? "disabled" : ""}
+            >${hasCrisp ? "Full Rewrite" : "Try Full Rewrite"}</button>
           </div>
+        </div>
+      `;
+
+      const fidelityNotesHtml =
+        activeCand && activeCand.blockers.length > 0
+          ? `<div class="candidate-issues"><strong>Fidelity check:</strong> ${escapeHtml(activeCand.blockers.join(", "))}</div>`
+          : activeCand && activeCand.warnings.length > 0
+            ? `<div class="candidate-warnings"><strong>Notes:</strong> ${escapeHtml(activeCand.warnings.join(", "))}</div>`
+            : "";
+
+      const noDiffNoteHtml = !hasDiff
+        ? `
+          <p class="review-unchanged-note">
+            ${hasCrisp ? "Both takes kept this passage unchanged. Add a direction below if you want a custom rewrite." : "Light Edit kept this wording unchanged. Try Full Rewrite above or add a direction below."}
+          </p>
         `
         : "";
 
-    const hasActiveResultsOrLoading = Boolean(this.state.selectionResult || this.state.polishingSelection);
-    this.inspectorScrollEl.innerHTML = hasActiveResultsOrLoading
-      ? `${topCoachingHtml}${selectionCardHtml}${errorHtml}${resultsHtml}${composerHtml}`
-      : `${topCoachingHtml}${selectionCardHtml}${composerHtml}${errorHtml}${resultsHtml}`;
-    this.bindSelectionInspectorEvents(allSuggestions);
-  }
-
-  private buildSelectionResultsHtml(res: PolishSelectionResult): string {
-    const entries = this.orderedCandidates(res.candidates);
-    const isPair = entries.length > 1;
-    const sourceWords = countWords(res.selection);
-
-    const narrowTabsHtml = isPair
-      ? `
-        <div class="candidate-tabs-bar">
-          ${entries
-            .map(([id, cand]) => {
-              const meta = EDITORIAL_MODE_META[id];
-              const active = this.state.narrowActiveCandidate === id;
-              return `
-                <button class="candidate-tab-btn ${active ? "active" : ""}" data-narrow-cand="${id}">
-                  <span><kbd class="kbd-badge">${meta.hotkey}</kbd> ${escapeHtml(meta.label)}</span>
-                  <span class="pill-badge ${cand.det_pass ? "clean" : "danger"}">${cand.det_pass ? "Pass" : "Check"}</span>
+      // Narrow-screen fallback only (hidden on desktop > 900px where document inline diff is visible)
+      const mobileMirrorHtml =
+        activeCand && diff
+          ? `
+            <div class="mobile-only-inline-mirror">
+              <div class="mobile-mirror-head">
+                <span class="review-control-label">${escapeHtml(adapterLabel(activeId))} · ${hasDiff ? escapeHtml(this.formatDiffDeltaLabel(res.selection, activeCand.markdown, diff)) : "No changes"}</span>
+                <div class="segmented" role="tablist" aria-label="Diff or preview">
+                  <button type="button" class="segmented-btn ${this.state.selectionResultView === "diff" ? "active" : ""}" data-sel-res-view="diff">Diff</button>
+                  <button type="button" class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">Preview</button>
+                </div>
+              </div>
+              <div class="mobile-mirror-body ${this.state.selectionResultView === "diff" ? "diff-surface" : "clean-prose-surface"}">
+                ${
+                  this.state.selectionResultView === "diff"
+                    ? diff.html
+                    : renderInlineMarkdownHtml(activeCand.markdown, ICONS.lock)
+                }
+              </div>
+              <div class="mobile-mirror-actions">
+                <button type="button" class="btn btn-dismiss btn-sm" data-action="dismiss-active-suggestion">
+                  ${ICONS.closeSm}<span>Dismiss</span>
                 </button>
-              `;
-            })
-            .join("")}
-        </div>
-      `
-      : "";
+                ${
+                  hasDiff
+                    ? `<button type="button" class="btn btn-accept btn-sm" data-accept-selection="${activeId}">✓ Accept</button>`
+                    : !hasCrisp
+                      ? `<button type="button" class="btn btn-primary btn-sm" data-try-stronger ${busy ? "disabled" : ""}>Try Full Rewrite</button>`
+                      : ""
+                }
+              </div>
+            </div>
+          `
+          : "";
 
-    const cardsHtml = entries
-      .map(([id, cand]) => {
-        return this.buildCandidateCardHtml({
-          adapterId: id,
-          cand,
-          sourceText: res.selection,
-          sourceWords,
-          viewMode: this.state.selectionResultView,
-          isRecommended: isPair && res.auto_winner === id,
-          isPicked: false,
-          hiddenOnNarrow: isPair && this.state.narrowActiveCandidate !== id,
-          actionAttr: `data-accept-selection="${id}"`,
-          actionLabel: "Accept",
-        });
-      })
-      .join("");
-
-    const tryStrongerBtnHtml =
-      !isPair && !res.candidates.ai_deslop
-        ? `<button type="button" class="btn btn-ghost btn-sm" data-try-stronger ${this.state.polishingSelection ? "disabled" : ""}>${this.state.polishingSelection ? "Running…" : "Try stronger"}</button>`
-        : "";
-
-    return `
-      <div class="results-toolbar">
-        <span class="results-toolbar-title">${isPair ? "Compare Takes" : "Suggested Rewrite"}</span>
-        <div style="display:inline-flex;align-items:center;gap:6px;">
-          ${tryStrongerBtnHtml}
-          <div class="segmented" role="tablist" aria-label="Candidate preview mode">
-            <button class="segmented-btn ${this.state.selectionResultView === "diff" ? "active" : ""}" data-sel-res-view="diff">Diff</button>
-            <button class="segmented-btn ${this.state.selectionResultView === "clean" ? "active" : ""}" data-sel-res-view="clean">Preview</button>
+      const activeSuggestionCardHtml = `
+        <section class="active-review-card" aria-label="Active suggestion">
+          <div class="active-review-head">
+            <div class="active-review-title-wrap">
+              <div class="active-review-title-row">
+                ${sevDotHtml}
+                <span class="active-review-title">${escapeHtml(cardTitle)}</span>
+              </div>
+              ${cardDetail ? `<p class="active-review-detail">${escapeHtml(cardDetail)}</p>` : ""}
+            </div>
+            ${verifiedBadgeHtml}
           </div>
+          ${noDiffNoteHtml}
+          ${fidelityNotesHtml}
+          ${takeControlHtml}
+          ${scopeRowHtml}
+        </section>
+      `;
+
+      const customizeSectionHtml = `
+        <div class="segregated-divider" aria-hidden="true">
+          <span class="segregated-divider-line"></span>
+          <span class="segregated-divider-label">Not quite right?</span>
+          <span class="segregated-divider-line"></span>
         </div>
-      </div>
 
-      ${narrowTabsHtml}
+        <section class="customize-taste-card" aria-label="Customize with your own taste">
+          <div class="customize-taste-head">
+            <span class="customize-taste-title">Customize with your own taste</span>
+            ${
+              hasNoteText
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-action="clear-taste">Reset</button>`
+                : `<span class="customize-taste-opt">Optional</span>`
+            }
+          </div>
+          <textarea
+            id="taste-guidance-input"
+            class="taste-textarea taste-textarea-secondary"
+            rows="3"
+            placeholder="Tell Readout what to change instead…"
+            aria-label="Tell Readout what to change instead"
+          >${escapeHtml(this.state.userGuidance)}</textarea>
+          <div class="customize-taste-foot">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm customize-rerun-btn"
+              data-action="rewrite-with-note"
+              ${busy ? "disabled" : ""}
+            >
+              ${
+                this.state.polishingSelection
+                  ? `<span class="spinner"></span><span>Re-suggesting… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>`
+                  : `<span>✦ Re-suggest Edit</span>`
+              }
+            </button>
+          </div>
+        </section>
+      `;
 
-      <div class="candidates-grid ${isPair ? "" : "single-candidate"}">
-        ${cardsHtml}
+      this.inspectorScrollEl.innerHTML = `
+        ${backBarHtml}
+        ${errorHtml}
+        ${activeSuggestionCardHtml}
+        ${mobileMirrorHtml}
+        ${customizeSectionHtml}
+      `;
+      this.bindSelectionInspectorEvents(allSuggestions);
+      return;
+    }
+
+    // =====================================================================
+    // GENERATING STATE: Inkling is actively rewriting the selection
+    // =====================================================================
+    if (this.state.polishingSelection) {
+      this.inspectorScrollEl.innerHTML = `
+        ${backBarHtml}
+        ${errorHtml}
+        <section class="active-review-card review-loading-card" aria-label="Generating rewrite">
+          <div class="review-loading-row">
+            <span class="spinner spinner-dark"></span>
+            <span>Tightening passage… <span class="elapsed-timer">${this.state.elapsedSeconds.toFixed(1)}s</span></span>
+          </div>
+          <p class="settings-note">Inline diff will appear directly on this passage in the document.</p>
+        </section>
+      `;
+      this.bindSelectionInspectorEvents(allSuggestions);
+      return;
+    }
+
+    // =====================================================================
+    // STATE 3: Manual Text Highlight (Stitch Screen 3 — Single-CTA Refine)
+    // =====================================================================
+    const hasNoteText = this.state.userGuidance.trim().length > 0;
+    const selectedPassageCardHtml = `
+      <section class="selected-passage-card" aria-label="Selected passage">
+        <div class="selected-passage-head">
+          <span class="selected-passage-title">Selected passage</span>
+          <span class="selected-passage-words">${selWords} word${selWords === 1 ? "" : "s"}</span>
+        </div>
+        <div class="selected-passage-quote">${renderInlineSnippetHtml(sel.text)}</div>
+        ${scopeRowHtml}
+      </section>
+    `;
+
+    const optionalTasteHtml = `
+      <div class="manual-taste-group">
+        <div class="manual-taste-head">
+          <label for="taste-guidance-input" class="manual-taste-label">Add taste note (optional)</label>
+          ${
+            hasNoteText
+              ? `<button type="button" class="btn btn-ghost btn-sm" data-action="clear-taste">Reset</button>`
+              : ""
+          }
+        </div>
+        <textarea
+          id="taste-guidance-input"
+          class="taste-textarea"
+          rows="3"
+          placeholder="e.g., Cut hedging and lead with the p99 > 420ms bottleneck…"
+        >${escapeHtml(this.state.userGuidance)}</textarea>
       </div>
     `;
+
+    const singleCtaHtml = `
+      <button
+        type="button"
+        class="btn btn-primary btn-lg manual-primary-cta"
+        data-action="run-polish-selection"
+        ${busy ? "disabled" : ""}
+      >
+        <span>✦ Suggest Rewrite</span>
+      </button>
+    `;
+
+    this.inspectorScrollEl.innerHTML = `
+      ${backBarHtml}
+      ${errorHtml}
+      ${selectedPassageCardHtml}
+      ${optionalTasteHtml}
+      ${singleCtaHtml}
+    `;
+    this.bindSelectionInspectorEvents(allSuggestions);
   }
 
   private buildCandidateCardHtml(opts: {
@@ -5804,11 +6241,12 @@ class ReadoutApp {
     const deltaWords = cand.words - sourceWords;
     const shortDelta = deltaWords === 0 ? "0w" : `${deltaWords > 0 ? `+${deltaWords}` : deltaWords}w`;
     const kbdCls = isCrisp ? "kbd-badge kbd-crisp" : "kbd-badge kbd-steady";
-    const acceptBtnCls = isPicked
-      ? "btn btn-success btn-sm"
-      : isCrisp
-        ? "btn btn-crisp btn-sm"
-        : "btn btn-steady btn-sm";
+    const acceptBtnCls =
+      isPicked || actionLabel.toLowerCase().includes("accept")
+        ? "btn btn-accept btn-sm"
+        : isCrisp
+          ? "btn btn-crisp btn-sm"
+          : "btn btn-steady btn-sm";
 
     return `
       <article class="${cardClasses}" data-preview-take="${adapterId}">
@@ -5892,6 +6330,16 @@ class ReadoutApp {
       });
 
     this.inspectorScrollEl
+      .querySelector('[data-action="dismiss-active-suggestion"]')
+      ?.addEventListener("click", () => {
+        if (this.state.activeSuggestionId) {
+          this.dismissSuggestion(this.state.activeSuggestionId);
+          return;
+        }
+        this.setActiveSelection(null, null);
+      });
+
+    this.inspectorScrollEl
       .querySelector('[data-action="toggle-use-voice"]')
       ?.addEventListener("click", () => {
         this.state.useVoiceProfile = !this.state.useVoiceProfile;
@@ -5946,6 +6394,57 @@ class ReadoutApp {
         }
       }
     });
+
+    tasteInput?.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        if (this.state.selectionResult) {
+          const activeId: AdapterId =
+            this.state.selectionResult.candidates[this.state.narrowActiveCandidate]
+              ? this.state.narrowActiveCandidate
+              : "v3_champion";
+          void this.runPolishSelection(activeId);
+        } else {
+          void this.runPolishSelection();
+        }
+      }
+    });
+
+    this.inspectorScrollEl
+      .querySelectorAll<HTMLButtonElement>("[data-review-take]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const targetTake = btn.dataset.reviewTake as AdapterId;
+          const res = this.state.selectionResult;
+          if (!targetTake || !res || this.state.polishingSelection || this.state.polishingDoc) return;
+          if (res.candidates[targetTake]) {
+            this.state.narrowActiveCandidate = targetTake;
+            this.renderCanvasPaper();
+            this.renderInspector();
+            return;
+          }
+          if (targetTake === "ai_deslop") {
+            void this.runTryStrongerRewrite();
+          } else {
+            void this.runPolishSelection("v3_champion");
+          }
+        });
+      });
+
+    this.inspectorScrollEl
+      .querySelector('[data-action="rewrite-with-note"]')
+      ?.addEventListener("click", () => {
+        const hasNote = this.state.userGuidance.trim().length > 0;
+        const activeId: AdapterId =
+          this.state.selectionResult?.candidates[this.state.narrowActiveCandidate]
+            ? this.state.narrowActiveCandidate
+            : "v3_champion";
+        if (!hasNote && activeId === "v3_champion" && !this.state.selectionResult?.candidates.ai_deslop) {
+          void this.runTryStrongerRewrite();
+          return;
+        }
+        void this.runPolishSelection(activeId);
+      });
 
     saveVoiceCheckbox?.addEventListener("change", () => {
       this.state.saveNoteToVoice = saveVoiceCheckbox.checked;
@@ -6013,18 +6512,6 @@ class ReadoutApp {
       .querySelector('[data-action="run-polish-selection"]')
       ?.addEventListener("click", () => {
         void this.runPolishSelection();
-      });
-
-    this.inspectorScrollEl
-      .querySelector('[data-action="attach-chat"]')
-      ?.addEventListener("click", () => {
-        void this.handleAttachToChat();
-      });
-
-    this.inspectorScrollEl
-      .querySelector('[data-action="send-chat"]')
-      ?.addEventListener("click", () => {
-        void this.handleSendToChat();
       });
 
     this.inspectorScrollEl
@@ -6912,8 +7399,6 @@ class ReadoutApp {
       bodyHtml = this.buildScorecardBodyHtml(this.state.scorecardResult);
     }
 
-    const canSendChat = this.bridge.hasCapability("message");
-    const hasDoc = this.state.markdown.trim().length > 0;
     const readyBadge =
       this.state.scorecardResult?.headline.fidelity_pass === true
         ? `<span class="pill-badge clean">${ICONS.verified}<span>Ready to ship</span></span>`
@@ -6922,10 +7407,6 @@ class ReadoutApp {
       this.getResolvedAudiences().find(
         (a) => normalizeAudienceKey(a.value) === normalizeAudienceKey(this.state.audience),
       )?.label ?? this.state.audience;
-    const sendChatBtn =
-      !this.state.scorecardLoading && hasDoc && canSendChat
-        ? `<button class="btn btn-primary btn-sm" data-action="scorecard-send-chat" ${this.state.sendingToChat ? "disabled" : ""} title="Send polished Markdown &amp; Scorecard back to chat">${ICONS.send}<span>${this.state.sendingToChat ? "Sending…" : "Send to Chat"}</span></button>`
-        : "";
 
     this.scorecardHostEl.innerHTML = `
       <div class="scorecard-backdrop" data-action="close-scorecard-backdrop">
@@ -6957,7 +7438,6 @@ class ReadoutApp {
                   `
                   : ""
               }
-              ${sendChatBtn}
             </div>
           </div>
         </div>
@@ -7000,12 +7480,6 @@ class ReadoutApp {
       ?.addEventListener("click", () => {
         void this.bridge.exportMarkdownFile("readout-polished.md", this.state.markdown);
         this.showToast("Downloaded readout-polished.md");
-      });
-
-    this.scorecardHostEl
-      .querySelector('[data-action="scorecard-send-chat"]')
-      ?.addEventListener("click", () => {
-        void this.handleSendScorecardToChat();
       });
 
     const remaining = this.state.scorecardResult?.remaining_suggestions ?? [];
@@ -7363,7 +7837,28 @@ class ReadoutApp {
       this.toastHostEl.innerHTML = "";
       return;
     }
-    this.toastHostEl.innerHTML = `<div class="toast" role="status">${escapeHtml(this.state.toastText)}</div>`;
+    if (this.state.toastUndoable && this.state.undoStack.length > 0) {
+      this.toastHostEl.innerHTML = `
+        <div class="toast toast-accepted" role="status" aria-live="polite">
+          <span class="toast-accepted-status">${ICONS.verified}<span>${escapeHtml(this.state.toastText)}</span></span>
+          <span class="toast-sep" aria-hidden="true"></span>
+          <button type="button" class="toast-undo-btn" data-action="toast-undo">
+            ${ICONS.undo}
+            <span>Undo</span>
+          </button>
+        </div>
+      `;
+      this.toastHostEl
+        .querySelector<HTMLButtonElement>('[data-action="toast-undo"]')
+        ?.addEventListener("click", () => {
+          this.state.toastText = null;
+          this.state.toastUndoable = false;
+          this.renderToast();
+          this.performUndo();
+        });
+      return;
+    }
+    this.toastHostEl.innerHTML = `<div class="toast" role="status" aria-live="polite">${escapeHtml(this.state.toastText)}</div>`;
   }
 }
 

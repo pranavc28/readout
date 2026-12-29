@@ -633,6 +633,30 @@ body {
   border-color: var(--text-success);
 }
 
+.btn-accept {
+  background: #15803d;
+  border-color: #15803d;
+  color: #ffffff;
+}
+
+.btn-accept:hover:not(:disabled) {
+  background: #166534;
+  border-color: #166534;
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .btn-accept {
+  background: #22c55e;
+  border-color: #22c55e;
+  color: #052e16;
+}
+
+:root[data-theme="dark"] .btn-accept:hover:not(:disabled) {
+  background: #4ade80;
+  border-color: #4ade80;
+  color: #052e16;
+}
+
 .btn-scorecard-ready {
   background: var(--bg-success);
   border-color: var(--text-success);
@@ -2278,6 +2302,63 @@ mark.readout-highlight {
   padding: 1px 3px;
 }
 
+.diff-para-block {
+  display: block;
+  margin: 0;
+  line-height: 1.72;
+}
+
+.diff-para-gap {
+  display: block;
+  height: 12px;
+}
+
+.diff-para-break {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  user-select: none;
+}
+
+.diff-para-break-line {
+  flex: 1;
+  height: 0;
+  border-top: 1px dashed currentColor;
+  opacity: 0.45;
+}
+
+.diff-para-break-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+
+.diff-para-break.is-ins {
+  color: var(--diff-ins-text);
+}
+
+.diff-para-break.is-ins .diff-para-break-pill {
+  background: var(--diff-ins-bg);
+  color: var(--diff-ins-text);
+  border: 1px solid rgba(21, 128, 61, 0.28);
+}
+
+.diff-para-break.is-del {
+  color: var(--diff-del-text);
+}
+
+.diff-para-break.is-del .diff-para-break-pill {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+  border: 1px solid rgba(185, 28, 28, 0.28);
+  text-decoration: line-through;
+}
+
 .clean-prose-surface {
   font-family: var(--font-editorial);
   font-size: 15.5px;
@@ -3018,9 +3099,9 @@ mark.readout-cue-mark.sev-low:hover {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 7px 12px;
+  padding: 8px 12px;
   background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--border-subtle);
   font-family: var(--font-ui);
 }
 
@@ -3124,6 +3205,12 @@ mark.readout-cue-mark.sev-low:hover {
 .doc-inline-sentence-diff.is-generating {
   background: rgba(245, 158, 11, 0.16);
   box-shadow: inset 3px 0 0 var(--brand-amber);
+}
+
+.doc-inline-sentence-diff.is-multi-para {
+  display: block;
+  margin: 8px 0;
+  padding: 10px 12px;
 }
 
 :root[data-theme="dark"] .doc-inline-sentence-diff {
@@ -4164,6 +4251,64 @@ mark.readout-cue-mark.sev-low:hover {
   color: #0b1524;
 }
 
+/* Stitch Screen 2 — Accepted End State Confirmation Toast with 1-click Undo */
+.toast.toast-accepted {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid rgba(15, 118, 110, 0.36);
+  padding: 8px 16px;
+  box-shadow: var(--shadow-float);
+}
+
+:root[data-theme="dark"] .toast.toast-accepted {
+  background: #101d30;
+  color: #e2eaf4;
+  border-color: rgba(94, 234, 212, 0.35);
+}
+
+.toast-accepted-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-success, #065f46);
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .toast-accepted-status {
+  color: #6ee7b7;
+}
+
+.toast-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-primary);
+}
+
+.toast-undo-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent-brand);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background var(--ease-state), color var(--ease-state);
+}
+
+.toast-undo-btn:hover {
+  text-decoration: underline;
+  background: var(--accent-brand-soft);
+}
+
 /* ==========================================================================
    Responsive Breakpoints (IDE Auxiliary Side Pane <= 900px)
    ========================================================================== */
@@ -4515,4 +4660,436 @@ mark.readout-cue-mark.sev-low:hover {
 .gdocs-popover-actions .btn {
   width: 100%;
   justify-content: center;
+}
+
+/* ==========================================================================
+   Stitch Single-CTA Workstreams (Review, Accepted End State, Manual Highlight)
+   ========================================================================== */
+
+/* Calm Emerald Highlight Wash on Newly Applied Prose (Stitch Screen 2) */
+.md-block.is-recently-accepted {
+  box-shadow: inset 3px 0 0 #0f766e;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+}
+
+:root[data-theme="dark"] .md-block.is-recently-accepted {
+  box-shadow: inset 3px 0 0 #5eead4;
+}
+
+mark.readout-accepted-wash {
+  background: #dcfce7;
+  color: inherit;
+  padding: 1px 0;
+  border-radius: 3px;
+  animation: accepted-wash-in 320ms ease-out;
+}
+
+:root[data-theme="dark"] mark.readout-accepted-wash {
+  background: rgba(6, 78, 59, 0.58);
+  animation-name: accepted-wash-in-dark;
+}
+
+@keyframes accepted-wash-in {
+  from {
+    background: #bbf7d0;
+  }
+  to {
+    background: #dcfce7;
+  }
+}
+
+@keyframes accepted-wash-in-dark {
+  from {
+    background: rgba(16, 185, 129, 0.42);
+  }
+  to {
+    background: rgba(6, 78, 59, 0.58);
+  }
+}
+
+.diff-inline-code,
+.selected-passage-quote code,
+.suggestion-excerpt code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  color: inherit;
+}
+
+.diff-del .diff-inline-code {
+  background: rgba(185, 28, 28, 0.12);
+  border-color: rgba(185, 28, 28, 0.22);
+}
+
+.diff-ins .diff-inline-code {
+  background: rgba(21, 128, 61, 0.14);
+  border-color: rgba(21, 128, 61, 0.24);
+}
+
+.readout-undo-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  transition: color var(--ease-state), background var(--ease-state);
+}
+
+.readout-undo-btn:hover {
+  color: var(--accent-brand);
+  background: var(--accent-brand-soft);
+}
+
+.doc-inline-diff-delta.is-unchanged {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+/* Minimal Compact Floating Pill for Manual Selection (Stitch Screen 3) */
+.floating-pill.floating-pill-compact {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  width: auto;
+  min-width: 0;
+  padding: 6px 10px 6px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-primary);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-float);
+  transform: translate(-50%, 0);
+  animation: floating-pill-drop 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes floating-pill-drop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.floating-pill-sep {
+  width: 1px;
+  height: 15px;
+  background: var(--border-primary);
+  flex-shrink: 0;
+}
+
+.floating-pill-cta {
+  border-radius: var(--radius-pill) !important;
+  padding: 5px 12px !important;
+  white-space: nowrap;
+}
+
+/* Breadcrumb Header inside Inspector */
+.refine-back-link {
+  color: var(--accent-brand);
+  font-weight: 600;
+  padding-left: 2px;
+}
+
+.refine-back-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.refine-context-tag {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 190px;
+}
+
+/* Stitch Screen 1: Calm Active Suggestion Card */
+.active-review-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  padding: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.active-review-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.active-review-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.active-review-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.active-review-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.active-review-detail {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.review-unchanged-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.review-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.review-control-row.has-top-border {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.review-control-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.review-loading-card {
+  align-items: center;
+  text-align: center;
+  padding: 20px 16px;
+}
+
+.review-loading-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* Visual Divider Segregating Accept vs. Customize */
+.segregated-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0;
+}
+
+.segregated-divider-line {
+  flex: 1;
+  height: 1px;
+  background: var(--border-primary);
+}
+
+.segregated-divider-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Quiet Secondary Section: Customize with your own taste */
+.customize-taste-card {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.customize-taste-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.customize-taste-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.customize-taste-opt {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.taste-textarea-secondary {
+  min-height: 74px;
+  background: var(--bg-elevated);
+}
+
+.customize-taste-foot {
+  display: flex;
+  align-items: center;
+  justify-content: stretch;
+  padding-top: 2px;
+}
+
+.customize-rerun-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.customize-rerun-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Stitch Screen 3: Manual Highlight — Selected Passage Card & Single CTA */
+.selected-passage-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  padding: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.selected-passage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.selected-passage-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.selected-passage-words {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-crisp-soft);
+  color: var(--accent-crisp-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.selected-passage-quote {
+  font-family: var(--font-editorial);
+  font-size: 15px;
+  line-height: 1.58;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+  padding: 11px 13px;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.manual-taste-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.manual-taste-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.manual-taste-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.manual-primary-cta {
+  width: 100%;
+  justify-content: center;
+}
+
+/* Mobile-only inline diff fallback (hidden on desktop where canvas is always visible) */
+.mobile-only-inline-mirror {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .mobile-only-inline-mirror {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-primary);
+    border-radius: var(--radius-md);
+    padding: 12px;
+  }
+
+  .mobile-mirror-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .mobile-mirror-body {
+    font-family: var(--font-editorial);
+    font-size: 15px;
+    line-height: 1.62;
+  }
+
+  .mobile-mirror-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
 }

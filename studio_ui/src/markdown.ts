@@ -113,6 +113,18 @@ function sanitizeRenderedHtml(html: string): string {
     .replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, (tableHtml) => `<div class="table-wrap">${tableHtml}</div>`);
 }
 
+export function renderInlineSnippetHtml(rawInlineMarkdown: string): string {
+  const normalized = normalizeNewlines(rawInlineMarkdown);
+  if (!normalized) return "";
+  const leading = normalized.match(/^\s+/)?.[0] ?? "";
+  const trailing = normalized.match(/\s+$/)?.[0] ?? "";
+  const core = normalized.trim();
+  if (!core) return normalized;
+  const html = marked.parseInline(core, { async: false });
+  const sanitized = sanitizeRenderedHtml(typeof html === "string" ? html : "");
+  return `${leading}${sanitized}${trailing}`;
+}
+
 export function renderInlineMarkdownHtml(markdown: string, lockIconHtml = ""): string {
   const html = marked.parse(normalizeNewlines(markdown), { async: false });
   const sanitized = sanitizeRenderedHtml(typeof html === "string" ? html : "");
@@ -708,6 +720,7 @@ export function applyInlineDomHighlight(
   contentEl: HTMLElement,
   rawSelectedMarkdown: string,
   approxPlainOffset = 0,
+  className = "readout-highlight",
 ): void {
   const mappedTarget = buildMarkdownToPlainMap(rawSelectedMarkdown).plain;
   if (!mappedTarget || mappedTarget.length < 2) return;
@@ -787,7 +800,7 @@ export function applyInlineDomHighlight(
     const frag = document.createDocumentFragment();
     if (before) frag.appendChild(document.createTextNode(before));
     const mark = document.createElement("mark");
-    mark.className = "readout-highlight";
+    mark.className = className;
     mark.textContent = middle;
     frag.appendChild(mark);
     if (after) frag.appendChild(document.createTextNode(after));

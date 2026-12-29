@@ -33,7 +33,7 @@ export function escapeHtml(text: string): string {
  */
 function tokenizeForDiff(text: string): string[] {
   const normalized = text.replace(/\r\n/g, "\n");
-  const matches = normalized.match(/\n+|[ \t]+|[A-Za-z0-9_'-]+|[^\sA-Za-z0-9_'-]+/g);
+  const matches = normalized.match(/`[^`\n]+`|\n+|[ \t]+|[A-Za-z0-9_'-]+|[^\sA-Za-z0-9_'-]+/g);
   return matches ?? [];
 }
 
@@ -195,17 +195,124 @@ function compactDiffTokens(tokens: DiffToken[]): DiffToken[] {
   return out;
 }
 
-function renderDiffHtml(tokens: DiffToken[]): string {
+function formatDiffText(raw: string): string {
+  // Render balanced inline backtick code spans cleanly as <code> without raw backticks
   const parts: string[] = [];
-  for (const tok of tokens) {
-    const safe = escapeHtml(tok.text);
-    if (tok.type === "eq") {
-      parts.push(`<span class="diff-eq">${safe}</span>`);
-    } else if (tok.type === "ins") {
-      parts.push(`<ins class="diff-ins">${safe}</ins>`);
-    } else {
-      parts.push(`<del class="diff-del">${safe}</del>`);
+  const codeRe = /`([^`\n]+)`/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = codeRe.exec(raw)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(escapeHtml(raw.slice(lastIdx, match.index)));
     }
+    parts.push(`<code class="diff-inline-code">${escapeHtml(match[1])}</code>`);
+    lastIdx = match.index + match[0].length;
+  }
+  if (lastIdx < raw.length) {
+    parts.push(escapeHtml(raw.slice(lastIdx)));
   }
   return parts.join("");
+}
+
+interface DiffPiece {
+  kind: "text" | "para_break";
+  type: DiffOpType;
+  text: string;
+}
+
+function renderTextPiece(type: DiffOpType, text: string): string {
+  if (!text) return "";
+  const safe = formatDiffText(text);
+  if (type === "eq") {
+    return `<span class="diff-eq">${safe}</span>`;
+  }
+  if (type === "ins") {
+    return `<ins class="diff-ins">${safe}</ins>`;
+  }
+  return `<del class="diff-del">${safe}</del>`;
+}
+
+function renderDiffHtml(tokens: DiffToken[]): string {
+  const hasAnyParaBreak = tokens.some((tok) => /\n[ \t]*\n/.test(tok.text));
+  if (!hasAnyParaBreak) {
+    return tokens.map((tok) => renderTextPiece(tok.type, tok.text)).join("");
+  }
+
+  // Split tokens on paragraph breaks (\n\n+) so split/merged paragraphs render
+  // as distinct visual paragraphs with explicit green/red paragraph-break markers.
+  const rawPieces: DiffPiece[] = [];
+  for (const tok of tokens) {
+    const segs = tok.text.split(/(\n[ \t]*\n+)/);
+    for (const seg of segs) {
+      if (!seg) continue;
+      if (/^\n[ \t]*\n+$/.test(seg)) {
+        rawPieces.push({ kind: "para_break", type: tok.type, text: seg });
+      } else {
+        rawPieces.push({ kind: "text", type: tok.type, text: seg });
+      }
+    }
+  }
+
+  // Suppress stray pure-space deletions/insertions immediately adjacent to paragraph breaks
+  // (e.g. replacing a single space between two sentences with \n\n should show the clean
+  // paragraph break divider without a tiny red space speck at the end of the sentence).
+  const pieces = rawPieces.filter((p, idx) => {
+    if (p.kind !== "text" || !/^[ \t]+$/.test(p.text)) return true;
+    const prev = rawPieces[idx - 1];
+    const next = rawPieces[idx + 1];
+    if (
+      p.type === "del" &&
+      ((prev?.kind === "para_break" && prev.type === "ins") ||
+        (next?.kind === "para_break" && next.type === "ins"))
+    ) {
+      return false;
+    }
+    if (
+      p.type === "ins" &&
+      ((prev?.kind === "para_break" && prev.type === "del") ||
+        (next?.kind === "para_break" && next.type === "del"))
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const out: string[] = [];
+  let currentParaParts: string[] = [];
+
+  const flushParagraph = () => {
+    if (currentParaParts.length === 0) return;
+    out.push(`<span class="diff-para-block">${currentParaParts.join("")}</span>`);
+    currentParaParts = [];
+  };
+
+  for (const p of pieces) {
+    if (p.kind === "para_break") {
+      flushParagraph();
+      if (p.type === "ins") {
+        out.push(
+          `<span class="diff-para-break is-ins" role="separator" aria-label="New paragraph break">` +
+            `<span class="diff-para-break-line"></span>` +
+            `<span class="diff-para-break-pill">+ ¶ New paragraph</span>` +
+            `<span class="diff-para-break-line"></span>` +
+          `</span>`,
+        );
+      } else if (p.type === "del") {
+        out.push(
+          `<span class="diff-para-break is-del" role="separator" aria-label="Merged paragraph break">` +
+            `<span class="diff-para-break-line"></span>` +
+            `<span class="diff-para-break-pill">− ¶ Merged paragraph</span>` +
+            `<span class="diff-para-break-line"></span>` +
+          `</span>`,
+        );
+      } else {
+        out.push(`<span class="diff-para-gap" aria-hidden="true"></span>`);
+      }
+    } else {
+      currentParaParts.push(renderTextPiece(p.type, p.text));
+    }
+  }
+  flushParagraph();
+
+  return out.join("");
 }
