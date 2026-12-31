@@ -35,6 +35,7 @@ from serving.prompts import (
 from serving.registry import (
     DEFAULT_EFFORT,
     get_adapter,
+    get_extra_models,
     get_backend,
     get_cache_max_entries,
     get_cache_ttl_s,
@@ -57,6 +58,7 @@ from serving.signals import (
 from serving.voice_memory import DEFAULT_AUDIENCE, get_voice_profile, record_voice_preference
 
 VALID_MODES = frozenset({"best_of_2", "routed", "ai_deslop", "v3_champion"})
+SELECTION_MODES = VALID_MODES | {"all_models"}
 
 
 def compute_pair_similarity(text_a: str, text_b: str) -> float:
@@ -935,8 +937,11 @@ class ReadoutEngine:
         if not isinstance(selection, str) or not selection.strip():
             raise ValueError("selection must be a non-empty string")
         norm_mode = (mode or "best_of_2").strip().lower()
-        if norm_mode not in VALID_MODES:
-            raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(VALID_MODES)}")
+        if norm_mode not in SELECTION_MODES:
+            raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(SELECTION_MODES)}")
+        extra_models = get_extra_models() if norm_mode == "all_models" else {}
+        if norm_mode == "all_models" and self.backend == "sdk" and not api_key:
+            raise ValueError("mode='all_models' needs the default 'oai' backend.")
 
         t0 = time.monotonic()
         voice_profile_text = self._load_voice_summary(use_voice_profile)
@@ -961,6 +966,7 @@ class ReadoutEngine:
                     "presets": sorted(taste_presets or []),
                     "audience": effective_audience,
                     "mode": norm_mode,
+                    "extra_models": sorted(extra_models),
                     "det_retry": bool(det_retry),
                     "voice": voice_profile_text,
                 },
@@ -997,7 +1003,9 @@ class ReadoutEngine:
         verify_craft = not preserve_only
 
         candidates: dict[str, dict[str, Any]] = {}
-        if norm_mode == "best_of_2":
+        extra_candidates: dict[str, dict[str, Any]] = {}
+        skipped_models: list[dict[str, str]] = []
+        if norm_mode in ("best_of_2", "all_models"):
             pool = self._get_executor()
             futs = {
                 aid: pool.submit(
@@ -1014,6 +1022,21 @@ class ReadoutEngine:
                 )
                 for aid in ("ai_deslop", "v3_champion")
             }
+            extra_futs = {
+                mid: pool.submit(
+                    self._run_selection_adapter,
+                    mid,
+                    masked_selection=masked_sel,
+                    block_store=block_store,
+                    prompt=prompt,
+                    surrounding_before=surrounding_before,
+                    surrounding_after=surrounding_after,
+                    det_retry=det_retry,
+                    api_key=api_key,
+                    verify_craft=False,
+                )
+                for mid in extra_models
+            }
             for aid, fut in futs.items():
                 candidates[aid] = fut.result()
 
@@ -1022,6 +1045,26 @@ class ReadoutEngine:
                 tiebreak_threshold=tiebreak_threshold,
                 preferred_adapter=preferred,
             )
+
+            # Extra models only add options. They never win automatically, and one that is
+            # unpublished, unavailable or slow must not cost the user the two tested takes.
+            seen = {" ".join(c["markdown"].split()) for c in candidates.values()}
+            seen.add(" ".join(selection.split()))
+            for mid, fut in extra_futs.items():
+                label = extra_models[mid]["display_label"]
+                try:
+                    cand = fut.result()
+                except Exception as exc:
+                    skipped_models.append({"id": mid, "display_label": label, "reason": str(exc)[:300]})
+                    continue
+                text = " ".join(cand["markdown"].split())
+                if not text or text in seen:
+                    skipped_models.append(
+                        {"id": mid, "display_label": label, "reason": "No new suggestion for this passage."}
+                    )
+                    continue
+                seen.add(text)
+                extra_candidates[mid] = cand
         elif norm_mode == "routed":
             primary = preferred
             cand_primary = self._run_selection_adapter(
@@ -1090,6 +1133,8 @@ class ReadoutEngine:
             "reason": reason,
             "pair_similarity": pair_sim,
             "candidates": candidates,
+            "extra_candidates": extra_candidates,
+            "skipped_models": skipped_models,
         }
         if cache_key is not None and any(c.get("det_pass") for c in candidates.values()):
             self._selection_cache.put(cache_key, result_payload)

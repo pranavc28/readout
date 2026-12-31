@@ -6,7 +6,6 @@ import {
   type AdapterId,
   type AudiencePreset,
   type CandidateResult,
-  type InspectResult,
   type SectionRace,
   type StatusResult,
   type VoiceProfile,
@@ -42,15 +41,6 @@ export function formatWordDelta(sourceWords: number, candidateWords: number): st
   const delta = candidateWords - sourceWords;
   if (delta === 0) return `${candidateWords}w (same)`;
   return `${candidateWords}w (${delta > 0 ? `+${delta}` : delta}w)`;
-}
-
-export function deriveVoiceScore(insp: InspectResult): number | null {
-  if (typeof insp.voice_directness === "number" && Number.isFinite(insp.voice_directness)) {
-    return Math.max(0, Math.min(100, Math.round(insp.voice_directness)));
-  }
-  const slop = typeof insp.prose_slop === "number" ? insp.prose_slop : insp.overall_slop;
-  if (typeof slop !== "number" || !Number.isFinite(slop)) return null;
-  return Math.max(0, Math.min(100, Math.round(100 / (1 + 0.55 * Math.max(0, slop)))));
 }
 
 export function countVoiceRules(vp: VoiceProfile | null): number {

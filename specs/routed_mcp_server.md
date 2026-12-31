@@ -4,9 +4,9 @@ Status: Accepted (v7 — Direct Chat-to-Readout Routing, 7 Built-In + Custom Aud
 Date: 2026-12-28
 Base Model: `thinkingmachines/Inkling-2-Mini:peft:65536:free` (`rank=16`, `effort=0.25`)
 Repository: `https://github.com/pranavc28/readout`
-Scope: Canonical Readout serving architecture, built-in & custom audience defaults (`serving/audiences.py`), platform-aware `voice.md` memory, direct chat-to-Readout routing (`open_readout(..., source_kind="chat", audience=...)`), offline "Where to Tighten" clarity diagnostics, MCP server (`stdio` + Streamable HTTP), Slop, Voice & Clarity Scorecard API, Interactive App integration, and downloadable plugin packaging
+Scope: Canonical Readout serving architecture, built-in & custom audience defaults (`serving/audiences.py`), platform-aware `voice.md` memory, direct chat-to-Readout routing (`open_readout(..., source_kind="chat", audience=...)`), offline "Where to Tighten" clarity diagnostics, MCP server (`stdio` + Streamable HTTP), Scorecard API, Interactive App integration, and downloadable plugin packaging
 
-Readout adopts **Parallel Best-of-2 per `##` Section + Quiet Agent Tiebreak** as its default polishing pipeline over two permanent public Tinker LoRA checkpoints—presented to users in plain English as **Crisp Rewrite** and **Steady Edit**—served over Tinker's OpenAI-compatible HTTPS endpoint (`READOUT_BACKEND=oai`) with an optional native Tinker SDK backend (`READOUT_BACKEND=sdk`). The system exposes unified MCP tools over local `stdio` and remote Streamable HTTP (`/mcp`), layers **7 researched built-in audiences + custom audiences** (`serving/audiences.py`, exposed via `list_audiences` / `app_list_audiences` / `GET /api/audiences`) beneath platform-native author voice memory in `voice.md` (`taste note > voice.md > audience defaults`), routes chat-generated Markdown straight into the Interactive Markdown Highlighter via `open_readout(markdown=..., title=..., audience=..., source_kind="chat", suggestions=[...])` without requiring a file on disk, surfaces offline **Where to Tighten** clarity cues alongside agent-supplied `suggestions`, computes before/after **Slop, Voice & Clarity Scorecards** (`compute_scorecard` / `app_scorecard` / `POST /api/scorecard`), and ships as a portable Antigravity and multi-IDE plugin bundle (`plugins/readout/`).
+Readout adopts **Parallel Best-of-2 per `##` Section + Quiet Agent Tiebreak** as its default polishing pipeline over two permanent public Tinker LoRA checkpoints—presented to users in plain English as **Crisp Rewrite** and **Steady Edit**—served over Tinker's OpenAI-compatible HTTPS endpoint (`READOUT_BACKEND=oai`) with an optional native Tinker SDK backend (`READOUT_BACKEND=sdk`). The system exposes unified MCP tools over local `stdio` and remote Streamable HTTP (`/mcp`), layers **7 researched built-in audiences + custom audiences** (`serving/audiences.py`, exposed via `list_audiences` / `app_list_audiences` / `GET /api/audiences`) beneath platform-native author voice memory in `voice.md` (`taste note > voice.md > audience defaults`), routes chat-generated Markdown straight into the Interactive Markdown Highlighter via `open_readout(markdown=..., title=..., audience=..., source_kind="chat", suggestions=[...])` without requiring a file on disk, surfaces offline **Where to Tighten** clarity cues alongside agent-supplied `suggestions`, computes before/after **Scorecards** (`compute_scorecard` / `app_scorecard` / `POST /api/scorecard`), and ships as a portable Antigravity and multi-IDE plugin bundle (`plugins/readout/`).
 
 ## 1. Context, Editorial Labels & Published Checkpoints
 
@@ -48,7 +48,7 @@ Readout pursues ten concrete goals:
 - Provide **7 researched built-in audiences + custom audiences** in `serving/audiences.py` (`list_audiences` / `app_list_audiences` / `GET /api/audiences`) whose defaults automatically apply underneath `voice.md` overrides (`taste note > voice.md > audience defaults`).
 - Provide actionable **Where to Tighten** coaching even on zero-slop prose—flagging long sentences (`>32` words), wordy phrases, passive constructions, dense paragraphs, vague qualifiers, and bullet-heavy sections offline, while allowing calling agents to pass 3–5 content-specific `suggestions` directly into `open_readout`.
 - Maintain personalized, platform-aware author voice memory in a plain human-editable `voice.md` file (`get_voice_profile`, `update_voice_profile`) with optional repo-local `<repo>/.readout/voice.md` layering and strict privacy rules (distilled preferences only, never raw document excerpts, patient/PHI details, or secrets).
-- Quantify every revision pass and interactive feedback session with a deterministic, zero-cost **Slop, Voice & Clarity Scorecard** (`compute_scorecard`, `app_scorecard`, `POST /api/scorecard`) showing plain-English metrics and `%` improvements across Voice Directness, Prose Slop, Clarity, Formatting, Structure, and Fidelity.
+- Quantify every revision pass and interactive feedback session with a deterministic, zero-cost **Scorecard** (`compute_scorecard`, `app_scorecard`, `POST /api/scorecard`) showing every edit, then plain counts across Clarity, Formatting, Structure, and Fidelity.
 - Package the complete stack—MCP launcher, Readout App bundle (`assets/readout.html`), Agent Skill, and Workspace Rule—inside one portable plugin directory (`plugins/readout/`).
 - Preserve domain-critical invariants across engineering, academic, student, and clinical documents without mutating code blocks, tables, Mermaid diagrams, LaTeX/citations/error bars, exact quotes/SI units, or vitals/labs/dosages/pertinent negatives/diagnostic uncertainty qualifiers.
 
@@ -139,7 +139,7 @@ MCP fits agentic writing workflows for five operational reasons:
 
 - The calling agent already knows document provenance (`origin="ai_raw"` when it just drafted the doc vs. `origin="human_raw"` when reading an existing repo RFC), reads the user's `voice.md` before drafting, passes targeted content `suggestions` into `open_readout`, and resolves Best-of-2 split sections directly in its own context window.
 - A persistent server process reuses HTTP connection pools (in `oai` mode) or a single warm `tinker.ServiceClient` with cached `SamplingClient` handles (in `sdk` mode), eliminating cold-start latency across calls.
-- Every client inherits the exact grounded prompt contract, structural masking, `check_pair` verification, `--det-retry`, clarity coaching, and Slop, Voice & Clarity Scorecard computation without duplicating guardrails across editors.
+- Every client inherits the exact grounded prompt contract, structural masking, `check_pair` verification, `--det-retry`, clarity coaching, and Scorecard computation without duplicating guardrails across editors.
 - Storing voice memory in a plain Markdown `voice.md` file in each platform's native config directory makes author preferences transparent, versionable, editable outside MCP, and portable across agents.
 - Hosting the same MCP server over Streamable HTTP alongside the static single-file Readout HTML app makes the exact same interactive experience available in Antigravity, ChatGPT, Claude, and any web browser.
 
@@ -194,7 +194,7 @@ Readout resolves the personal `voice.md` path automatically based on the active 
 3. **Strict privacy boundary:** `voice.md` stores only abstract, reusable writing preferences (e.g., *"Lead design docs with latency and failure-mode trade-offs"*, *"Keep British spelling in RFCs"*, *"Avoid passive voice in migration steps"*, *"Default audience: PhD students in engineering"*). Raw private document excerpts, confidential architecture details, patient/PHI details, internal URLs, and API keys/secrets must never be persisted to `voice.md`.
 4. **User visibility:** Whenever an agent appends or updates a preference in `voice.md`, it briefly informs the user so the rule stays inspectable and editable at any time.
 
-## 5. Signal Analysis, Actionable Coaching, Routing Modes & Slop, Voice & Clarity Scorecard
+## 5. Signal Analysis, Actionable Coaching, Routing Modes & Scorecard
 
 ### Standalone vs. Delta Slop Scoring
 
@@ -254,7 +254,7 @@ flowchart TD
 
 For each `##` section, the server returns a `SectionRace` object containing `sec_idx`, `heading`, `mcp_decision`, `mcp_reason`, `winner`, `pair_similarity`, `src_prose_slop`, `source_markdown`, and both candidates (**Crisp Rewrite** / `ai_deslop` and **Steady Edit** / `v3_champion`), each with `markdown`, `det_pass`, `blockers`, `warnings`, `prose_slop`, `latency_s`, `words`, and `retry_triggered`.
 
-The server populates `rewritten_markdown` with a deterministic best-effort stitched baseline and attaches an inline `scorecard` comparing the source document against `rewritten_markdown`. When a coding agent resolves `needs_agent_tiebreak` sections into a final stitched document, it calls `compute_scorecard(before_markdown, after_markdown)` on the exact final Markdown and delivers the resulting **Slop, Voice & Clarity Scorecard** table to the user.
+The server populates `rewritten_markdown` with a deterministic best-effort stitched baseline and attaches an inline `scorecard` comparing the source document against `rewritten_markdown`. When a coding agent resolves `needs_agent_tiebreak` sections into a final stitched document, it calls `compute_scorecard(before_markdown, after_markdown)` on the exact final Markdown and delivers the resulting **Scorecard** table to the user.
 
 ### Mode 2: Deterministic 3-Tier Hybrid Router (`mode="routed"`)
 
@@ -270,32 +270,38 @@ Short gray-zone documents with `origin="unknown"` default to **Steady Edit**, be
 
 For targeted edits to a phrase, sentence, paragraph, or span inside an existing document, `polish_selection` injects bounded read-only surrounding context (`surrounding_before`, `surrounding_after`) plus explicit `taste_presets` and `user_guidance`, and runs Parallel Best-of-2 (**Crisp Rewrite** vs **Steady Edit**) by default. Prompt layout, context-leak guards, and Markdown offset mapping are specified in [interactive_studio_plan.md](file:///Users/pranavchaudhary/Documents/ChatGPT/doc%20writing/specs/interactive_studio_plan.md).
 
-### Slop, Voice & Clarity Scorecard (`compute_scorecard`)
+### Scorecard (`compute_scorecard`)
 
 To give authors immediate, objective feedback once any polishing pass or interactive highlighting session completes—including clarity gains on already slop-free human prose—`serving/scorecard.py` exposes a deterministic, `<5 ms`, zero-network `compute_scorecard(before_markdown, after_markdown, edits_accepted=0, crisp_picks=0, steady_picks=0)` function surfaced via:
 
-- Model-facing MCP tool: `compute_scorecard(before_markdown, after_markdown)` (returns structured JSON plus pre-formatted `markdown_table`)
+- Model-facing MCP tool: `compute_scorecard(before_markdown, after_markdown)` (returns the change list and full checks table as Markdown, plus structured JSON)
 - App-scoped MCP tool: `app_scorecard(before_markdown, after_markdown, edits_accepted, crisp_picks, steady_picks)`
 - Public REST endpoint: `POST /api/scorecard`
 - Inline `scorecard` field embedded in `polish_document` responses
 
-Every scorecard compares the session's original baseline Markdown against the finalized Markdown and reports plain-English editorial metrics with before value, after value, absolute delta, and `%` improvement/reduction:
+Every report compares the original Markdown with the final Markdown and is presented in this order:
 
-| Scorecard Metric | Category | Direction | Definition |
-|---|---|---|---|
-| **Voice Directness** (`0–100`) | Voice | Higher is better (`+X%`) | Composite readability and directness index derived inversely from prose slop density, hedge count, buzzword density, bold pseudo-headings, question headings, and recap boilerplate. |
-| **Prose Slop Score** | Slop | Lower is better (`-X%`) | Masked standalone prose slop score (pipe tables and Mermaid blocks excluded). |
-| **Long Sentences (>32w)** | Clarity | Lower is better (`-X%`) | Count of prose sentences longer than 32 words outside code fences and tables. |
-| **Wordy Phrases** | Clarity | Lower is better (`-X%`) | Count of multi-word filler phrases (e.g., *"in order to"*, *"due to the fact that"*, *"make use of"*). |
-| **Passive Constructions** | Clarity | Lower is better (`-X%`) | Count of passive-voice verb constructions in prose outside code spans. |
-| **Bold-Leadin Bullets** | Formatting | Lower is better (`-X%`) | Count of `- **Label:** ...` bullet-soup items outside fenced code blocks. |
-| **Bold Pseudo-Headings** | Formatting | Lower is better (`-X%`) | Count of standalone `**Heading:**` lines used in place of real Markdown headings. |
-| **AI Hedges** | Voice | Lower is better (`-X%`) | Count of filler transition/hedging phrases (e.g., *"It's worth noting that..."*, *"It is important to note..."*). |
-| **Buzzwords** | Voice | Lower is better (`-X%`) | Count of non-technical promotional/AI buzzwords outside code spans. |
-| **Question Headings** | Structure | Lower is better (`-X%`) | Count of question-clause headings (`### Why...`, `### What...`). |
-| **Generic Recaps** | Structure | Lower is better (`-X%`) | Count of generic summary/takeaway boilerplate headings (`## Key Takeaways`, `## Conclusion`). |
-| **Word Count** | Conciseness | Informational (`±X%`) | Total document word count before vs. after (highlights tightness/compression). |
-| **Deterministic Fidelity** | Fidelity Gate | Gate (`Pass` / blockers) | Full `check_pair(before_markdown, after_markdown)` gate confirming verbatim code blocks, preserved tables/Mermaid blocks, identifiers/flags/URLs, and zero structural regressions. |
+1. **Changes** (`serving/changes.py`): a summary line, then every edit as before, after, and a computed reason, plus a marked-up copy (`~~removed~~ **added**`). A pass that changes 5% of words or fewer is reported as a light edit.
+2. **Checks**: every row, with before count, after count and the difference. Unchanged and worse rows are always shown.
+3. **Note**: the checks count patterns. They do not measure writing quality or confirm that the meaning is unchanged.
+
+Percentages are not shown. These patterns are rare, so removing one of two hedge phrases reads as "-50%" on an otherwise untouched document. For the same reason, the 0–100 Voice Directness and Prose Slop composites do not appear in the table. They remain in the REST and app `headline` for routing and compatibility, and are stripped from model-facing tools.
+
+| Check | Category | Definition |
+|---|---|---|
+| **Bold-Leadin Bullet Soup** | Slop | `- **Label:** ...` bullets outside fenced code. |
+| **Bold Pseudo-Headings** | Slop | Standalone `**Heading:**` lines used in place of real headings. |
+| **AI Hedge Phrases** | Voice | Filler such as *"It's worth noting that..."*. |
+| **Buzzwords** | Voice | Promotional or AI buzzwords outside code spans. |
+| **Passive Constructions** | Voice | Passive verb constructions outside code spans. |
+| **Long Sentences (>32w)** | Clarity | Prose sentences longer than 32 words. |
+| **Wordy Phrases** | Clarity | Phrases such as *"in order to"*. |
+| **Dense Paragraphs (>110w)** | Clarity | Paragraphs longer than 110 words. |
+| **Vague Qualifiers** | Clarity | Words such as *"various"* and *"basically"*. |
+| **Question Headings** | Structure | Headings such as `### Why...`. |
+| **Generic Recap Headings** | Structure | Headings such as `## Key Takeaways`. |
+| **Word Count** | Length | Informational. |
+| **Structure Check** | Safety | `check_pair` result for code blocks, tables, diagrams, links, flags and IDs. It does not check facts in prose. |
 
 User-facing scorecard tables and UI banners strictly display these plain-English metrics—never internal router symbols (`S_ai`, `S_rfc`, `S_adj`) or raw checkpoint IDs.
 
@@ -349,7 +355,7 @@ The `mcp_server` package supports two runtime transports from the same MCP tool 
 4. `update_voice_profile`: Zero-cost offline (`<5 ms`, no API key required) writer that persists distilled, reusable writing preferences and default/custom audiences into the platform's `voice.md`, auto-creating the file on first use while rejecting raw private document dumps, patient/PHI details, or secrets.
 5. `polish_document`: Rewrites a full Markdown document. Accepts `markdown`, `origin` (`"unknown" | "ai_raw" | "ai_human_edited" | "human_raw"`), `mode` (`"best_of_2" | "routed" | "ai_deslop" | "v3_champion"`, default `"best_of_2"`), `user_guidance`, `taste_presets`, `audience` (default `"peer software engineers"`, resolved via `serving/audiences.py` underneath `voice.md` overrides), `det_retry` (default `True`), and `tiebreak_threshold` (default `0.96`). Returns `rewritten_markdown`, `wall_latency_s`, `mode`, per-section `sections: SectionRace[]`, `verification`, and inline `scorecard`.
 6. `polish_selection`: Context-aware rewrite of an arbitrary highlighted span (`selection`, `surrounding_before`, `surrounding_after`, `doc_title`, `user_guidance`, `taste_presets`, `audience`, `mode`, `det_retry`). Resolves `taste note > voice.md > audience defaults` and returns `PolishSelectionResult` with `auto_winner`, `needs_tiebreak`, `pair_similarity`, and both **Crisp Rewrite** / **Steady Edit** candidates.
-7. `compute_scorecard`: Zero-cost offline (`<5 ms`, no API key required) before/after **Slop, Voice & Clarity Scorecard** comparing `before_markdown` and `after_markdown`, returning structured metric rows, `%` improvements (including Long Sentences, Wordy Phrases, and Passive Constructions), a formatted Markdown table, and full deterministic fidelity status.
+7. `compute_scorecard`: Zero-cost offline (`<5 ms`, no API key required) before/after **Scorecard** comparing `before_markdown` and `after_markdown`, returning structured metric rows, `%` improvements (including Long Sentences, Wordy Phrases, and Passive Constructions), a formatted Markdown table, and full deterministic fidelity status.
 8. `inspect_routing`: Zero-cost offline dry-run (`<5 ms`, no API key required) identifying weak sections, AI framing patterns, planned section routing, and **Where to Tighten** clarity cues.
 9. `check_fidelity`: Zero-cost offline wrapper around `serving/fidelity.py:check_pair` verifying code blocks, flags, URLs, proposal IDs, heading hierarchy, and buzzwords.
 
@@ -381,7 +387,7 @@ The plugin bundle at `plugins/readout/` packages the MCP server launcher, Readou
 | `plugins/readout/assets/readout.html` | Compiled single-file Readout UI bundle copied from the frontend build output. |
 | `plugins/readout/mcp_config.json` | Registers server `"app"` (namespaced `readout_app` in Antigravity), running `bash ${PLUGIN_ROOT}/bin/readout-mcp` with `READOUT_DATA_DIR=${PLUGIN_DATA}` and `READOUT_APP_HTML=${PLUGIN_ROOT}/assets/readout.html`. |
 | `plugins/readout/bin/readout-mcp` | Executable portable launcher that resolves `READOUT_REPO`, `.repo_path`, in-tree checkout, vendored `lib/`, installed `readout-mcp` / `python3 -m mcp_server`, or `uvx --from git+https://github.com/pranavc28/readout.git readout-mcp` without writing anything to `stdout`. |
-| `plugins/readout/skills/readout/SKILL.md` | Cross-IDE agent instructions covering direct chat-to-Readout routing (`open_readout(..., source_kind="chat", audience=..., suggestions=[...])`), all 7 built-in + custom audiences (`list_audiences`), `get_voice_profile` / `update_voice_profile` (`voice.md` overrides, platform paths & privacy rules), plain-English **Crisp Rewrite** / **Steady Edit** labels, `polish_document` + quiet Agent Tiebreak, `polish_selection`, and the mandatory `compute_scorecard` **Slop, Voice & Clarity Scorecard** table. |
+| `plugins/readout/skills/readout/SKILL.md` | Cross-IDE agent instructions covering direct chat-to-Readout routing (`open_readout(..., source_kind="chat", audience=..., suggestions=[...])`), all 7 built-in + custom audiences (`list_audiences`), `get_voice_profile` / `update_voice_profile` (`voice.md` overrides, platform paths & privacy rules), plain-English **Crisp Rewrite** / **Steady Edit** labels, `polish_document` + quiet Agent Tiebreak, `polish_selection`, and the mandatory `compute_scorecard` **Scorecard** table. |
 | `plugins/readout/rules/AGENTS.md` | Plain-markdown rule (no YAML frontmatter) reminding agents to load `voice.md` before drafting, route chat-generated Markdown straight into `open_readout(..., source_kind="chat", audience=..., suggestions=[...])` without requiring a file on disk, select the matching audience, persist distilled taste rules, and share the Scorecard when revisions finish. |
 | `plugins/readout/README.md` | Setup instructions for Antigravity 1-folder install, `uvx`/pip, Claude Code / Cursor / Codex / ChatGPT, direct chat-to-Readout workflow, supported audience defaults table, `voice.md` memory paths, hosted Web App, and CLI usage. |
 
@@ -413,4 +419,4 @@ Adapter URIs, base model metadata, and routing thresholds live in `serving/regis
 5. Actionable coaching on clean prose: Readout pairs AI-slop signals with offline **Where to Tighten** clarity cues (long sentences >32w, wordy phrases, passive constructions, dense paragraphs, vague qualifiers, bullet-heavy sections) and optional agent-supplied `suggestions` so clean docs never hit a dead-end green badge.
 6. Researched audience defaults beneath portable `voice.md` overrides: `serving/audiences.py` provides 7 built-in audiences (`peer software engineers`, `staff & principal engineers`, `engineering leadership`, `external OSS contributors`, `students`, `PhD students in engineering`, `medical students`) plus custom audiences (`list_audiences` / `app_list_audiences` / `GET /api/audiences`), strictly layered under `voice.md` and explicit taste notes (`taste note > voice.md > audience defaults`).
 7. Portable plain-Markdown author voice memory: preferences persist in platform-native `voice.md` files (with automatic `<repo>/.readout/voice.md` layering) rather than an opaque binary database, keeping rules transparent, editable, private, and portable across Antigravity, Claude Code, Cursor, Codex, and CLI.
-8. Editorial naming & scorecard transparency: all user-facing labels use **Crisp Rewrite** and **Steady Edit**, and every finished polishing pass or interactive user feedback session produces a deterministic **Slop, Voice & Clarity Scorecard** table via `compute_scorecard`.
+8. Editorial naming & scorecard transparency: all user-facing labels use **Crisp Rewrite** and **Steady Edit**, and every finished polishing pass or interactive user feedback session produces a deterministic **Scorecard** table via `compute_scorecard`.

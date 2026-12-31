@@ -1,6 +1,6 @@
 # Readout Plugin
 
-Sharpen and de-slop AI-generated, hybrid, or human technical docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes into direct, audience-calibrated prose using Readout's dual-take **Inkling-2-Mini** engine (**Full Rewrite** + **Light Edit**), direct chat-to-Readout inline highlighter, **7 built-in audiences + custom audiences**, actionable **Where to Tighten** coaching, personalized **`voice.md` author memory**, and before/after **Slop, Voice & Clarity Scorecards**.
+Sharpen and de-slop AI-generated, hybrid, or human technical docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes into direct, audience-calibrated prose using Readout's dual-take **Inkling-2-Mini** engine (**Full Rewrite** + **Light Edit**), direct chat-to-Readout inline highlighter, **7 built-in audiences + custom audiences**, actionable **Where to Tighten** coaching, personalized **`voice.md` author memory**, and before/after **Scorecards**.
 
 - **Live Hosted MCP Server:** `https://readout-mcp.onrender.com/mcp`
 - **Live Web Workbench:** [https://readout-mcp.onrender.com](https://readout-mcp.onrender.com)
@@ -22,11 +22,11 @@ open_readout(
 )
 ```
 
-Readout immediately loads the draft with your audience defaults and `voice.md` preferences active, pairs your agent's tightening `suggestions` with offline **Where to Tighten** clarity cues, lets you highlight any span to compare **Full Rewrite** vs **Light Edit** word diffs, and returns your finalized Markdown + **Slop, Voice & Clarity Scorecard** back to chat.
+Readout immediately loads the draft with your audience defaults and `voice.md` preferences active, pairs your agent's tightening `suggestions` with offline **Where to Tighten** clarity cues, lets you highlight any span to compare **Full Rewrite** vs **Light Edit** word diffs, and returns your finalized Markdown + **Scorecard** back to chat.
 
 ## What Is Inside
 
-- **Agent Skill (`skills/readout/SKILL.md`):** Guides coding agents (Antigravity, Claude Code, Cursor, Codex, ChatGPT) to load the author's `voice.md` before drafting, route chat-generated Markdown directly into `open_readout(..., source_kind="chat", audience=..., suggestions=[...])`, select the right audience profile (`list_audiences`), run dual-take `polish_document` with quiet tiebreak, apply targeted `polish_selection` rewrites with read-only context, save distilled taste preferences to `voice.md`, and always return a **Slop, Voice & Clarity Scorecard**.
+- **Agent Skill (`skills/readout/SKILL.md`):** Guides coding agents (Antigravity, Claude Code, Cursor, Codex, ChatGPT) to load the author's `voice.md` before drafting, route chat-generated Markdown directly into `open_readout(..., source_kind="chat", audience=..., suggestions=[...])`, select the right audience profile (`list_audiences`), run dual-take `polish_document` with quiet tiebreak, apply targeted `polish_selection` rewrites with read-only context, save distilled taste preferences to `voice.md`, and always return a **Scorecard**.
 - **Workspace Rule (`rules/AGENTS.md`):** Lightweight prompt rule reminding agents to check `voice.md`, route chat Markdown straight into Readout without requiring a saved file, pick the matching audience, record new style preferences safely, and present the Scorecard when edits complete.
 - **Hosted MCP Config (`mcp_config.json`):** Connects directly to the live hosted Streamable HTTP MCP server (`https://readout-mcp.onrender.com/mcp`) as `readout_app` in Antigravity — zero local Python, `uvx`, or API key setup required.
 - **Interactive Highlighter (`ui://readout/app.html`):** Single-file MCP App served directly by the live MCP server that opens inside your IDE pane. Launches to a clean paste/drop writing canvas when opened empty (no sample RFC clutter), hydrates chat drafts or files with audience selection, highlights phrases, sentences, paragraphs, or full sections, surfaces **Where to Tighten** clarity cues even on zero-slop prose, compares **Full Rewrite** vs **Light Edit** inline diffs, and exports a verified Scorecard.
@@ -154,27 +154,40 @@ codex mcp add readout --url https://readout-mcp.onrender.com/mcp
 | `update_voice_profile` | Offline (`<5 ms`) | Persists distilled, reusable writing rules and default/custom audiences into the platform's `voice.md` (auto-creating it on first use; never stores raw document excerpts or secrets). |
 | `polish_document` | Tinker API | Parallel **Full Rewrite** + **Light Edit** (default) or routed full-document rewrite with audience defaults, `voice.md` overrides, table/Mermaid masking, automatic fidelity retry, and inline scorecard. |
 | `polish_selection` | Tinker API | Context-aware rewrite of a highlighted phrase, sentence, paragraph, or span using read-only surrounding context, active audience defaults, `voice.md`, and taste instructions. |
-| `compute_scorecard` | Offline (`<5 ms`) | Computes the before/after **Slop, Voice & Clarity Scorecard** across Voice Directness, Prose Slop, Clarity (Long Sentences, Wordy Phrases, Passive Constructions), Formatting, Structure, Word Count, and Fidelity Gate. |
+| `compute_scorecard` | Offline (`<5 ms`) | Lists every edit between two drafts, then shows before/after counts for every clarity, formatting and structure check. |
 | `inspect_routing` | Offline (`<5 ms`) | Offline diagnostic identifying weak sections, AI framing patterns, and **Where to Tighten** clarity cues before calling Tinker. |
 | `check_fidelity` | Offline (`<5 ms`) | Deterministic fidelity check verifying verbatim code blocks, identifiers, flags, URLs, and heading hierarchy. |
 
-## Example Slop, Voice & Clarity Scorecard
+## Example Change List & Scorecard
 
-| Metric | Category | Before | After | Change |
-|---|---|---:|---:|---:|
-| Voice Directness (0–100) | Voice | 46.0 | 85.0 | +84.8% |
-| Prose Slop Score (lower is better) | Slop | 3.85 | 0.95 | -75.3% |
-| Long Sentences (>32w) | Clarity | 11 | 2 | -81.8% |
-| Wordy Phrases | Clarity | 13 | 1 | -92.3% |
-| Passive Constructions | Clarity | 8 | 2 | -75.0% |
-| Bold-Leadin Bullets | Formatting | 16 | 3 | -81.3% |
-| Bold Pseudo-Headings | Formatting | 5 | 0 | -100.0% |
-| AI Hedges | Voice | 7 | 1 | -85.7% |
-| Buzzwords | Voice | 9 | 0 | -100.0% |
-| Question Headings | Structure | 3 | 0 | -100.0% |
-| Generic Recaps | Structure | 2 | 0 | -100.0% |
-| Word Count | Conciseness | 2,680 | 2,190 | -18.3% |
-| Deterministic Fidelity | Fidelity Gate | 5 blocks | Pass (0 blockers) | 5/5 preserved |
+**What changed:** 4 edits, about 2% of words changed. Light edit: most of your draft is unchanged.
+
+| # | Before | After | What changed |
+|---:|---|---|---|
+| 1 | It's worth noting that sales rose 4% in March. | Sales rose 4% in March. | Cut hedge phrase "it's worth noting that" |
+| 2 | The plan was updated by the regional team. | The regional team updated the plan. | Removed passive phrasing |
+| 3 | Because costs fell, profit rose. | Profit rose because costs fell. | Reordered, same words |
+| 4 | - Leverage the new vendor list | - Use the new vendor list | Cut buzzword "leverage" |
+
+**Checks:** every row appears, including rows that did not change or got worse.
+
+| Check | Category | Before | After | Change |
+|---|---|---|---|---|
+| Bold-Leadin Bullet Soup | Slop | 0 | 0 | No change |
+| Bold Pseudo-Headings | Slop | 0 | 0 | No change |
+| AI Hedge Phrases | Voice | 1 | 0 | -1 |
+| Buzzwords | Voice | 1 | 0 | -1 |
+| Passive Constructions | Voice | 3 | 2 | -1 |
+| Long Sentences (>32w) | Clarity | 2 | 2 | No change |
+| Wordy Phrases | Clarity | 0 | 0 | No change |
+| Dense Paragraphs (>110w) | Clarity | 0 | 0 | No change |
+| Vague Qualifiers | Clarity | 1 | 1 | No change |
+| Question Headings | Structure | 0 | 0 | No change |
+| Generic Recap Headings | Structure | 0 | 0 | No change |
+| Word Count | Length | 1,210 | 1,204 | -6 |
+| Structure Check (code, links, flags, IDs) | Safety | 1 block(s) | PASS | 0 blockers · 1/1 blocks preserved |
+
+These are automated pattern counts. They do not measure writing quality or confirm that the meaning is unchanged.
 
 ## Environment Variables
 

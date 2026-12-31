@@ -460,12 +460,37 @@ export interface ScorecardMetric {
   after: number | string;
   display_before: string;
   display_after: string;
-  improvement_pct: number | null;
+  delta?: number;
   display_boost: string;
   status: "improved" | "clean" | "unchanged" | "regressed" | "info";
 }
 
+export interface ChangeEdit {
+  index: number;
+  heading: string;
+  kind: "prose" | "heading" | "code" | "table";
+  before: string;
+  after: string;
+  reason: string;
+  words_changed: number;
+  diff: { type: "eq" | "ins" | "del"; text: string }[];
+}
+
+export interface ChangeReport {
+  summary: string;
+  edit_count: number;
+  words_changed: number;
+  words_before: number;
+  words_after: number;
+  changed_pct: number;
+  is_light_edit: boolean;
+  edits: ChangeEdit[];
+  markdown_table: string;
+  marked_up_markdown: string;
+}
+
 export interface ScorecardResult {
+  changes: ChangeReport;
   headline: {
     voice_directness_before: number;
     voice_directness_after: number;
@@ -488,6 +513,7 @@ export interface ScorecardResult {
   };
   metrics: ScorecardMetric[];
   markdown_table: string;
+  note: string;
   fidelity: { pass: boolean; blockers: string[]; warnings: string[] };
   remaining_suggestions?: TighteningSuggestion[];
 }

@@ -24,7 +24,7 @@ from serving.registry import (
     load_app_html,
 )
 from serving.router import inspect_document
-from serving.scorecard import compute_scorecard
+from serving.scorecard import compute_scorecard, format_scorecard_report, without_composite_scores
 from serving.voice_memory import (
     get_voice_profile,
     record_voice_preference,
@@ -116,24 +116,25 @@ def _format_doc_summary(result: dict[str, Any]) -> str:
     ver = result.get("verification", {})
     sections = result.get("sections", [])
     tiebreaks = sum(1 for s in sections if s.get("mcp_decision") == "agent_tiebreak")
-    headline = result.get("scorecard", {}).get("headline", {})
-    vd_before = headline.get("voice_directness_before")
-    vd_after = headline.get("voice_directness_after")
-    slop_red = headline.get("slop_reduction_pct")
 
     lines = [
         f"Polished document with Readout ({result.get('mode')}) in {result.get('wall_latency_s', 0):.2f}s across {len(sections)} section(s).",
         f"Verification: masked_det_pass={ver.get('masked_det_pass')}, "
-        f"prose_slop {ver.get('src_prose_slop', 0):.2f} -> {ver.get('out_prose_slop', 0):.2f}, "
         f"blockers={len(ver.get('blockers', []))}, tiebreaks={tiebreaks}.",
     ]
-    if vd_before is not None and vd_after is not None:
-        lines.append(
-            f"Scorecard: Voice Directness {vd_before:.1f} -> {vd_after:.1f}/100 | "
-            f"Slop reduction {slop_red:.1f}% | "
-            f"Blocks preserved {headline.get('structured_blocks_preserved', '0/0')}."
+    scorecard = result.get("scorecard")
+    if scorecard:
+        lines.extend(
+            [
+                "",
+                "Show the user the change list and every row of the checks table along with the polished document. "
+                "If you edit the document (for example, to resolve a tiebreak), call compute_scorecard on the final "
+                "text and show that result instead.",
+                "",
+                format_scorecard_report(scorecard),
+            ]
         )
-    lines.extend(["", result.get("rewritten_markdown", "")])
+    lines.extend(["", "## Polished document", "", result.get("rewritten_markdown", "").strip()])
     return "\n".join(lines).strip()
 
 
@@ -151,6 +152,19 @@ def _format_selection_summary(result: dict[str, Any]) -> str:
         "",
         win_md,
     ]
+    if result.get("mode") == "all_models":
+        others = [(cid, c) for cid, c in cands.items() if cid != winner]
+        others += list((result.get("extra_candidates") or {}).items())
+        lines.extend(["", "## Other suggestions (show these to the user as options)"])
+        for cid, cand in others:
+            check = "structure check passed" if cand.get("det_pass") else f"check first: {'; '.join(cand.get('blockers', []))}"
+            lines.extend(
+                ["", f"### {cand.get('display_label', cid)}", f"{cand.get('short_description', '')} ({check})", "", cand.get("markdown", "")]
+            )
+        skipped = result.get("skipped_models") or []
+        if skipped:
+            lines.extend(["", "Models with nothing to show:"])
+            lines.extend(f"- {s['display_label']}: {s['reason']}" for s in skipped)
     return "\n".join(lines).strip()
 
 
@@ -233,7 +247,7 @@ def create_mcp_server(
         title="readout",
         description=(
             "Interactive Readout MCP App editor for highlighting passages, setting taste instructions, "
-            "comparing Full Rewrite vs Light Edit, managing voice.md memory, and reviewing the Slop & Voice Scorecard."
+            "comparing Full Rewrite vs Light Edit, managing voice.md memory, and reviewing every change with the scorecard."
         ),
         mime_type="text/html;profile=mcp-app",
         meta={"ui": {"prefersBorder": False, "permissions": {"clipboardWrite": {}}}},
@@ -270,7 +284,7 @@ def create_mcp_server(
             "mode, or a specific mode (ai_deslop / v3_champion). Supports all 7 built-in audiences (peer software "
             "engineers, staff & principal engineers, engineering leadership, external OSS contributors, students, "
             "PhD students in engineering, medical students) plus any custom audience string, with Mermaid/table "
-            "masking, persistent voice.md preferences, deterministic fidelity retry, and a Slop & Voice Scorecard."
+            "masking, persistent voice.md preferences, deterministic fidelity retry, and a list of every edit made."
         ),
     )
     def polish_document_tool(
@@ -299,6 +313,9 @@ def create_mcp_server(
                 use_voice_profile=use_voice_profile,
                 remember_preference=remember_preference,
             )
+            if result.get("scorecard"):
+                ver = {k: v for k, v in result["verification"].items() if not k.endswith("_prose_slop")}
+                result = {**result, "verification": ver, "scorecard": without_composite_scores(result["scorecard"])}
             return _tool_result(_format_doc_summary(result), result)
         except Exception as exc:
             logger.exception("polish_document failed")
@@ -319,7 +336,9 @@ def create_mcp_server(
             "Readout using Full Rewrite and/or Light Edit, read-only surrounding context, persistent voice.md "
             "preferences, taste presets, and custom revision guidance. Supports all 7 built-in audiences (peer "
             "software engineers, staff & principal engineers, engineering leadership, external OSS contributors, "
-            "students, PhD students in engineering, medical students) plus any custom audience string."
+            "students, PhD students in engineering, medical students) plus any custom audience string. "
+            "Set mode='all_models' when the user wants more suggestions: it adds one option from each extra "
+            "Inkling model enabled on the server (READOUT_EXTRA_MODELS)."
         ),
     )
     def polish_selection_tool(
@@ -606,20 +625,18 @@ def create_mcp_server(
 
     @srv.tool(
         name="compute_scorecard",
-        title="Compute Slop & Voice Scorecard",
+        title="Show Changes & Scorecard",
         annotations=types.ToolAnnotations(
-            title="Compute Slop & Voice Scorecard",
+            title="Show Changes & Scorecard",
             readOnlyHint=True,
             destructiveHint=False,
             idempotentHint=True,
             openWorldHint=False,
         ),
         description=(
-            "Offline zero-cost Readout scorecard comparing before_markdown and after_markdown across "
-            "Voice Directness, Prose Slop Score, Bold-Leadin Bullet Soup, Bold Pseudo-Headings, "
-            "AI Hedge Phrases, Buzzwords, Passive Constructions, Long Sentences, Wordy Phrases, "
-            "Question Headings, Generic Recap Headings, Word Count, Deterministic Fidelity Gate, "
-            "and remaining tightening suggestions."
+            "Offline zero-cost comparison of before_markdown and after_markdown. Returns the list of every edit "
+            "(before, after, what changed), a marked-up copy, and the full table of pattern counts, including "
+            "rows that did not change or got worse. Show the user the edit list first, then the whole table."
         ),
     )
     def compute_scorecard_tool(
@@ -628,7 +645,7 @@ def create_mcp_server(
     ) -> types.CallToolResult:
         try:
             report = compute_scorecard(before_markdown, after_markdown)
-            return _tool_result(report["markdown_table"], report)
+            return _tool_result(format_scorecard_report(report), without_composite_scores(report))
         except Exception as exc:
             logger.exception("compute_scorecard failed")
             return _tool_result(f"compute_scorecard failed: {exc}", {"error": str(exc)}, is_error=True)
@@ -861,7 +878,7 @@ def create_mcp_server(
             idempotentHint=True,
             openWorldHint=False,
         ),
-        description="App-only Slop & Voice Scorecard computation for Readout.",
+        description="App-only change list and scorecard for Readout.",
         meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True},
     )
     def app_scorecard_tool(

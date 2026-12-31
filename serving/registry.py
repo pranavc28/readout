@@ -56,6 +56,42 @@ DEFAULT_ADAPTERS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Additional models that can offer extra suggestions on a highlighted passage (mode="all_models").
+# Off unless READOUT_EXTRA_MODELS names them: each one adds upstream calls, the base models are
+# billed on the key in use, and a trained checkpoint only answers other people's keys once published.
+EXTRA_MODELS: dict[str, dict[str, Any]] = {
+    "inkling_2_small": {
+        "display_label": "Inkling 2 Small",
+        "short_description": "Larger general model, not trained on Readout edits.",
+        "uri": "thinkingmachines/Inkling-2-Small",
+    },
+    "inkling_small": {
+        "display_label": "Inkling Small",
+        "short_description": "First-generation general model, not trained on Readout edits.",
+        "uri": "thinkingmachines/Inkling-Small",
+    },
+    "inkling_2_mini": {
+        "display_label": "Inkling 2 Mini",
+        "short_description": "The model Readout's own takes are trained from, without that training.",
+        "uri": BASE_MODEL,
+    },
+    "v3_champion_gspo": {
+        "display_label": "Structure Edit",
+        "short_description": "Restructures messy human documents more freely.",
+        "uri": "tinker://bf66b8aa-79cc-55dc-874e-f3e55a899267:train:0/sampler_weights/v3_champion_gspo-final-sampler",
+    },
+    "human_rfc": {
+        "display_label": "RFC Edit",
+        "short_description": "Strong on human RFC prose, but dropped facts more often in testing. Check its facts.",
+        "uri": "tinker://9e79c41f-11f3-50fb-892b-519020b49af0:train:0/sampler_weights/human_rfc_rpo-final-sampler",
+    },
+    "v2_champion": {
+        "display_label": "Earlier Rewrite",
+        "short_description": "Previous-generation rewrite tuned to strip AI phrasing.",
+        "uri": "tinker://9639d737-8e5e-500e-8980-d9434a58e5d4:train:0/sampler_weights/v2_champion_rpo-final-sampler",
+    },
+}
+
 ROUTING_THRESHOLDS: dict[str, float] = {
     "ai_clear": 0.90,
     "ai_lex_assisted": 0.65,
@@ -210,9 +246,24 @@ def get_adapters() -> dict[str, dict[str, Any]]:
     return adapters
 
 
+def get_extra_models() -> dict[str, dict[str, Any]]:
+    """Return the extra suggestion models enabled by READOUT_EXTRA_MODELS ("all" or a comma-separated list)."""
+    wanted = [w.strip().lower() for w in os.environ.get("READOUT_EXTRA_MODELS", "").split(",") if w.strip()]
+    if not wanted:
+        return {}
+    unknown = sorted(set(wanted) - set(EXTRA_MODELS) - {"all"})
+    if unknown:
+        raise ValueError(f"Unknown READOUT_EXTRA_MODELS entries {unknown}; expected 'all' or any of {list(EXTRA_MODELS)}")
+    return {
+        mid: {"id": mid, "effort": DEFAULT_EFFORT, "reasoning_effort": "low", **copy.deepcopy(cfg)}
+        for mid, cfg in EXTRA_MODELS.items()
+        if "all" in wanted or mid in wanted
+    }
+
+
 def get_adapter(adapter_id: str) -> dict[str, Any]:
     """Look up a single adapter definition by ID."""
-    adapters = get_adapters()
+    adapters = {**get_extra_models(), **get_adapters()}
     if adapter_id not in adapters:
         raise ValueError(f"Unknown adapter {adapter_id!r}; expected one of {sorted(adapters)}")
     return adapters[adapter_id]

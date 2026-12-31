@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "readout",
   "version": "1.2.0",
-  "description": "Readout — interactive Markdown highlighter, Full Rewrite vs Light Edit writing workbench, audience-calibrated defaults, voice.md memory, and Slop, Voice & Clarity Scorecards.",
+  "description": "Readout — interactive Markdown highlighter, Full Rewrite vs Light Edit writing workbench, audience-calibrated defaults, voice.md memory, and change lists with full scorecards.",
   "owner": {
     "name": "Pranav Chaudhary",
     "url": "https://github.com/pranavc28"

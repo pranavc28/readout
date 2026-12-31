@@ -103,6 +103,7 @@ All `READOUT_*` variables fall back to legacy `DOC_POLISH_*` equivalents if unse
 | `READOUT_BACKEND` | `oai` | `oai` (portable Tinker OpenAI-compatible HTTP API) or `sdk` (local `tinker.ServiceClient`) |
 | `TINKER_OAI_BASE_URL` | `https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1` | Tinker OpenAI-compatible API base URL |
 | `READOUT_RPM` | `30` | Per-IP requests/minute rate limit for inference routes (`0` disables) |
+| `READOUT_EXTRA_MODELS` | *(empty: off)* | Extra models that suggest edits when `polish_selection` runs with `mode="all_models"`. Use `all`, or a comma-separated list of `inkling_2_small`, `inkling_small`, `inkling_2_mini`, `v3_champion_gspo`, `human_rfc`, `v2_champion`. Each adds at least one upstream call per passage; `inkling_2_small` and `inkling_small` are billed to the key in use, and the trained checkpoints must be published before other keys can call them. |
 | `READOUT_APP_HTML` | `studio_ui/dist/readout.html` | Override path to single-file Readout UI HTML bundle (falls back to `studio_ui/dist/studio.html`) |
 | `READOUT_DATA_DIR` | *(in-memory only)* | Directory for persisting saved drafts (`<dir>/drafts/*.json`) |
 | `READOUT_DEV` | `0` | Set `1` to re-read the Readout HTML bundle on every `GET /` request |
