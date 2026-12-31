@@ -1,9 +1,28 @@
 import { escapeHtml } from "../../diff";
 import { ICONS } from "../../icons";
-import type { ScorecardMetric, ScorecardResult, TighteningSuggestion } from "../../types";
+import type { ChangeEdit, ScorecardMetric, ScorecardResult, TighteningSuggestion } from "../../types";
 import type { AppContext } from "../context";
 import { normalizeAudienceKey } from "../helpers";
 import { HIDDEN_INTERNAL_METRIC_IDS } from "../state";
+
+const MAX_RENDERED_EDITS = 100;
+
+function renderDiffSegment(seg: ChangeEdit["diff"][number]): string {
+  const text = escapeHtml(seg.text);
+  if (seg.type === "del") return `<del class="diff-del">${text}</del>`;
+  if (seg.type === "ins") return `<ins class="diff-ins">${text}</ins>`;
+  return text;
+}
+
+function renderChangeRow(edit: ChangeEdit): string {
+  const where = edit.heading ? `${escapeHtml(edit.heading)} · ` : "";
+  return `
+      <li class="change-item">
+        <div class="change-item-meta"><strong>${edit.index}</strong> ${where}${escapeHtml(edit.reason)}</div>
+        <div class="change-item-diff">${edit.diff.map(renderDiffSegment).join("")}</div>
+      </li>
+    `;
+}
 
 function buildScorecardBodyHtml(ctx: AppContext, sc: ScorecardResult): string {
   const { state } = ctx;
@@ -13,138 +32,47 @@ function buildScorecardBodyHtml(ctx: AppContext, sc: ScorecardResult): string {
     (s) => !state.dismissedSuggestionIds.has(s.id),
   );
 
-  // Hero KPI 1: Voice Directness (lead with exact point change on /100 scale, e.g. +11.0 pts)
-  const voiceDeltaPts =
-    typeof h.voice_delta_pts === "number"
-      ? h.voice_delta_pts
-      : Number((h.voice_directness_after - h.voice_directness_before).toFixed(1));
-  let voiceKpiVal = "0.0 pts";
-  let voiceKpiTitle = "";
-  let voiceTone: "positive" | "negative" | "neutral" = "neutral";
-  if (voiceDeltaPts > 0) {
-    voiceKpiVal = `+${voiceDeltaPts.toFixed(1)} pts`;
-    voiceKpiTitle = `+${h.voice_boost_pct.toFixed(1)}% relative gain`;
-    voiceTone = "positive";
-  } else if (voiceDeltaPts < 0) {
-    voiceKpiVal = `${voiceDeltaPts.toFixed(1)} pts`;
-    voiceKpiTitle = `${h.voice_boost_pct.toFixed(1)}% relative change`;
-    voiceTone = "negative";
-  } else if (h.voice_directness_after >= 99.9 && remaining.length === 0) {
-    voiceKpiVal = "100 / 100";
-    voiceTone = "positive";
-  } else {
-    voiceKpiVal = `${h.voice_directness_after.toFixed(1)} / 100`;
-    voiceTone = "neutral";
-  }
-
-  // Hero KPI 2: Slop Reduction
-  let slopKpiVal = "0.0%";
-  let slopTone: "positive" | "negative" | "neutral" = "neutral";
-  if (h.prose_slop_before === 0 && h.prose_slop_after === 0) {
-    if (remaining.length > 0) {
-      slopKpiVal = "0.00 slop";
-      slopTone = "neutral";
-    } else {
-      slopKpiVal = "Clean";
-      slopTone = "positive";
-    }
-  } else if (h.prose_slop_before > 0 && h.prose_slop_after === 0) {
-    slopKpiVal = "-100%";
-    slopTone = "positive";
-  } else if (h.slop_reduction_pct > 0) {
-    slopKpiVal = `-${h.slop_reduction_pct.toFixed(1)}%`;
-    slopTone = "positive";
-  } else if (h.slop_reduction_pct < 0) {
-    slopKpiVal = `+${Math.abs(h.slop_reduction_pct).toFixed(1)}%`;
-    slopTone = "negative";
-  }
-
-  // Hero KPI 3: Fidelity Gate
-  const fidPass = h.fidelity_pass;
-  const fidTone: "positive" | "negative" = fidPass ? "positive" : "negative";
-  const fidBlocks = h.structured_blocks_preserved || "0/0";
-  const totalBlocks = Number(fidBlocks.split("/")[1] ?? "0");
-  const fidSub =
-    totalBlocks > 0
-      ? `${fidBlocks} tables & diagrams preserved`
-      : fidPass
-        ? "All facts & structure intact"
-        : `${sc.fidelity.blockers.length} blocker(s) found`;
+  const changes = sc.changes;
+  const hiddenEdits = Math.max(0, changes.edits.length - MAX_RENDERED_EDITS);
+  const changesHtml =
+    changes.edits.length > 0
+      ? `
+          <ol class="change-list">
+            ${changes.edits.slice(0, MAX_RENDERED_EDITS).map(renderChangeRow).join("")}
+          </ol>
+          ${hiddenEdits > 0 ? `<p class="scorecard-note">${hiddenEdits} more edits are not shown here.</p>` : ""}
+        `
+      : "";
 
   const sessionSummary =
     h.edits_accepted > 0
       ? `<strong>${h.edits_accepted}</strong> edit${h.edits_accepted === 1 ? "" : "s"} accepted: <strong>${h.crisp_picks}</strong> Full Rewrite · <strong>${h.steady_picks}</strong> Light Edit`
-      : `Previewing baseline vs. current document — accept edits to track session breakdown`;
+      : `Original compared with the current document`;
 
-  // Partition metrics: spotlight active/changed/failing checks; tuck 0 -> 0 clean checks into a compact footer
-  const visibleMetrics: ScorecardMetric[] = (sc.metrics || []).filter(
-    (m) => !HIDDEN_INTERNAL_METRIC_IDS.has(m.id.toLowerCase()),
-  );
-
-  const alwaysShowIds = new Set(["voice_directness", "word_count", "fidelity_gate"]);
-  const spotlightMetrics: ScorecardMetric[] = [];
-  const cleanMetrics: ScorecardMetric[] = [];
-  for (const m of visibleMetrics) {
-    if (alwaysShowIds.has(m.id) || m.direction !== "lower_is_better" || m.status !== "clean") {
-      spotlightMetrics.push(m);
-    } else {
-      cleanMetrics.push(m);
-    }
-  }
-
-  const renderMetricRow = (m: ScorecardMetric, extraClass = ""): string => {
-    const badgeCls = m.status || "info";
-    return `
-        <tr class="${extraClass}">
+  // Every check is always listed, so unchanged and worse rows are as visible as improvements.
+  const rowsHtml = (sc.metrics || [])
+    .filter((m) => !HIDDEN_INTERNAL_METRIC_IDS.has(m.id.toLowerCase()))
+    .map(
+      (m: ScorecardMetric) => `
+        <tr>
           <td class="scorecard-metric-name">${escapeHtml(m.label)}</td>
           <td class="scorecard-cat">${escapeHtml(m.category)}</td>
           <td class="num num-muted">${escapeHtml(m.display_before)}</td>
           <td class="num"><strong>${escapeHtml(m.display_after)}</strong></td>
-          <td class="num"><span class="delta-badge ${escapeHtml(badgeCls)}">${escapeHtml(m.display_boost)}</span></td>
+          <td class="num"><span class="delta-badge ${escapeHtml(m.status || "info")}">${escapeHtml(m.display_boost)}</span></td>
         </tr>
-      `;
-  };
-
-  const rowsHtml = [
-    ...spotlightMetrics.map((m) => renderMetricRow(m)),
-    ...(state.scorecardShowAllMetrics
-      ? cleanMetrics.map((m) => renderMetricRow(m, "scorecard-row-clean"))
-      : []),
-  ].join("");
-
-  const cleanPreviewNames = cleanMetrics
-    .slice(0, 4)
-    .map((m) => m.label)
-    .join(", ");
-  const cleanOverflow = cleanMetrics.length > 4 ? ` +${cleanMetrics.length - 4} more` : "";
-  const cleanSummaryHtml =
-    cleanMetrics.length > 0
-      ? `
-          <div class="scorecard-clean-summary">
-            <div class="scorecard-clean-summary-left">
-              <span class="scorecard-clean-dot">✓</span>
-              <span><strong>${cleanMetrics.length}</strong> check${cleanMetrics.length === 1 ? "" : "s"} already clean (0 issues)</span>
-              ${
-                !state.scorecardShowAllMetrics
-                  ? `<span class="scorecard-clean-names">${escapeHtml(cleanPreviewNames)}${escapeHtml(cleanOverflow)}</span>`
-                  : ""
-              }
-            </div>
-            <button type="button" class="scorecard-clean-toggle" data-action="scorecard-toggle-clean">
-              ${state.scorecardShowAllMetrics ? "Hide clean checks" : "Show all"}
-            </button>
-          </div>
-        `
-      : "";
+      `,
+    )
+    .join("");
 
   const blockersHtml =
     sc.fidelity.blockers.length > 0
-      ? `<div class="decision-banner error"><div class="decision-banner-head"><span>Fidelity Blockers</span></div><div class="decision-banner-reason">${escapeHtml(sc.fidelity.blockers.join(", "))}</div></div>`
+      ? `<div class="decision-banner error"><div class="decision-banner-head"><span>Structure Check Blockers</span></div><div class="decision-banner-reason">${escapeHtml(sc.fidelity.blockers.join(", "))}</div></div>`
       : "";
 
   const warningsHtml =
     sc.fidelity.warnings.length > 0
-      ? `<div class="decision-banner tiebreak"><div class="decision-banner-head"><span>Fidelity Notes</span></div><div class="decision-banner-reason">${escapeHtml(sc.fidelity.warnings.join(", "))}</div></div>`
+      ? `<div class="decision-banner tiebreak"><div class="decision-banner-head"><span>Review These</span></div><div class="decision-banner-reason">${escapeHtml(sc.fidelity.warnings.join(", "))}</div></div>`
       : "";
 
   const remainingHtml =
@@ -185,31 +113,11 @@ function buildScorecardBodyHtml(ctx: AppContext, sc: ScorecardResult): string {
       : "";
 
   return `
-      <div class="scorecard-kpis">
-        <article class="kpi-pill ${voiceTone === "negative" ? "is-negative" : ""}">
-          <span class="kpi-label">Voice Directness</span>
-          <div class="kpi-row">
-            <span class="kpi-value">${h.voice_directness_before.toFixed(1)} → ${h.voice_directness_after.toFixed(1)}</span>
-            <span class="kpi-delta-pill ${voiceTone}" ${voiceKpiTitle ? `title="${escapeHtml(voiceKpiTitle)}"` : ""}>${escapeHtml(voiceKpiVal)}</span>
-          </div>
-        </article>
-
-        <article class="kpi-pill ${slopTone === "negative" ? "is-negative" : ""}">
-          <span class="kpi-label">Prose Slop</span>
-          <div class="kpi-row">
-            <span class="kpi-value">${h.prose_slop_before.toFixed(2)} → ${h.prose_slop_after.toFixed(2)}</span>
-            <span class="kpi-delta-pill ${slopTone}">${escapeHtml(slopKpiVal)}</span>
-          </div>
-        </article>
-
-        <article class="kpi-pill ${fidPass ? "" : "is-negative"}">
-          <span class="kpi-label">Deterministic Fidelity</span>
-          <div class="kpi-row">
-            <span class="kpi-value ${fidTone}">${fidPass ? "Pass" : "Check"}</span>
-            <span class="kpi-sub">${escapeHtml(fidSub)}</span>
-          </div>
-        </article>
-      </div>
+      <section class="scorecard-changes">
+        <h3 class="scorecard-section-title">What changed</h3>
+        <p class="scorecard-changes-summary">${escapeHtml(changes.summary)}</p>
+        ${changesHtml}
+      </section>
 
       <div class="scorecard-session-strip">
         <span>${sessionSummary}</span>
@@ -220,7 +128,7 @@ function buildScorecardBodyHtml(ctx: AppContext, sc: ScorecardResult): string {
         <table class="scorecard-table">
           <thead>
             <tr>
-              <th>Editorial Metric</th>
+              <th>Check</th>
               <th>Category</th>
               <th class="num">Before</th>
               <th class="num">After</th>
@@ -231,8 +139,8 @@ function buildScorecardBodyHtml(ctx: AppContext, sc: ScorecardResult): string {
             ${rowsHtml}
           </tbody>
         </table>
-        ${cleanSummaryHtml}
       </div>
+      <p class="scorecard-note">${escapeHtml(sc.note)}</p>
 
       ${blockersHtml}
       ${warningsHtml}
@@ -241,7 +149,7 @@ function buildScorecardBodyHtml(ctx: AppContext, sc: ScorecardResult): string {
 }
 
 export function renderScorecardModal(ctx: AppContext): void {
-  const { state, dom, bridge, actions, render } = ctx;
+  const { state, dom, bridge, actions } = ctx;
   if (!state.scorecardOpen) {
     dom.scorecardHostEl.innerHTML = "";
     return;
@@ -255,7 +163,7 @@ export function renderScorecardModal(ctx: AppContext): void {
         <div style="text-align:center;padding:40px 16px;">
           <div style="display:inline-flex;align-items:center;gap:9px;font-weight:600;">
             <span class="spinner spinner-dark"></span>
-            <span>Computing Slop &amp; Voice Scorecard…</span>
+            <span>Comparing drafts…</span>
           </div>
         </div>
       `;
@@ -278,7 +186,7 @@ export function renderScorecardModal(ctx: AppContext): void {
 
   const readyBadge =
     state.scorecardResult?.headline.fidelity_pass === true
-      ? `<span class="pill-badge clean">${ICONS.verified}<span>Ready to ship</span></span>`
+      ? `<span class="pill-badge clean">${ICONS.verified}<span>Structure check passed</span></span>`
       : "";
   const activeAudienceLabel =
     actions
@@ -288,11 +196,11 @@ export function renderScorecardModal(ctx: AppContext): void {
 
   dom.scorecardHostEl.innerHTML = `
       <div class="scorecard-backdrop" data-action="close-scorecard-backdrop">
-        <div class="scorecard-modal" role="dialog" aria-modal="true" aria-label="Slop, Voice & Clarity Scorecard">
+        <div class="scorecard-modal" role="dialog" aria-modal="true" aria-label="Changes and scorecard">
           <div class="scorecard-header">
             <div>
               <div class="scorecard-title-row">
-                <h2 class="scorecard-title">Slop, Voice &amp; Clarity Scorecard</h2>
+                <h2 class="scorecard-title">Changes &amp; Scorecard</h2>
                 ${readyBadge}
               </div>
               <p class="scorecard-subtitle">${escapeHtml(state.title || "Untitled Draft")} · ${escapeHtml(activeAudienceLabel)}</p>
@@ -310,7 +218,8 @@ export function renderScorecardModal(ctx: AppContext): void {
               ${
                 hasResult
                   ? `
-                    <button class="btn btn-sm" data-action="scorecard-copy-table">Copy Markdown Table</button>
+                    <button class="btn btn-sm" data-action="scorecard-copy-table">Copy Scorecard</button>
+                    <button class="btn btn-sm" data-action="scorecard-copy-marked">Copy Marked-up Doc</button>
                     <button class="btn btn-sm" data-action="scorecard-copy-doc">Copy Polished Doc</button>
                     <button class="btn btn-sm" data-action="scorecard-download">Download .md</button>
                   `
@@ -341,9 +250,21 @@ export function renderScorecardModal(ctx: AppContext): void {
   dom.scorecardHostEl
     .querySelector('[data-action="scorecard-copy-table"]')
     ?.addEventListener("click", () => {
-      const table = state.scorecardResult?.markdown_table ?? "";
-      if (table) {
-        void actions.copyTextToClipboard(table, "Copied Scorecard Markdown table");
+      const sc = state.scorecardResult;
+      if (sc) {
+        const text = [sc.changes.summary, sc.changes.markdown_table, sc.markdown_table, sc.note]
+          .filter(Boolean)
+          .join("\n\n");
+        void actions.copyTextToClipboard(text, "Copied changes and scorecard");
+      }
+    });
+
+  dom.scorecardHostEl
+    .querySelector('[data-action="scorecard-copy-marked"]')
+    ?.addEventListener("click", () => {
+      const marked = state.scorecardResult?.changes.marked_up_markdown ?? "";
+      if (marked) {
+        void actions.copyTextToClipboard(marked, "Copied marked-up document");
       }
     });
 
@@ -358,13 +279,6 @@ export function renderScorecardModal(ctx: AppContext): void {
     ?.addEventListener("click", () => {
       void bridge.exportMarkdownFile("readout-polished.md", state.markdown);
       actions.showToast("Downloaded readout-polished.md");
-    });
-
-  dom.scorecardHostEl
-    .querySelector('[data-action="scorecard-toggle-clean"]')
-    ?.addEventListener("click", () => {
-      state.scorecardShowAllMetrics = !state.scorecardShowAllMetrics;
-      render.renderScorecardModal();
     });
 
   // Show every genuinely surviving suggestion returned by compute_scorecard (only respect user dismissals)

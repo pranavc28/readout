@@ -203,7 +203,6 @@ export interface ReadoutState {
   scorecardLoading: boolean;
   scorecardError: string | null;
   scorecardResult: ScorecardResult | null;
-  scorecardShowAllMetrics: boolean;
 
   undoStack: UndoSnapshot[];
   moreMenuOpen: boolean;
@@ -369,7 +368,6 @@ export function createInitialState(): ReadoutState {
     scorecardLoading: false,
     scorecardError: null,
     scorecardResult: null,
-    scorecardShowAllMetrics: false,
 
     undoStack: [],
     moreMenuOpen: false,

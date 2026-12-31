@@ -1,9 +1,14 @@
-"""Slop & Voice Improvement Scorecard for Readout."""
+"""Before/after scorecard for Readout: the change list first, then pattern counts.
+
+Counts are shown as counts. These patterns are rare, so a percentage turns one removed
+phrase into "-50%" and overstates a light edit.
+"""
 from __future__ import annotations
 
 import re
 from typing import Any
 
+from serving.changes import compute_changes
 from serving.fidelity import (
     BANNED_BUZZWORDS,
     BOLD_LEADIN_BULLET_RE,
@@ -28,6 +33,23 @@ from serving.signals import (
 )
 
 _BUZZWORD_SET = frozenset(BANNED_BUZZWORDS)
+
+SCORECARD_NOTE = (
+    "These are automated pattern counts. They do not measure writing quality or confirm that the meaning is unchanged."
+)
+
+# Kept in the raw report for API clients and the interactive app, withheld from model-facing tools.
+_COMPOSITE_HEADLINE_KEYS = frozenset(
+    {
+        "voice_directness_before",
+        "voice_directness_after",
+        "voice_delta_pts",
+        "voice_boost_pct",
+        "prose_slop_before",
+        "prose_slop_after",
+        "slop_reduction_pct",
+    }
+)
 
 
 def _measure_prose_signals(raw_text: str, masked_text: str) -> dict[str, Any]:
@@ -83,43 +105,21 @@ def _count_preserved_structured_blocks(masked_before: str, masked_after: str) ->
     return preserved, len(src_blocks)
 
 
-def _lower_is_better_metric(
+def _count_metric(
     *,
     metric_id: str,
     category: str,
     label: str,
-    before: float | int,
-    after: float | int,
-    is_float: bool = False,
+    before: int,
+    after: int,
 ) -> dict[str, Any]:
-    display_before = f"{before:.2f}" if is_float else str(before)
-    display_after = f"{after:.2f}" if is_float else str(after)
-
-    if before > 0 and after == 0:
-        improvement_pct = 100.0
-        display_boost = "-100% (eliminated)"
-        status = "improved"
-    elif before > 0 and after < before:
-        improvement_pct = round(((before - after) / before) * 100.0, 1)
-        display_boost = f"-{improvement_pct:.1f}%"
-        status = "improved"
-    elif before > 0 and after == before:
-        improvement_pct = 0.0
-        display_boost = "0.0%"
-        status = "unchanged"
-    elif before > 0 and after > before:
-        improvement_pct = round(((before - after) / before) * 100.0, 1)
-        display_boost = f"+{abs(improvement_pct):.1f}% (regression)"
-        status = "regressed"
-    elif before == 0 and after == 0:
-        improvement_pct = 0.0
-        display_boost = "Already clean (0)"
-        status = "clean"
+    delta = after - before
+    if delta < 0:
+        display_boost, status = f"{delta}", "improved"
+    elif delta > 0:
+        display_boost, status = f"+{delta} (worse)", "regressed"
     else:
-        improvement_pct = -100.0
-        added_str = f"{after:.2f}" if is_float else str(after)
-        display_boost = f"+{added_str} (added)"
-        status = "regressed"
+        display_boost, status = "No change", "clean" if before == 0 else "unchanged"
 
     return {
         "id": metric_id,
@@ -128,74 +128,44 @@ def _lower_is_better_metric(
         "direction": "lower_is_better",
         "before": before,
         "after": after,
-        "display_before": display_before,
-        "display_after": display_after,
-        "improvement_pct": improvement_pct,
+        "display_before": str(before),
+        "display_after": str(after),
+        "delta": delta,
         "display_boost": display_boost,
         "status": status,
     }
 
 
-def _voice_directness_metric(before: float, after: float) -> dict[str, Any]:
-    pts = round(after - before, 1)
+def _pct_reduction(before: float, after: float) -> float:
     if before > 0:
-        pct = round(((after - before) / before) * 100.0, 1)
-    else:
-        pct = 100.0 if after > 0 else 0.0
+        return round(((before - after) / before) * 100.0, 1)
+    return -100.0 if after > 0 else 0.0
 
-    if after > before:
-        display_boost = f"+{pts:.1f} pts (+{pct:.1f}%)"
-        status = "improved"
-    elif after < before:
-        display_boost = f"{pts:.1f} pts ({pct:.1f}%)"
-        status = "regressed"
-    else:
-        pct = 0.0
-        display_boost = "0.0% (unchanged)"
-        status = "clean" if before >= 99.9 else "unchanged"
 
-    return {
-        "id": "voice_directness",
-        "category": "Voice",
-        "label": "Voice Directness",
-        "direction": "higher_is_better",
-        "before": before,
-        "after": after,
-        "display_before": f"{before:.1f} / 100",
-        "display_after": f"{after:.1f} / 100",
-        "improvement_pct": pct,
-        "display_boost": display_boost,
-        "status": status,
-    }
+def _pct_gain(before: float, after: float) -> float:
+    if before > 0:
+        return round(((after - before) / before) * 100.0, 1)
+    return 100.0 if after > 0 else 0.0
 
 
 def _word_count_metric(before_words: int, after_words: int) -> tuple[dict[str, Any], float]:
+    delta = after_words - before_words
     if before_words > 0:
-        delta_pct = round(((after_words - before_words) / before_words) * 100.0, 1)
-        if delta_pct > 0:
-            display_boost = f"+{delta_pct:.1f}%"
-        elif delta_pct < 0:
-            display_boost = f"{delta_pct:.1f}%"
-        else:
-            display_boost = "0.0%"
-    elif after_words > 0:
-        delta_pct = 100.0
-        display_boost = f"+{after_words} words"
+        delta_pct = round((delta / before_words) * 100.0, 1)
     else:
-        delta_pct = 0.0
-        display_boost = "0.0%"
+        delta_pct = 100.0 if after_words > 0 else 0.0
 
     metric = {
         "id": "word_count",
-        "category": "Conciseness",
+        "category": "Length",
         "label": "Word Count",
         "direction": "info",
         "before": before_words,
         "after": after_words,
         "display_before": f"{before_words:,}",
         "display_after": f"{after_words:,}",
-        "improvement_pct": None,
-        "display_boost": display_boost,
+        "delta": delta,
+        "display_boost": f"{delta:+,}" if delta else "No change",
         "status": "info",
     }
     return metric, delta_pct
@@ -208,27 +178,30 @@ def _fidelity_metric(
     preserved_blocks: int,
     total_blocks: int,
 ) -> dict[str, Any]:
-    blocks_ratio = f"{preserved_blocks}/{total_blocks}"
+    blocks_note = (
+        f"{preserved_blocks}/{total_blocks} blocks preserved"
+        if total_blocks > 0
+        else "no code, tables or diagrams to check"
+    )
     if fidelity_pass:
         display_after = "PASS"
-        display_boost = f"0 blockers · {blocks_ratio} blocks preserved"
+        display_boost = f"0 blockers · {blocks_note}"
         status = "clean"
     else:
         noun = "blocker" if blocker_count == 1 else "blockers"
         display_after = f"FAIL ({blocker_count} {noun})"
-        display_boost = f"{blocker_count} {noun} · {blocks_ratio} blocks preserved"
+        display_boost = f"{blocker_count} {noun} · {blocks_note}"
         status = "regressed"
 
     return {
         "id": "fidelity_gate",
         "category": "Safety",
-        "label": "Fidelity Gate",
+        "label": "Structure Check (code, links, flags, IDs)",
         "direction": "pass_fail",
         "before": f"{total_blocks} block(s)" if total_blocks > 0 else "Source",
         "after": "PASS" if fidelity_pass else "FAIL",
         "display_before": f"{total_blocks} block(s)" if total_blocks > 0 else "—",
         "display_after": display_after,
-        "improvement_pct": None,
         "display_boost": display_boost,
         "status": status,
     }
@@ -236,7 +209,7 @@ def _fidelity_metric(
 
 def _render_markdown_table(metrics: list[dict[str, Any]]) -> str:
     lines = [
-        "| Metric | Category | Before | After | Improvement |",
+        "| Check | Category | Before | After | Change |",
         "|---|---|---|---|---|",
     ]
     for m in metrics:
@@ -255,10 +228,10 @@ def compute_scorecard(
     crisp_picks: int = 0,
     steady_picks: int = 0,
 ) -> dict[str, Any]:
-    """Compute Readout's human-meaningful Slop & Voice Improvement Scorecard.
+    """Compare two drafts: every edit made, then every pattern count, better or worse.
 
     Masks Mermaid diagrams and Markdown pipe tables prior to prose measurement so
-    reference tables never distort prose slop or voice directness scores, while
+    reference tables never distort prose counts, while
     verifying verbatim preservation and factual fidelity on the masked pair.
     """
     before_text = before_markdown or ""
@@ -279,89 +252,77 @@ def compute_scorecard(
     structured_blocks_preserved = f"{preserved_blocks}/{total_blocks}"
     fidelity_pass = bool(det["pass"])
 
-    voice_metric = _voice_directness_metric(
-        before_sig["voice_directness"],
-        after_sig["voice_directness"],
-    )
-    slop_metric = _lower_is_better_metric(
-        metric_id="prose_slop_score",
-        category="Slop",
-        label="Prose Slop Score",
-        before=before_sig["prose_slop_score"],
-        after=after_sig["prose_slop_score"],
-        is_float=True,
-    )
-    bold_bullets_metric = _lower_is_better_metric(
+    bold_bullets_metric = _count_metric(
         metric_id="bold_bullets",
         category="Slop",
         label="Bold-Leadin Bullet Soup",
         before=before_sig["bold_bullets"],
         after=after_sig["bold_bullets"],
     )
-    bold_pseudo_metric = _lower_is_better_metric(
+    bold_pseudo_metric = _count_metric(
         metric_id="bold_pseudo_headings",
         category="Slop",
         label="Bold Pseudo-Headings",
         before=before_sig["bold_pseudo_headings"],
         after=after_sig["bold_pseudo_headings"],
     )
-    hedges_metric = _lower_is_better_metric(
+    hedges_metric = _count_metric(
         metric_id="subtle_hedges",
         category="Voice",
         label="AI Hedge Phrases",
         before=before_sig["subtle_hedges"],
         after=after_sig["subtle_hedges"],
     )
-    buzzwords_metric = _lower_is_better_metric(
+    buzzwords_metric = _count_metric(
         metric_id="buzzwords",
         category="Voice",
         label="Buzzwords",
         before=before_sig["buzzwords"],
         after=after_sig["buzzwords"],
     )
-    passive_voice_metric = _lower_is_better_metric(
+    passive_voice_metric = _count_metric(
         metric_id="passive_voice",
         category="Voice",
         label="Passive Constructions",
         before=before_sig["passive_voice"],
         after=after_sig["passive_voice"],
     )
-    long_sentences_metric = _lower_is_better_metric(
+    long_sentences_metric = _count_metric(
         metric_id="long_sentences",
         category="Clarity",
         label="Long Sentences (>32w)",
         before=before_sig["long_sentences"],
         after=after_sig["long_sentences"],
     )
-    wordy_phrases_metric = _lower_is_better_metric(
+    wordy_phrases_metric = _count_metric(
         metric_id="wordy_phrases",
         category="Clarity",
         label="Wordy Phrases",
         before=before_sig["wordy_phrases"],
         after=after_sig["wordy_phrases"],
     )
-    dense_paragraphs_metric = _lower_is_better_metric(
+    dense_paragraphs_metric = _count_metric(
         metric_id="dense_paragraphs",
         category="Clarity",
         label="Dense Paragraphs (>110w)",
         before=before_sig["dense_paragraphs"],
         after=after_sig["dense_paragraphs"],
     )
-    vague_qualifiers_metric = _lower_is_better_metric(
+    vague_qualifiers_metric = _count_metric(
         metric_id="vague_qualifiers",
         category="Clarity",
         label="Vague Qualifiers",
         before=before_sig["vague_qualifiers"],
         after=after_sig["vague_qualifiers"],
     )
-    question_headings_metric = _lower_is_better_metric(
+    question_headings_metric = _count_metric(
         metric_id="question_headings",
         category="Structure",
         label="Question Headings",
         before=before_sig["question_headings"],
         after=after_sig["question_headings"],
     )
-    recaps_metric = _lower_is_better_metric(
+    recaps_metric = _count_metric(
         metric_id="generic_recaps",
         category="Structure",
         label="Generic Recap Headings",
@@ -380,8 +341,6 @@ def compute_scorecard(
     )
 
     metrics = [
-        voice_metric,
-        slop_metric,
         bold_bullets_metric,
         bold_pseudo_metric,
         hedges_metric,
@@ -396,17 +355,23 @@ def compute_scorecard(
         word_count_metric,
         fidelity_metric,
     ]
+    changes = compute_changes(before_text, after_text)
     remaining_suggestions = build_tightening_suggestions(after_text)
 
     return {
+        "changes": changes,
         "headline": {
             "voice_directness_before": before_sig["voice_directness"],
             "voice_directness_after": after_sig["voice_directness"],
             "voice_delta_pts": round(after_sig["voice_directness"] - before_sig["voice_directness"], 1),
-            "voice_boost_pct": float(voice_metric["improvement_pct"] or 0.0),
+            "voice_boost_pct": _pct_gain(
+                before_sig["voice_directness"], after_sig["voice_directness"]
+            ),
             "prose_slop_before": before_sig["prose_slop_score"],
             "prose_slop_after": after_sig["prose_slop_score"],
-            "slop_reduction_pct": float(slop_metric["improvement_pct"] or 0.0),
+            "slop_reduction_pct": _pct_reduction(
+                before_sig["prose_slop_score"], after_sig["prose_slop_score"]
+            ),
             "word_count_before": before_sig["word_count"],
             "word_count_after": after_sig["word_count"],
             "word_delta_pct": word_delta_pct,
@@ -417,6 +382,7 @@ def compute_scorecard(
             "steady_picks": int(steady_picks),
         },
         "metrics": metrics,
+        "note": SCORECARD_NOTE,
         "markdown_table": _render_markdown_table(metrics),
         "remaining_suggestions": remaining_suggestions,
         "fidelity": {
@@ -425,3 +391,29 @@ def compute_scorecard(
             "warnings": list(det["warnings"]),
         },
     }
+
+
+def without_composite_scores(report: dict[str, Any]) -> dict[str, Any]:
+    """Copy a report without the 0-100 and slop composites, so an agent cannot headline them."""
+    headline = {k: v for k, v in report["headline"].items() if k not in _COMPOSITE_HEADLINE_KEYS}
+    return {**report, "headline": headline}
+
+
+def format_scorecard_report(report: dict[str, Any], *, include_marked_up: bool | None = None) -> str:
+    """Render the change list, then the full table of checks, as Markdown.
+
+    The marked-up copy is included for light edits by default. After a heavy rewrite it is
+    mostly markup, so it stays in the structured report.
+    """
+    changes = report["changes"]
+    parts = ["## What changed", changes["summary"]]
+    if changes["markdown_table"]:
+        parts.append(changes["markdown_table"])
+    show_marked_up = changes["is_light_edit"] if include_marked_up is None else include_marked_up
+    if show_marked_up and changes["edit_count"]:
+        parts.extend(["### Marked-up copy (~~removed~~ **added**)", changes["marked_up_markdown"].strip()])
+    parts.extend(["## Checks", report["markdown_table"], report["note"]])
+    for label, key in (("Blockers", "blockers"), ("Review these", "warnings")):
+        if report["fidelity"][key]:
+            parts.append(f"{label}: " + "; ".join(report["fidelity"][key]))
+    return "\n\n".join(parts)

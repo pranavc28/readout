@@ -8,7 +8,6 @@ import {
   buildAudienceSelectOptionsHtml,
   computeStatusBadge,
   countVoiceRules,
-  deriveVoiceScore,
   findAudiencePreset,
 } from "../helpers";
 import { ADD_CUSTOM_AUDIENCE_VALUE, type NarrowPane } from "../state";
@@ -137,7 +136,7 @@ export function renderToolbar(ctx: AppContext): void {
           </button>
 
           <button type="button" class="more-menu-item" role="menuitem" data-action="open-scorecard" ${!hasDoc ? "disabled" : ""}>
-            <span class="more-menu-item-left"><span>Slop &amp; Voice Scorecard</span></span>
+            <span class="more-menu-item-left"><span>Changes &amp; Scorecard</span></span>
             ${editsCount > 0 ? `<span class="btn-badge">${editsCount}</span>` : ""}
           </button>
 
@@ -555,12 +554,6 @@ export function renderReadoutBar(ctx: AppContext): void {
   const allSuggestions = actions.getAllSuggestions();
   const hasHigh = allSuggestions.some((s) => s.severity === "high");
 
-  const voiceScore = insp ? deriveVoiceScore(insp) : null;
-  const voiceHtml =
-    voiceScore !== null
-      ? `<span class="readout-metric-item readout-voice-score" title="Directness and clarity of prose (0–100)">Voice <strong>${voiceScore}/100</strong></span>`
-      : `<span class="readout-metric-item">${state.inspectLoading ? "Scoring…" : "Voice —"}</span>`;
-
   const suggestHtml =
     allSuggestions.length > 0
       ? `
@@ -608,8 +601,6 @@ export function renderReadoutBar(ctx: AppContext): void {
       <div class="doc-readout-strip">
         <div class="readout-metrics">
           <span class="readout-metric-item">${totalWords.toLocaleString()} words</span>
-          <span class="readout-metric-sep" aria-hidden="true"></span>
-          ${voiceHtml}
           ${suggestHtml}
           ${inlineToggleHtml}
         </div>

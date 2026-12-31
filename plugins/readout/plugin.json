@@ -2,11 +2,11 @@
   "name": "readout",
   "displayName": "readout",
   "version": "1.2.0",
-  "description": "Sharpen technical docs, RFCs, academic papers, student essays, and clinical notes with Readout's two plain-language editing modes (Full Rewrite + Light Edit), direct chat-to-Readout inline highlighter, audience-aware defaults, actionable Where to Tighten coaching, personalized voice.md memory, and Slop, Voice & Clarity Scorecards.",
+  "description": "Sharpen technical docs, RFCs, academic papers, student essays, and clinical notes with Readout's two plain-language editing modes (Full Rewrite + Light Edit), direct chat-to-Readout inline highlighter, audience-aware defaults, actionable Where to Tighten coaching, personalized voice.md memory, and change list & scorecards.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Route the draft we just wrote in chat into Readout for PhD students in engineering with targeted tightening suggestions",
-    "Polish this draft with Readout using my voice.md preferences and show me the Slop, Voice & Clarity Scorecard",
+    "Polish this draft with Readout using my voice.md preferences and show me what changed",
     "Inspect this draft for AI framing, long sentences, wordy phrases, and passive constructions, then save my writing preferences to Readout's voice.md"
   ],
   "author": {

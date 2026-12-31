@@ -1,6 +1,6 @@
 ---
 name: readout
-description: De-slop and sharpen technical design docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes with Readout's dual-take Inkling engine (Full Rewrite + Light Edit), direct chat-to-Readout inline highlighter, audience-aware writing defaults, actionable Where to Tighten coaching, personalized voice.md author memory, and before/after Slop, Voice & Clarity Scorecards. Use when drafting or revising substantial Markdown documents in chat or files, routing chat drafts into Readout, adapting prose to a target audience, learning an author's writing preferences, tightening long or passive prose, removing AI framing and filler, applying targeted taste notes to highlighted passages, or verifying factual fidelity and voice gains.
+description: De-slop and sharpen technical design docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes with Readout's dual-take Inkling engine (Full Rewrite + Light Edit), direct chat-to-Readout inline highlighter, audience-aware writing defaults, actionable Where to Tighten coaching, personalized voice.md author memory, and a before/after list of every edit with a full scorecard. Use when drafting or revising substantial Markdown documents in chat or files, routing chat drafts into Readout, adapting prose to a target audience, learning an author's writing preferences, tightening long or passive prose, removing AI framing and filler, applying targeted taste notes to highlighted passages, or verifying factual fidelity and voice gains.
 ---
 
 # Readout
@@ -124,7 +124,7 @@ When `polish_document` flags split sections where both takes pass deterministic 
    - Exact preservation of facts, numbers, denominators, caveats, CLI flags, APIs, tables, code blocks, LaTeX/citations/error bars, quotes/SI units, and clinical vitals/labs/dosages/uncertainty qualifiers.
    - **Full Rewrite** often excels on motivation, framing, and summary sections; **Light Edit** often excels on dense API, schema, proof, specification, and clinical-detail sections. Judge each section on its actual prose rather than assuming a fixed split.
 3. Stitch the winning sections cleanly in order under `# Title` and `Status:` (when present) without altering fenced code blocks, tables, or Mermaid diagrams.
-4. Deliver only the clean final document plus the **Slop, Voice & Clarity Scorecard** (never dump raw candidate JSON or duplicate candidate blocks unless the user explicitly asked to compare takes).
+4. Deliver the final document with its change list and full scorecard (Section 8). Never dump raw candidate JSON or duplicate candidate blocks unless the user explicitly asked to compare takes.
 
 ## 7. Targeted Span Polishing (`polish_selection`)
 
@@ -139,30 +139,46 @@ When the user quotes or highlights specific phrases, sentences, or paragraphs wi
 - Splice only the accepted replacement into the exact span; leave all untouched prose byte-for-byte unchanged.
 - If the user's taste note reflects a reusable preference (not a one-off factual tweak), save the distilled rule via `update_voice_profile`.
 
-## 8. Mandatory Slop, Voice & Clarity Scorecard
+## 8. Mandatory: Show What Changed, Then the Full Scorecard
 
-Whenever ANY polishing pass (`polish_document`, stitched Agent Tiebreak, or targeted `polish_selection` revisions) or interactive Readout user feedback session finishes:
+Whenever ANY polishing pass (`polish_document`, stitched Agent Tiebreak, or targeted `polish_selection` revisions) or interactive Readout feedback session finishes:
 
-1. **Always** call `compute_scorecard(before_markdown, after_markdown)` (or read the `scorecard` object already returned by `polish_document` when no further tiebreak edits were applied).
-2. Present a clean **Readout Slop, Voice & Clarity Scorecard** Markdown table showing each metric's before value, after value, and `%` boost or reduction across **Voice Directness**, **Prose Slop**, **Clarity** (**Long Sentences**, **Wordy Phrases**, **Passive Constructions**), **Formatting**, **Structure**, and the **Fidelity Gate**:
+1. **Always** call `compute_scorecard(before_markdown, after_markdown)` on the final text, or reuse the `scorecard` returned by `polish_document` when you made no further edits.
+2. **Lead with the changes.** Show the summary line and the before/after edit list. For a light edit, also show the marked-up copy (`~~removed~~ **added**`). The user should never have to ask what changed.
+3. **Then show every row of the checks table**, including rows that did not change or got worse. Never pick out only the rows that improved.
+4. **Report counts, not percentages.** Do not work out percentage improvements, quote a slop or directness score, or describe a light edit as a large gain.
+5. **Do not overclaim.** The checks count patterns. They do not measure writing quality, and a passing structure check does not mean the facts or meaning are intact. If you noticed a possible change in meaning, say so.
 
-| Metric | Category | Before | After | Change |
-|---|---|---:|---:|---:|
-| Voice Directness (0–100) | Voice | 48.0 | 86.0 | +79.2% |
-| Prose Slop Score (lower is better) | Slop | 3.60 | 0.90 | -75.0% |
-| Long Sentences (>32w) | Clarity | 9 | 2 | -77.8% |
-| Wordy Phrases | Clarity | 11 | 1 | -90.9% |
-| Passive Constructions | Clarity | 7 | 2 | -71.4% |
-| Bold-Leadin Bullets | Formatting | 14 | 3 | -78.6% |
-| Bold Pseudo-Headings | Formatting | 4 | 0 | -100.0% |
-| AI Hedges | Voice | 6 | 1 | -83.3% |
-| Buzzwords | Voice | 8 | 0 | -100.0% |
-| Question Headings | Structure | 3 | 0 | -100.0% |
-| Generic Recaps | Structure | 2 | 0 | -100.0% |
-| Word Count | Conciseness | 2,410 | 1,980 | -17.8% |
-| Deterministic Fidelity | Fidelity Gate | 5 blocks | Pass (0 blockers) | 5/5 preserved |
+Example:
 
-Keep the scorecard readable and concise—report plain-English metric names and real values returned by `compute_scorecard`.
+**What changed:** 4 edits, about 2% of words changed. Light edit: most of your draft is unchanged.
+
+| # | Before | After | What changed |
+|---:|---|---|---|
+| 1 | It's worth noting that sales rose 4% in March. | Sales rose 4% in March. | Cut hedge phrase "it's worth noting that" |
+| 2 | The plan was updated by the regional team. | The regional team updated the plan. | Removed passive phrasing |
+| 3 | Because costs fell, profit rose. | Profit rose because costs fell. | Reordered, same words |
+| 4 | - Leverage the new vendor list | - Use the new vendor list | Cut buzzword "leverage" |
+
+**Checks:** every row appears, including rows that did not change or got worse.
+
+| Check | Category | Before | After | Change |
+|---|---|---|---|---|
+| Bold-Leadin Bullet Soup | Slop | 0 | 0 | No change |
+| Bold Pseudo-Headings | Slop | 0 | 0 | No change |
+| AI Hedge Phrases | Voice | 1 | 0 | -1 |
+| Buzzwords | Voice | 1 | 0 | -1 |
+| Passive Constructions | Voice | 3 | 2 | -1 |
+| Long Sentences (>32w) | Clarity | 2 | 2 | No change |
+| Wordy Phrases | Clarity | 0 | 0 | No change |
+| Dense Paragraphs (>110w) | Clarity | 0 | 0 | No change |
+| Vague Qualifiers | Clarity | 1 | 1 | No change |
+| Question Headings | Structure | 0 | 0 | No change |
+| Generic Recap Headings | Structure | 0 | 0 | No change |
+| Word Count | Length | 1,210 | 1,204 | -6 |
+| Structure Check (code, links, flags, IDs) | Safety | 1 block(s) | PASS | 0 blockers · 1/1 blocks preserved |
+
+These are automated pattern counts. They do not measure writing quality or confirm that the meaning is unchanged.
 
 ## 9. Zero-Cost Offline Diagnostics
 

@@ -39,6 +39,7 @@ from serving.registry import (
     DraftStore,
     get_adapters,
     get_backend,
+    get_extra_models,
     get_registry_status,
     get_repo_url,
     get_rpm,
@@ -48,7 +49,8 @@ from serving.registry import (
     resolve_api_key,
 )
 from serving.router import inspect_document
-from serving.scorecard import compute_scorecard
+from serving.changes import compute_changes
+from serving.scorecard import compute_scorecard, format_scorecard_report
 from serving.signals import (
     analyze_prose_craft,
     build_tightening_suggestions,
@@ -509,13 +511,11 @@ class TestScorecard(unittest.TestCase):
         for forbidden in ("S_ai", "S_rfc", "S_adj", "ai_signal"):
             self.assertNotIn(forbidden, serialized)
 
-        # Verify exact 15 human-meaningful metrics (including Clarity & Voice tightness rows)
+        # Verify the exact 13 count-based checks; composite scores stay out of the table
         metric_ids = [m["id"] for m in sc["metrics"]]
         self.assertEqual(
             metric_ids,
             [
-                "voice_directness",
-                "prose_slop_score",
                 "bold_bullets",
                 "bold_pseudo_headings",
                 "subtle_hedges",
@@ -545,16 +545,8 @@ class TestScorecard(unittest.TestCase):
         self.assertIn("remaining_suggestions", sc)
         self.assertIsInstance(sc["remaining_suggestions"], list)
 
-        # Voice directness improved sharply to 100.0
-        self.assertLess(by_id["voice_directness"]["before"], 60.0)
-        self.assertEqual(by_id["voice_directness"]["after"], 100.0)
-        self.assertEqual(by_id["voice_directness"]["status"], "improved")
-        self.assertIn("pts", by_id["voice_directness"]["display_boost"])
-        self.assertGreater(sc["headline"]["voice_delta_pts"], 0.0)
-
         # All slop dimensions eliminated
         for mid in (
-            "prose_slop_score",
             "bold_bullets",
             "bold_pseudo_headings",
             "subtle_hedges",
@@ -564,14 +556,12 @@ class TestScorecard(unittest.TestCase):
         ):
             self.assertGreater(by_id[mid]["before"], 0, mid)
             self.assertEqual(by_id[mid]["after"], 0, mid)
-            self.assertEqual(by_id[mid]["improvement_pct"], 100.0, mid)
-            self.assertEqual(by_id[mid]["display_boost"], "-100% (eliminated)", mid)
+            self.assertEqual(by_id[mid]["display_boost"], f"-{by_id[mid]['before']}", mid)
             self.assertEqual(by_id[mid]["status"], "improved", mid)
 
         # Word count informational delta
         self.assertEqual(by_id["word_count"]["status"], "info")
-        self.assertIsNone(by_id["word_count"]["improvement_pct"])
-        self.assertTrue(by_id["word_count"]["display_boost"].endswith("%"))
+        self.assertNotIn("%", sc["markdown_table"])
 
         # Fidelity gate passed and preserved all 3 structured blocks (pipe table + mermaid + yaml)
         self.assertTrue(sc["fidelity"]["pass"])
@@ -582,10 +572,10 @@ class TestScorecard(unittest.TestCase):
         self.assertEqual(sc["headline"]["crisp_picks"], 2)
         self.assertEqual(sc["headline"]["steady_picks"], 1)
 
-        # Markdown GFM table has exact header & 15 rows
+        # Markdown GFM table has exact header & 13 rows
         table_lines = sc["markdown_table"].splitlines()
-        self.assertEqual(table_lines[0], "| Metric | Category | Before | After | Improvement |")
-        self.assertEqual(len(table_lines), 17)
+        self.assertEqual(table_lines[0], "| Check | Category | Before | After | Change |")
+        self.assertEqual(len(table_lines), 15)
 
     def test_scorecard_clean_document_and_table_masking(self) -> None:
         clean_with_table = (
@@ -598,13 +588,12 @@ class TestScorecard(unittest.TestCase):
         sc = compute_scorecard(clean_with_table, clean_with_table)
         by_id = {m["id"]: m for m in sc["metrics"]}
 
-        # Table is masked, so clean prose stays at 100.0 voice directness and 0.0 prose slop!
-        self.assertEqual(by_id["voice_directness"]["before"], 100.0)
-        self.assertEqual(by_id["voice_directness"]["after"], 100.0)
-        self.assertEqual(by_id["voice_directness"]["display_boost"], "0.0% (unchanged)")
-        self.assertEqual(by_id["prose_slop_score"]["before"], 0.0)
-        self.assertEqual(by_id["prose_slop_score"]["display_boost"], "Already clean (0)")
-        self.assertEqual(by_id["prose_slop_score"]["status"], "clean")
+        # Table is masked, so clean prose stays clean, and every row is still listed
+        self.assertEqual(sc["headline"]["voice_directness_after"], 100.0)
+        self.assertEqual(by_id["buzzwords"]["display_boost"], "No change")
+        self.assertEqual(by_id["buzzwords"]["status"], "clean")
+        self.assertIn("| Buzzwords | Voice | 0 | 0 | No change |", sc["markdown_table"])
+        self.assertEqual(sc["changes"]["summary"], "No changes.")
         self.assertEqual(sc["headline"]["structured_blocks_preserved"], "1/1")
         self.assertTrue(sc["headline"]["fidelity_pass"])
 
@@ -625,15 +614,76 @@ class TestScorecard(unittest.TestCase):
         sc = compute_scorecard(before, after)
         by_id = {m["id"]: m for m in sc["metrics"]}
 
-        self.assertEqual(by_id["voice_directness"]["status"], "regressed")
-        self.assertLess(by_id["voice_directness"]["improvement_pct"], 0.0)
         self.assertEqual(by_id["buzzwords"]["status"], "regressed")
-        self.assertIn("(added)", by_id["buzzwords"]["display_boost"])
+        self.assertIn("(worse)", by_id["buzzwords"]["display_boost"])
         self.assertEqual(by_id["question_headings"]["status"], "regressed")
         self.assertFalse(sc["headline"]["fidelity_pass"])
         self.assertEqual(sc["headline"]["structured_blocks_preserved"], "0/1")
         self.assertEqual(by_id["fidelity_gate"]["after"], "FAIL")
         self.assertEqual(by_id["fidelity_gate"]["status"], "regressed")
+
+
+class TestChanges(unittest.TestCase):
+    FILLER = "The team met with store managers on Monday and collected the weekly sales figures from each region. "
+
+    def _memo(self, *lines: str) -> str:
+        return "# Memo\n\n" + "\n\n".join([self.FILLER * 5] * 20 + list(lines)) + "\n"
+
+    def test_light_edit_reads_as_light_and_never_as_a_percentage_gain(self) -> None:
+        before = self._memo("It's worth noting that sales rose.", "Because costs fell, profit rose.")
+        after = self._memo("Sales rose.", "Profit rose because costs fell.")
+        report = compute_scorecard(before, after)
+        changes = report["changes"]
+        self.assertEqual(changes["edit_count"], 2)
+        self.assertEqual(
+            changes["summary"], "2 edits, under 1% of words changed. Light edit: your draft was already clean."
+        )
+        self.assertEqual(changes["edits"][0]["reason"], 'Cut hedge phrase "it\'s worth noting that"')
+        self.assertEqual(changes["edits"][1]["reason"], "Reordered, same words")
+        for edit in changes["edits"]:
+            self.assertEqual("".join(s["text"] for s in edit["diff"] if s["type"] != "ins"), edit["before"])
+            self.assertEqual("".join(s["text"] for s in edit["diff"] if s["type"] != "del"), edit["after"])
+
+        text = format_scorecard_report(report)
+        self.assertLess(text.index("## What changed"), text.index("## Checks"))
+        self.assertIn("Marked-up copy", text)
+        self.assertIn("| AI Hedge Phrases | Voice | 1 | 0 | -1 |", text)
+        self.assertNotIn("100%", text)
+        self.assertNotIn("Directness", text)
+
+    def test_light_edit_of_a_flagged_draft_is_not_called_clean(self) -> None:
+        flagged = ["It's worth noting that we leverage a robust, seamless plan."] * 4
+        report = compute_scorecard(self._memo(*flagged, "Sales rose."), self._memo(*flagged, "Sales grew."))
+        self.assertTrue(report["changes"]["is_light_edit"])
+        self.assertNotIn("already clean", report["changes"]["summary"])
+
+    def test_splits_moves_and_block_changes_are_each_one_edit(self) -> None:
+        split = compute_changes(
+            "The cache expires entries after five minutes and the worker reloads them from the primary store.",
+            "The cache expires entries after five minutes. The worker reloads them from the primary store.",
+        )
+        self.assertEqual([e["reason"] for e in split["edits"]], ["Split sentence"])
+
+        moved = compute_changes("# T\n\nAlpha one.\n\nBeta two.\n\nGamma six.\n", "# T\n\nBeta two.\n\nGamma six.\n\nAlpha one.\n")
+        self.assertEqual([e["reason"] for e in moved["edits"]], ["Moved, same text"])
+
+        code = compute_changes("```yaml\nttl: 300\n```\n", "```yaml\nttl: 60\n```\n")
+        self.assertEqual([e["reason"] for e in code["edits"]], ["Code block changed: check this one"])
+
+    def test_no_edits_spacing_only_and_empty_inputs(self) -> None:
+        self.assertEqual(compute_changes("", "")["summary"], "No changes.")
+        self.assertEqual(
+            compute_changes("One. Two.\n", "One.\n\nTwo.\n")["summary"], "Only spacing or paragraph breaks changed."
+        )
+        self.assertEqual(compute_changes("One two.\n", "")["changed_pct"], 100.0)
+
+    def test_change_table_escapes_pipes_and_says_when_it_is_cut(self) -> None:
+        before = "\n\n".join(f"Item {i} uses the old a|b value." for i in range(40))
+        changes = compute_changes(before, before.replace("old", "new"))
+        self.assertEqual(changes["edit_count"], 40)
+        self.assertEqual(len(changes["edits"]), 40)
+        self.assertIn("a\\|b", changes["markdown_table"])
+        self.assertIn("Showing the first 25 of 40 edits.", changes["markdown_table"])
 
 
 class TestPrompts(unittest.TestCase):
@@ -753,6 +803,55 @@ class TestEngineMockedHTTP(unittest.TestCase):
         out = res["candidates"]["ai_deslop"]["markdown"]
         self.assertEqual(out, "Event-driven invalidation removes 300s TTL lag.")
 
+    def _extra_model_engine(self, fail: str = "") -> ReadoutEngine:
+        def handler(request: httpx.Request) -> httpx.Response:
+            model = json.loads(request.content.decode("utf8"))["model"]
+            if fail and fail in model:
+                return httpx.Response(404, json={"error": "model not found"})
+            if model == "thinkingmachines/Inkling-2-Small":
+                text = "Caching cuts stale reads across regions."
+            else:
+                text = "Caching reduces stale reads."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+        return ReadoutEngine(
+            backend="oai",
+            oai_base_url="https://mock.tinker.test/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+
+    def test_all_models_adds_options_and_survives_an_unavailable_model(self) -> None:
+        with mock.patch.dict(os.environ, {"READOUT_EXTRA_MODELS": "inkling_2_small, v3_champion_gspo, human_rfc"}):
+            res = self._extra_model_engine(fail="human_rfc").polish_selection(
+                "It's worth noting that caching reduces stale reads.",
+                mode="all_models",
+                use_voice_profile=False,
+                api_key="k",
+            )
+        self.assertEqual(set(res["candidates"]), {"ai_deslop", "v3_champion"})
+        self.assertIn(res["auto_winner"], res["candidates"])
+        self.assertEqual(list(res["extra_candidates"]), ["inkling_2_small"])
+        self.assertEqual(res["extra_candidates"]["inkling_2_small"]["display_label"], "Inkling 2 Small")
+        skipped = {s["id"]: s["reason"] for s in res["skipped_models"]}
+        self.assertEqual(skipped["v3_champion_gspo"], "No new suggestion for this passage.")
+        self.assertIn("404", skipped["human_rfc"])
+
+    def test_extra_models_stay_off_until_enabled(self) -> None:
+        with mock.patch.dict(os.environ, {"READOUT_EXTRA_MODELS": ""}):
+            self.assertEqual(get_extra_models(), {})
+            res = self._extra_model_engine().polish_selection(
+                "It's worth noting that caching reduces stale reads.",
+                mode="all_models",
+                use_voice_profile=False,
+                api_key="k",
+            )
+            self.assertEqual(res["extra_candidates"], {})
+        with mock.patch.dict(os.environ, {"READOUT_EXTRA_MODELS": "all"}):
+            self.assertEqual(len(get_extra_models()), 6)
+        with mock.patch.dict(os.environ, {"READOUT_EXTRA_MODELS": "inkling_9"}):
+            with self.assertRaises(ValueError):
+                get_extra_models()
+
     def test_polish_selection_det_retry_recovers_from_blocker(self) -> None:
         attempt = {"count": 0}
 
@@ -865,7 +964,8 @@ class TestEngineMockedHTTP(unittest.TestCase):
             sc["headline"]["crisp_picks"] + sc["headline"]["steady_picks"],
             len(res["sections"]),
         )
-        self.assertIn("| Voice Directness |", sc["markdown_table"])
+        self.assertNotIn("Voice Directness", sc["markdown_table"])
+        self.assertGreater(sc["changes"]["edit_count"], 0)
 
     def test_polish_document_routed_mode_1x_and_cross_adapter_fallback(self) -> None:
         calls: list[str] = []
@@ -1131,8 +1231,8 @@ class TestWebAppAndMountedMCP(unittest.TestCase):
             self.assertEqual(r_call.status_code, 200, r_call.text)
             call_data = r_call.json()
             self.assertFalse(call_data["result"]["isError"])
-            self.assertIn("| Voice Directness |", call_data["result"]["content"][0]["text"])
-            self.assertEqual(call_data["result"]["structuredContent"]["headline"]["slop_reduction_pct"], 100.0)
+            self.assertIn("## What changed", call_data["result"]["content"][0]["text"])
+            self.assertNotIn("slop_reduction_pct", call_data["result"]["structuredContent"]["headline"])
 
     def test_remote_mcp_security_rate_limit_byok_and_multi_tenant_voice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1455,8 +1555,8 @@ class TestMCPServerMetadataAndTools(unittest.TestCase):
                 },
             )
             self.assertFalse(sc_res.is_error)
-            self.assertIn("| Metric | Category | Before | After | Improvement |", sc_res.content[0].text)
-            self.assertEqual(sc_res.structured_content["headline"]["slop_reduction_pct"], 100.0)
+            self.assertIn("| Check | Category | Before | After | Change |", sc_res.content[0].text)
+            self.assertEqual(sc_res.structured_content["changes"]["edit_count"], 1)
             self.assertNotIn("S_ai", json.dumps(sc_res.structured_content))
 
             # Call app_scorecard (app-only)
@@ -1599,8 +1699,9 @@ class TestCLI(unittest.TestCase):
                 rc1 = cli_main(["scorecard", str(before_path), str(after_path)])
             self.assertEqual(rc1, 0)
             out_md = buf_md.getvalue()
-            self.assertIn("| Metric | Category | Before | After | Improvement |", out_md)
-            self.assertIn("| Voice Directness |", out_md)
+            self.assertIn("| Check | Category | Before | After | Change |", out_md)
+            self.assertIn("## What changed", out_md)
+            self.assertNotIn("Voice Directness", out_md)
 
             buf_json = io.StringIO()
             with redirect_stdout(buf_json):
@@ -1774,11 +1875,10 @@ class TestTighteningDiagnostics(unittest.TestCase):
         sc = compute_scorecard(before, after)
         by_id = {m["id"]: m for m in sc["metrics"]}
         # Before: 0 slop, yet Voice Directness reflects tightness (~70-82, not flat 100!)
-        self.assertEqual(by_id["prose_slop_score"]["before"], 0.0)
-        self.assertGreater(by_id["voice_directness"]["before"], 65.0)
-        self.assertLess(by_id["voice_directness"]["before"], 85.0)
-        self.assertEqual(by_id["voice_directness"]["after"], 100.0)
-        self.assertEqual(by_id["voice_directness"]["status"], "improved")
+        self.assertEqual(sc["headline"]["prose_slop_before"], 0.0)
+        self.assertGreater(sc["headline"]["voice_directness_before"], 65.0)
+        self.assertLess(sc["headline"]["voice_directness_before"], 85.0)
+        self.assertEqual(sc["headline"]["voice_directness_after"], 100.0)
         self.assertEqual(by_id["long_sentences"]["before"], 8)
         self.assertEqual(by_id["long_sentences"]["after"], 0)
         self.assertEqual(by_id["wordy_phrases"]["before"], 5)

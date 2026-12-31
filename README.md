@@ -12,7 +12,7 @@
 
 **Readout** sharpens and de-slops technical design docs, RFCs, KEPs, architecture specs, academic papers, student essays, and clinical notes into direct, audience-calibrated prose—without altering a single code block, table, Mermaid diagram, CLI flag, LaTeX equation, citation, clinical measurement, or technical constraint.
 
-It runs two permanent public **Inkling-2-Mini** LoRA checkpoints in parallel (**Full Rewrite** + **Light Edit**) over pure HTTPS with zero local GPU or PyTorch dependencies, routes any chat-generated Markdown directly into an interactive inline highlighter inside **Antigravity**, **ChatGPT**, and **Claude** via **MCP Apps** (no file on disk required), ships with **7 researched built-in audiences + custom audiences**, gives actionable **Where to Tighten** coaching even on slop-free drafts, learns your personal writing style in a portable **`voice.md`** file, and finishes every pass with a deterministic **Slop, Voice & Clarity Scorecard**.
+It runs two permanent public **Inkling-2-Mini** LoRA checkpoints in parallel (**Full Rewrite** + **Light Edit**) over pure HTTPS with zero local GPU or PyTorch dependencies, routes any chat-generated Markdown directly into an interactive inline highlighter inside **Antigravity**, **ChatGPT**, and **Claude** via **MCP Apps** (no file on disk required), ships with **7 researched built-in audiences + custom audiences**, gives actionable **Where to Tighten** coaching even on slop-free drafts, learns your personal writing style in a portable **`voice.md`** file, and finishes every pass with a deterministic **Scorecard**.
 
 ---
 
@@ -36,7 +36,7 @@ open_readout(
 )
 ```
 
-Readout opens inline inside your IDE or chat pane pre-loaded with the draft, applies that audience's researched defaults underneath your `voice.md` overrides, highlights concrete **Where to Tighten** spots, lets you compare **Full Rewrite** vs **Light Edit** inline diffs on any highlighted span, and sends the finalized Markdown + **Slop, Voice & Clarity Scorecard** straight back to chat.
+Readout opens inline inside your IDE or chat pane pre-loaded with the draft, applies that audience's researched defaults underneath your `voice.md` overrides, highlights concrete **Where to Tighten** spots, lets you compare **Full Rewrite** vs **Light Edit** inline diffs on any highlighted span, and sends the finalized Markdown + **Scorecard** straight back to chat.
 
 ---
 
@@ -72,7 +72,7 @@ Readout addresses all of it in one loop:
 - **Actionable "Where to Tighten" coaching (not just green badges):** Even documents with `0.00` AI slop get concrete clarity cues offline (`<5 ms`)—flagging **long sentences (`>32` words)**, **wordy phrases**, **passive constructions**, **dense paragraphs**, **vague qualifiers**, and **bullet-heavy sections**. Coding agents can also pass 3–5 content-specific tightening `suggestions` straight into `open_readout`.
 - **Audience defaults + Personalized Author Voice Memory (`voice.md`):** Built-in defaults for all 7 audiences layer underneath a plain, human-editable `voice.md` file in each platform's native config/data directory (with optional per-repo `.readout/voice.md` override). Any agent (Antigravity, Claude Code, Cursor, Codex, or CLI) reads `voice.md` before drafting via `get_voice_profile` and saves distilled reusable rules via `update_voice_profile`—never storing raw private document excerpts, patient/PHI details, or secrets.
 - **Masked structure + deterministic retry:** Markdown pipe tables and Mermaid diagrams are masked before inference and restored verbatim; fenced code blocks, identifiers, URLs, flags, and heading hierarchy are checked deterministically with automatic retry on any violation.
-- **Mandatory before/after Scorecard:** Every full-doc polish and interactive feedback session produces a zero-cost, offline **Slop, Voice & Clarity Scorecard** quantifying exact `%` improvements across voice directness, prose slop, clarity, formatting hygiene, structure, and fidelity.
+- **Every edit shown, then a full scorecard:** Every full-doc polish and interactive feedback session lists each edit (before, after, what changed), then shows plain counts for every check, including the ones that did not change or got worse.
 
 ---
 
@@ -119,25 +119,38 @@ Example `voice.md`:
 
 ---
 
-## Example Slop, Voice & Clarity Scorecard
+## Example Change List & Scorecard
 
-Every Readout polishing pass or interactive highlighting session finishes by computing `compute_scorecard(before_markdown, after_markdown)` and returning a plain-English scorecard table:
+Every Readout polishing pass or interactive highlighting session finishes by computing `compute_scorecard(before_markdown, after_markdown)` and returning every edit, then the full table of checks:
 
-| Metric | Category | Before | After | Change |
-|---|---|---:|---:|---:|
-| Voice Directness (0–100) | Voice | 46.0 | 85.0 | +84.8% |
-| Prose Slop Score (lower is better) | Slop | 3.85 | 0.95 | -75.3% |
-| Long Sentences (>32w) | Clarity | 11 | 2 | -81.8% |
-| Wordy Phrases | Clarity | 13 | 1 | -92.3% |
-| Passive Constructions | Clarity | 8 | 2 | -75.0% |
-| Bold-Leadin Bullets | Formatting | 16 | 3 | -81.3% |
-| Bold Pseudo-Headings | Formatting | 5 | 0 | -100.0% |
-| AI Hedges | Voice | 7 | 1 | -85.7% |
-| Buzzwords | Voice | 9 | 0 | -100.0% |
-| Question Headings | Structure | 3 | 0 | -100.0% |
-| Generic Recaps | Structure | 2 | 0 | -100.0% |
-| Word Count | Conciseness | 2,680 | 2,190 | -18.3% |
-| Deterministic Fidelity | Fidelity Gate | 5 blocks | Pass (0 blockers) | 5/5 preserved |
+**What changed:** 4 edits, about 2% of words changed. Light edit: most of your draft is unchanged.
+
+| # | Before | After | What changed |
+|---:|---|---|---|
+| 1 | It's worth noting that sales rose 4% in March. | Sales rose 4% in March. | Cut hedge phrase "it's worth noting that" |
+| 2 | The plan was updated by the regional team. | The regional team updated the plan. | Removed passive phrasing |
+| 3 | Because costs fell, profit rose. | Profit rose because costs fell. | Reordered, same words |
+| 4 | - Leverage the new vendor list | - Use the new vendor list | Cut buzzword "leverage" |
+
+**Checks:** every row appears, including rows that did not change or got worse.
+
+| Check | Category | Before | After | Change |
+|---|---|---|---|---|
+| Bold-Leadin Bullet Soup | Slop | 0 | 0 | No change |
+| Bold Pseudo-Headings | Slop | 0 | 0 | No change |
+| AI Hedge Phrases | Voice | 1 | 0 | -1 |
+| Buzzwords | Voice | 1 | 0 | -1 |
+| Passive Constructions | Voice | 3 | 2 | -1 |
+| Long Sentences (>32w) | Clarity | 2 | 2 | No change |
+| Wordy Phrases | Clarity | 0 | 0 | No change |
+| Dense Paragraphs (>110w) | Clarity | 0 | 0 | No change |
+| Vague Qualifiers | Clarity | 1 | 1 | No change |
+| Question Headings | Structure | 0 | 0 | No change |
+| Generic Recap Headings | Structure | 0 | 0 | No change |
+| Word Count | Length | 1,210 | 1,204 | -6 |
+| Structure Check (code, links, flags, IDs) | Safety | 1 block(s) | PASS | 0 blockers · 1/1 blocks preserved |
+
+These are automated pattern counts. They do not measure writing quality or confirm that the meaning is unchanged.
 
 ---
 
@@ -369,7 +382,7 @@ Both checkpoints are fine-tuned on `thinkingmachines/Inkling-2-Mini:peft:65536:f
 | `update_voice_profile` | Offline (`<5 ms`) | Persists distilled, reusable style preferences and default/custom audiences into the platform's `voice.md` (creating it automatically on first write; never stores raw document excerpts, patient/PHI details, or secrets). |
 | `polish_document` | Tinker API | Parallel **Full Rewrite** + **Light Edit** (default) or routed rewrite of a full Markdown document with audience defaults, `voice.md` overrides, masked tables/Mermaid diagrams, deterministic retry, and inline scorecard. |
 | `polish_selection` | Tinker API | Context-aware rewrite of a highlighted phrase, sentence, paragraph, or span using read-only surrounding context, active audience defaults, `voice.md`, and taste instructions. |
-| `compute_scorecard` | Offline (`<5 ms`) | Computes the before/after **Slop, Voice & Clarity Scorecard** across Voice Directness, Prose Slop, Clarity (Long Sentences, Wordy Phrases, Passive Constructions), Formatting, Structure, Word Count, and Fidelity Gate. |
+| `compute_scorecard` | Offline (`<5 ms`) | Lists every edit between two drafts, then shows before/after counts for every clarity, formatting and structure check. |
 | `inspect_routing` | Offline (`<5 ms`) | Inspects a document offline for weak sections, AI framing patterns, and **Where to Tighten** clarity cues before calling Tinker. |
 | `check_fidelity` | Offline (`<5 ms`) | Runs deterministic fidelity checks verifying verbatim code blocks, CLI flags, URLs, identifiers, and heading hierarchy. |
 

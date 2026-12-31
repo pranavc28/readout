@@ -10,7 +10,7 @@ from pathlib import Path
 from serving.audiences import list_audiences, resolve_audience
 from serving.engine import ReadoutEngine
 from serving.router import inspect_document
-from serving.scorecard import compute_scorecard
+from serving.scorecard import compute_scorecard, format_scorecard_report
 from serving.voice_memory import get_voice_profile, record_voice_preference, resolve_voice_path
 
 
@@ -66,17 +66,7 @@ def _cmd_scorecard(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
         return 0
 
-    h = report["headline"]
-    print(
-        f"Voice Directness: {h['voice_directness_before']:.1f} -> {h['voice_directness_after']:.1f}/100 "
-        f"({h['voice_boost_pct']:+.1f}%) | "
-        f"Prose Slop: {h['prose_slop_before']:.2f} -> {h['prose_slop_after']:.2f} "
-        f"(-{h['slop_reduction_pct']:.1f}%) | "
-        f"Fidelity: {'PASS' if h['fidelity_pass'] else 'FAIL'} "
-        f"({h['structured_blocks_preserved']} blocks preserved)"
-    )
-    print()
-    print(report["markdown_table"])
+    print(format_scorecard_report(report))
     return 0
 
 
@@ -256,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_inspect.set_defaults(func=_cmd_inspect)
 
-    p_score = sub.add_parser("scorecard", help="Compute the Slop & Voice Improvement Scorecard between two files.")
+    p_score = sub.add_parser("scorecard", help="List every edit between two files, then the full scorecard.")
     p_score.add_argument("before_file", help="Path to original Markdown file (or '-' for stdin).")
     p_score.add_argument("after_file", help="Path to revised Markdown file (or '-' for stdin).")
     p_score.add_argument("--edits-accepted", type=int, default=0, help="Count of accepted edits for headline summary.")

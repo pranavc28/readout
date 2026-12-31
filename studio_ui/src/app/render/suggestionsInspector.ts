@@ -2,7 +2,6 @@ import { escapeHtml } from "../../diff";
 import { ICONS } from "../../icons";
 import { normalizeHeadingKey, renderInlineSnippetHtml } from "../../markdown";
 import type { AppContext } from "../context";
-import { deriveVoiceScore } from "../helpers";
 import {
   SEVERITY_LABELS,
   SEVERITY_ORDER,
@@ -496,13 +495,11 @@ export function renderSuggestionsInspector(ctx: AppContext): void {
         `
       : "";
 
-  const voiceScore = state.inspection ? deriveVoiceScore(state.inspection) : null;
   const editsCount = state.sessionStats.editsAccepted;
   const scorecardFooterHtml = `
-      <button type="button" class="scorecard-rail-footer ${editsCount > 0 ? "has-edits" : ""}" data-action="rail-open-scorecard" title="View before/after Slop, Voice &amp; Clarity Scorecard">
+      <button type="button" class="scorecard-rail-footer ${editsCount > 0 ? "has-edits" : ""}" data-action="rail-open-scorecard" title="See every change and the scorecard">
         <span class="scorecard-rail-left">
-          <span class="scorecard-rail-label">Scorecard</span>
-          ${voiceScore !== null ? `<span class="scorecard-rail-metric">Voice ${voiceScore}/100</span>` : ""}
+          <span class="scorecard-rail-label">Changes &amp; Scorecard</span>
           ${editsCount > 0 ? `<span class="btn-badge">${editsCount} edit${editsCount === 1 ? "" : "s"}</span>` : ""}
         </span>
         <span class="scorecard-rail-arrow">View →</span>

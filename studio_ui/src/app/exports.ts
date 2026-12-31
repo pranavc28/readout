@@ -12,7 +12,6 @@ export async function openScorecardModal(ctx: AppContext): Promise<void> {
   ctx.state.scorecardOpen = true;
   ctx.state.scorecardLoading = true;
   ctx.state.scorecardError = null;
-  ctx.state.scorecardShowAllMetrics = false;
   ctx.state.settingsOpen = false;
   ctx.state.floatingPill = null;
   ctx.render.renderFloatingPill();
